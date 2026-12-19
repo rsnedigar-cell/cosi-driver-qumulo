@@ -389,6 +389,33 @@ Configure path-style addressing for the profile
 | App: connection timeout to `:9000` | Security group: application pods need **9000**, not only the driver |
 | Endpoint in the Secret is a name that does not resolve in the pod | `parameters.endpoint` must be cluster-reachable DNS or an IP |
 
+### Recovering an interrupted COSI bucket create
+
+Before the bucket POST, the driver records a durable create intent as an
+empty directory `<basePath>/.qumulo-cosi-create-intents/<bucket>.<spec fingerprint>`
+(`<basePath>` defaults to `/k8s-buckets`). It lets a restarted driver adopt
+an unmarked bucket only for the exact same bucket name and spec. The intent
+is removed automatically once the bucket's ownership marker is durable, or
+if a failed create is fully rolled back (the bucket this call registered is
+unregistered and its then-empty root is deleted by file ID; a non-empty root
+is always kept). Stale intents can survive — for example when a retry finds
+the marker already present, or a claim is abandoned after a non-definitive
+POST failure — but they are empty directories, are safe to leave, and are
+only ever consulted for that exact name and fingerprint.
+
+Recording is best-effort: if the driver's role cannot create directories in
+the base path it logs `cannot record a durable create intent … the claim
+needs operator recovery` and same-process recovery still works, but a
+restart before the create completes leaves an unmarked bucket the driver
+will refuse with `AlreadyExists`. To recover, first verify from the driver
+logs and the Qumulo side that the registered bucket and its root at
+`<basePath>/<bucket>` are that interrupted create (no foreign ownership
+marker or policy Id, no other owner) — never adopt a bucket you cannot prove
+is the driver's. Then unregister/remove that unmarked bucket and its empty
+root (and any matching stale intent directory), and retry the claim so the
+create starts clean. If the intent could not be recorded, fix the role's
+base-path permissions so future creates are restart-safe.
+
 ## Uninstall
 
 Deleting a `BucketClaim` with `deletionPolicy: Delete` asks the driver to

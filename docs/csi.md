@@ -278,6 +278,14 @@ larger than the request. A volume created with `quotaEnabled: "false"` fails
 expansion clearly because the requested capacity could not be enforced.
 Network filesystems do not need node-side filesystem expansion.
 
+One residual needs manual operator recovery: if a mkdir response is lost,
+or the controller restarts after a failed cleanup, an empty volume directory
+may be left under `<basePath>/<protocol>/<resource-name>` with no durable
+CSI record. Retries then fail with `AlreadyExists` ("volume name is already
+in use with different parameters"). Verify the directory is empty and has no
+export/share or other owner, remove it, and retry the provision; the next
+attempt creates it cleanly. Do not remove a non-empty directory.
+
 With `reclaimPolicy: Delete`, `DeleteVolume` first removes the export/share.
 When the signed handle records `deleteData: true`, it then verifies that the
 path still refers to the original immutable Qumulo directory ID before
