@@ -177,6 +177,19 @@ grep -q 'name: e2e-claim' "$TMP/e2e-patched-preflight.yaml" \
 grep -q 'name: e2e-access' "$TMP/e2e-patched-preflight.yaml" \
   || fail "namespace override must not touch the BucketAccess name"
 
+echo "== preflight: BucketInfo Secret key =="
+# The COSI v0.2.2 sidecar stores the BucketInfo JSON in the consumer Secret
+# under the key "BucketInfo". "s3" is only the driver's credentials-map key
+# and is never a Secret key, so the cluster flow must not read {.data.s3}
+# (it decodes to an empty file and fails as "invalid BucketInfo JSON").
+grep -q "jsonpath='{.data.BucketInfo}'" hack/kind-e2e.sh \
+  || fail "kind-e2e.sh cluster flow must read the BucketInfo Secret key ({.data.BucketInfo})"
+# Build the forbidden pattern at runtime so this check does not match itself.
+forbidden_key="s3"
+if grep -q "jsonpath='{.data.${forbidden_key}}'" hack/kind-e2e.sh; then
+  fail "kind-e2e.sh must not read the '${forbidden_key}' Secret key: the sidecar Secret key is BucketInfo"
+fi
+
 echo "== preflight: unit contract tests =="
 go test ./test/e2e
 
@@ -318,8 +331,23 @@ done
 [ "$granted" = "true" ] || { dump_diag; fail "BucketAccess/$ACCESS never became granted (.status.accessGranted last=$granted)"; }
 
 echo "== cluster: verify BucketInfo Secret via test/e2e contract =="
+# The BucketAccess grant above (.status.accessGranted) is what creates the
+# consumer Secret, and the COSI v0.2.2 sidecar stores the BucketInfo JSON
+# under the Secret key "BucketInfo" (not "s3" — that is only the driver's
+# credentials-map key). Poll for the Secret + key to appear so the
+# assert_exists below is meaningful rather than racy, then read that key.
+deadline=$(( $(date +%s) + 60 ))
+bucketinfo_b64=""
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  bucketinfo_b64=$(kubectl -n "$APP_NS" get secret "$APP_SECRET" \
+    -o jsonpath='{.data.BucketInfo}' 2>/dev/null || true)
+  [ -n "$bucketinfo_b64" ] && break
+  sleep 3
+done
+[ -n "$bucketinfo_b64" ] || { dump_diag; fail "BucketInfo Secret/$APP_SECRET has no BucketInfo key 60s after BucketAccess grant (driver credentials-map key 's3' is not the Secret key)"; }
 assert_exists secret "$APP_SECRET" "$APP_NS"
-kubectl -n "$APP_NS" get secret "$APP_SECRET" -o jsonpath='{.data.s3}' > "$TMP/bucketinfo.b64"
+printf '%s' "$bucketinfo_b64" > "$TMP/bucketinfo.b64"
+[ -s "$TMP/bucketinfo.b64" ] || { dump_diag; fail "BucketInfo Secret/$APP_SECRET BucketInfo value is empty"; }
 if ! base64 -d "$TMP/bucketinfo.b64" > "$TMP/bucketinfo.json" 2>/dev/null; then
   base64 -D "$TMP/bucketinfo.b64" > "$TMP/bucketinfo.json"
 fi
