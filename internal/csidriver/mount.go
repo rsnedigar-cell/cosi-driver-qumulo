@@ -281,10 +281,20 @@ func validateRequestedMountOptions(record mountRecord, requested []string, readO
 			matched := ok && got == value
 			switch key {
 			case "actimeo":
+				wanted, wantErr := strconv.ParseUint(value, 10, 32)
+				actual, actualErr := strconv.ParseUint(got, 10, 32)
+				matched = ok && wantErr == nil && actualErr == nil && actual == wanted
 				if !matched && (record.FSType == "nfs" || record.FSType == "nfs4") {
-					matched = true
-					for _, component := range []string{"acregmin", "acregmax", "acdirmin", "acdirmax"} {
-						if state.values[component] != value {
+					matched = wantErr == nil
+					// NFS omits cache timers whose values equal their defaults,
+					// which mountinfo reports in seconds.
+					for component, defaultValue := range map[string]string{"acregmin": "3", "acregmax": "60", "acdirmin": "30", "acdirmax": "60"} {
+						actual, present := state.values[component]
+						if !present {
+							actual = defaultValue
+						}
+						seconds, err := strconv.ParseUint(actual, 10, 32)
+						if err != nil || seconds != wanted {
 							matched = false
 						}
 					}
@@ -304,6 +314,12 @@ func validateRequestedMountOptions(record mountRecord, requested []string, readO
 		opposites := map[string]string{"exec": "noexec", "atime": "noatime", "async": "sync"}
 		if opposite, isDefault := opposites[key]; isDefault {
 			if state.flags[opposite] {
+				return fmt.Errorf("existing mount contradicts requested option %q", key)
+			}
+			continue
+		}
+		if key == "noserverino" && record.FSType == "cifs" {
+			if state.flags["serverino"] {
 				return fmt.Errorf("existing mount contradicts requested option %q", key)
 			}
 			continue

@@ -1148,10 +1148,8 @@ func TestCreate_LegacyCoreAssertsDenyPolicy(t *testing.T) {
 
 // A failed legacy lockdown on a bucket this call registered is rolled back:
 // the registration is removed (an unowned, possibly unprotected bucket is
-// never left behind) and the root is removed by file ID only if Core confirms
-// it is gone. The shared fake cannot unlink by ID, so the root survives here
-// and the pending record lets the identical retry re-adopt that exact path
-// instead of orphaning it.
+// never left behind), the empty root is removed by file ID, and the create
+// intent is cleared after the rollback. An identical retry creates it again.
 func TestCreate_LegacyLockdownFailureRecoversOnRetry(t *testing.T) {
 	fq := fakequmulo.New()
 	t.Cleanup(fq.Close)
@@ -1167,8 +1165,12 @@ func TestCreate_LegacyLockdownFailureRecoversOnRetry(t *testing.T) {
 	if len(fq.Buckets) != 0 {
 		t.Fatalf("failed lockdown must roll back the registration this call made, got %d buckets", len(fq.Buckets))
 	}
-	if len(fq.Files) != 1 {
-		t.Fatalf("failed lockdown lost or duplicated the root path: files=%v", fq.Files)
+	root := naming.RootPath("/k8s-buckets", "bc-legacy-recover")
+	if _, ok := fq.Files[root]; ok {
+		t.Fatalf("failed lockdown left the empty bucket root: files=%v", fq.Files)
+	}
+	if len(fq.Files) != 2 || fq.Files["/k8s-buckets"] == "" || fq.Files[intentDir] == "" {
+		t.Fatalf("failed lockdown left unexpected files or create intent: files=%v", fq.Files)
 	}
 
 	fq.FailPolicyPut = false

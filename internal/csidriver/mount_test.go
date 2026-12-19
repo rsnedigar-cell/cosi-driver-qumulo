@@ -274,8 +274,8 @@ func TestRequestedMountOptionKernelForms(t *testing.T) {
 		{"exec", "", true}, {"exec", "noexec", false}, {"noexec", "noexec", true}, {"noexec", "", false},
 		{"atime", "relatime", true}, {"atime", "noatime", false}, {"noatime", "noatime", true}, {"nodiratime", "nodiratime", true},
 		{"async", "", true}, {"async", "sync", false}, {"sync", "sync", true}, {"sync", "", false},
-		{"nodev", "nodev", true}, {"nosuid", "nosuid", true}, {"hard", "hard", true}, {"noserverino", "noserverino", true},
-		{"actimeo=30", "acregmin=30,acregmax=30,acdirmin=30,acdirmax=30", true}, {"actimeo=30", "acregmin=30,acregmax=30,acdirmin=30,acdirmax=31", false}, {"actimeo=30", "actimeo=30", true},
+		{"nodev", "nodev", true}, {"nosuid", "nosuid", true}, {"hard", "hard", true},
+		{"actimeo=30", "acregmin=30,acregmax=30,acdirmax=30", true}, {"actimeo=30", "acregmin=30,acregmax=30,acdirmax=31", false}, {"actimeo=30", "actimeo=30", true},
 		{"lookupcache=positive", "lookupcache=pos", true}, {"lookupcache=all", "lookupcache=all", true}, {"lookupcache=all", "", true}, {"lookupcache=all", "lookupcache=none", false}, {"lookupcache=none", "lookupcache=none", true},
 		{"rsize=1048576", "rsize=524288", true}, {"rsize=1048576", "rsize=2097152", false}, {"wsize=1048576", "wsize=524288", true}, {"wsize=1048576", "wsize=0", false},
 		{"timeo=600", "timeo=600", true}, {"retrans=2", "retrans=2", true}, {"uid=1000", "uid=1000", true}, {"gid=1000", "gid=1000", true},
@@ -284,6 +284,53 @@ func TestRequestedMountOptionKernelForms(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.flag+"/"+tt.actual, func(t *testing.T) {
 			err := validateRequestedMountOptions(mountRecord{FSType: "nfs4", Options: strings.Split(tt.actual, ",")}, []string{tt.flag}, false)
+			if (err == nil) != tt.valid {
+				t.Fatalf("error %v, want valid=%v", err, tt.valid)
+			}
+		})
+	}
+}
+
+func TestRequestedMountOptionNFSCacheDefaults(t *testing.T) {
+	tests := []struct {
+		name, fs, flag, actual string
+		valid                  bool
+	}{
+		{"zero", "nfs4", "actimeo=0", "acregmin=0,acregmax=0,acdirmin=0,acdirmax=0", true},
+		{"three", "nfs", "actimeo=3", "acregmax=3,acdirmin=3,acdirmax=3", true},
+		{"ten", "nfs4", "actimeo=10", "acregmin=10,acregmax=10,acdirmin=10,acdirmax=10", true},
+		{"thirty", "nfs4", "actimeo=30", "acregmin=30,acregmax=30,acdirmax=30", true},
+		{"sixty", "nfs4", "actimeo=60", "acregmin=60,acdirmin=60", true},
+		{"twenty", "nfs4", "actimeo=20", "acregmin=20,acregmax=20,acdirmin=20,acdirmax=20", true},
+		{"leading zero", "nfs4", "actimeo=030", "acregmin=30,acregmax=30,acdirmax=30", true},
+		{"direct SMB leading zero", "cifs", "actimeo=030", "actimeo=30", true},
+		{"wrong value", "nfs4", "actimeo=30", "acregmin=10,acregmax=30,acdirmax=30", false},
+		{"missing nondefault", "nfs4", "actimeo=30", "acregmax=30,acdirmax=30", false},
+		{"missing sixty default mismatch", "nfs4", "actimeo=10", "acregmin=10,acdirmin=10,acdirmax=10", false},
+		{"wrong protocol", "cifs", "actimeo=30", "acregmin=30,acregmax=30,acdirmax=30", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRequestedMountOptions(mountRecord{FSType: tt.fs, Options: strings.Split(tt.actual, ",")}, []string{tt.flag}, false)
+			if (err == nil) != tt.valid {
+				t.Fatalf("error %v, want valid=%v", err, tt.valid)
+			}
+		})
+	}
+}
+
+func TestRequestedMountOptionSMBNoServerIno(t *testing.T) {
+	for _, tt := range []struct {
+		name, fs, actual string
+		valid            bool
+	}{
+		{"omitted", "cifs", "rw,vers=3.1.1", true},
+		{"enabled", "cifs", "rw,vers=3.1.1,serverino", false},
+		{"contradictory", "cifs", "noserverino,serverino", false},
+		{"wrong protocol", "nfs4", "rw", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRequestedMountOptions(mountRecord{FSType: tt.fs, Options: strings.Split(tt.actual, ",")}, []string{"noserverino"}, false)
 			if (err == nil) != tt.valid {
 				t.Fatalf("error %v, want valid=%v", err, tt.valid)
 			}

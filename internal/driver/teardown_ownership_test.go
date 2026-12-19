@@ -3,6 +3,8 @@ package driver_test
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/config"
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/driver"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/naming"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 	fakequmulo "github.com/rsnedigar-cell/cosi-driver-qumulo/test/fake_qumulo"
@@ -390,41 +393,76 @@ func TestCreate_MarkerForDifferentRootRejected(t *testing.T) {
 	}
 }
 
-// P1 #06 lost responses: within the process that issued the create, a
-// retry completes it; a restarted process cannot prove ownership of the
-// unmarked bucket and fails closed.
+// P1 #06 lost responses: if rollback cannot unregister an unmarked bucket,
+// the durable create intent allows an identical retry in the same process or
+// after restart. Conflicting parameters must still be refused.
 func TestCreate_LostResponseRetry(t *testing.T) {
-	fq := fakequmulo.New()
-	t.Cleanup(fq.Close)
-	params := baseParams(fq)
-	params["versioning"] = "Enabled"
-	d := newTestDriver(t, fq, nil)
-	ctx := context.Background()
-	fq.FailPolicyPut = true // POST committed; ownership marker write fails
-	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-lost", Parameters: params}); err == nil {
-		t.Fatal("expected injected failure")
-	}
-	fq.FailPolicyPut = false
+	for _, restart := range []bool{false, true} {
+		name := "same-process"
+		if restart {
+			name = "restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			fq := fakequmulo.New()
+			t.Cleanup(fq.Close)
+			// Fail only bucket unregistration; all filesystem requests reach the fake.
+			p := &fsProxy{Server: httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete && r.URL.Path == "/v1/s3/buckets/bc-lost" {
+					writeProxyErr(w, http.StatusServiceUnavailable, "internal_error")
+					return
+				}
+				fq.Config.Handler.ServeHTTP(w, r)
+			}))}
+			t.Cleanup(p.Close)
+			params := proxyParams(p, fq)
+			params["versioning"] = "Enabled"
+			d := proxyDriver(t, p, fq, nil)
+			ctx := context.Background()
+			fq.FailPolicyPut = true // POST committed; ownership marker write fails.
+			if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-lost", Parameters: params}); err == nil {
+				t.Fatal("expected injected failure")
+			}
+			if b, ok := fq.Buckets["bc-lost"]; !ok || b.Policy.ID() != "" {
+				t.Fatal("setup must leave a registered, unmarked bucket")
+			}
+			intentPath := ""
+			for path := range fq.Files {
+				if strings.HasPrefix(path, intentDir+"/bc-lost.") {
+					if intentPath != "" {
+						t.Fatalf("setup left multiple create intents: %v", fq.Files)
+					}
+					intentPath = path
+				}
+			}
+			if intentPath == "" {
+				t.Fatalf("setup must leave a durable create intent: %v", fq.Files)
+			}
+			fq.FailPolicyPut = false
 
-	_, err := newTestDriver(t, fq, nil).DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-lost", Parameters: params})
-	if status.Code(err) != codes.AlreadyExists {
-		t.Fatalf("restarted process must not adopt an unmarked bucket, got %v", err)
-	}
-	conflicting := baseParams(fq)
-	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-lost", Parameters: conflicting}); status.Code(err) != codes.AlreadyExists {
-		t.Fatalf("same-process retry with different parameters must not adopt, got %v", err)
-	}
-	resp, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-lost", Parameters: params})
-	if err != nil {
-		t.Fatalf("same-process identical retry must complete the create: %v", err)
-	}
-	id, _ := naming.ParseBucketID(resp.BucketId)
-	if !id.Managed || fq.Buckets["bc-lost"].Versioning != "Enabled" || !strings.HasPrefix(fq.Buckets["bc-lost"].Policy.ID(), "qumulo-cosi-v1:bc-lost:") {
-		t.Fatalf("completed create incomplete: %+v policy=%q", id, fq.Buckets["bc-lost"].Policy.ID())
-	}
-	// Now durable: a restarted process reconciles the identical request.
-	if _, err := newTestDriver(t, fq, nil).DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-lost", Parameters: params}); err != nil {
-		t.Fatalf("marked bucket must reconcile after restart: %v", err)
+			conflicting := proxyParams(p, fq)
+			for _, retry := range []*driver.Driver{d, proxyDriver(t, p, fq, nil)} {
+				if _, err := retry.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-lost", Parameters: conflicting}); status.Code(err) != codes.AlreadyExists {
+					t.Fatalf("retry with different parameters must not adopt, got %v", err)
+				}
+			}
+			if restart {
+				d = proxyDriver(t, p, fq, nil)
+			}
+			resp, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-lost", Parameters: params})
+			if err != nil {
+				t.Fatalf("identical retry must complete the create: %v", err)
+			}
+			id, err := naming.ParseBucketID(resp.BucketId)
+			if err != nil || !id.Managed || fq.Buckets["bc-lost"].Versioning != "Enabled" || !strings.HasPrefix(fq.Buckets["bc-lost"].Policy.ID(), "qumulo-cosi-v1:bc-lost:") {
+				t.Fatalf("completed create incomplete: %+v policy=%q parse error=%v", id, fq.Buckets["bc-lost"].Policy.ID(), err)
+			}
+			if _, ok := fq.Files[intentPath]; ok {
+				t.Fatalf("completed create left a durable intent: %v", fq.Files)
+			}
+			if _, err := proxyDriver(t, p, fq, nil).DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-lost", Parameters: params}); err != nil {
+				t.Fatalf("marked bucket must reconcile after restart: %v", err)
+			}
+		})
 	}
 }
 
