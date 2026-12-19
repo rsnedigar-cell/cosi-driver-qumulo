@@ -23,7 +23,20 @@ var (
 	errVolumeResourceMissing = errors.New("volume resource is missing before deletion was claimed")
 	errSnapshotsPresent      = errors.New("volume has driver-created snapshots; delete VolumeSnapshot objects first")
 	errSnapshotsUnsupported  = errors.New("Qumulo Core does not support directory snapshots")
+	errSnapshotNotFound      = errors.New("snapshot does not exist")
+	errSnapshotIdentity      = errors.New("snapshot identity does not match the signed snapshot ID")
+	errSnapshotDeleting      = errors.New("snapshot deletion is in progress")
+	errRestoreIncomplete     = errors.New("snapshot restore could not be verified as complete")
+	errRestoreCapacity       = errors.New("requested capacity is smaller than the snapshot contents")
+	errRestoreUnsupported    = errors.New("snapshot contains an entry that cannot be restored")
 )
+
+// restoreClaimPendingSuffix marks a CreateVolume claim whose restored content
+// has not been verified. It is appended to the immutable managed description
+// so the export/share remains the single durable claim for the request; the
+// claim is atomically rewritten to the plain managed description only after
+// the copy has been verified. A handle is never returned while it is present.
+const restoreClaimPendingSuffix = "; restore=pending"
 
 type storageResource struct {
 	ID   string
@@ -47,11 +60,26 @@ type storageBackend interface {
 	TreeDelete(context.Context, string) error
 	EnsureSnapshotFeature(context.Context) error
 	CreateSnapshot(context.Context, string, string) (*qumulo.Snapshot, error)
-	FindSnapshot(context.Context, string, string) (*qumulo.Snapshot, error)
+	// ListSnapshots lists snapshots of one source directory, or of every
+	// source when the ID is empty. An error never means "no snapshots".
+	ListSnapshots(context.Context, string) ([]qumulo.Snapshot, error)
 	GetSnapshot(context.Context, string) (*qumulo.Snapshot, error)
 	DeleteSnapshot(context.Context, string) error
 	HasDriverSnapshots(context.Context, string) (bool, error)
-	CopySnapshotTree(context.Context, string, string, string, string) error
+	// SnapshotUsage returns the capacity consumed by a directory tree as of
+	// a snapshot, used to reject undersized restores before copying.
+	SnapshotUsage(ctx context.Context, directoryID, snapshotID string) (int64, error)
+	// RestoreSnapshot copies a snapshot tree into an owned, pending restore
+	// destination with bounded memory and verification.
+	RestoreSnapshot(context.Context, restoreRequest) error
+	// ValidateRestoreStaging is ValidateVolume for a pending restore claim.
+	ValidateRestoreStaging(context.Context, volumeHandle) error
+	// CompleteRestore conditionally publishes a verified restore by turning
+	// its pending claim into the plain managed claim.
+	CompleteRestore(context.Context, volumeHandle) error
+	// PrepareRestoreCleanup conditionally turns a still-pending restore claim
+	// into the per-handle deletion claim. It refuses completed claims.
+	PrepareRestoreCleanup(context.Context, volumeHandle) error
 }
 
 type qumuloBackend struct {
@@ -142,6 +170,7 @@ func (b *qumuloBackend) SetDirectoryMode(ctx context.Context, fsPath, id, mode s
 // directory or quota. A request cannot reuse a name for another protocol,
 // export prefix, or backing directory.
 func (b *qumuloBackend) CheckVolume(ctx context.Context, opts *volumeOptions) error {
+	opts.RestorePending = false
 	description, err := managedDescription(*opts)
 	if err != nil {
 		return err
@@ -159,7 +188,9 @@ func (b *qumuloBackend) CheckVolume(ctx context.Context, opts *volumeOptions) er
 		if opts.Protocol != protocolNFS || export.ExportPath != opts.NFSExportPath || export.FSPath != opts.FSPath || !strings.HasPrefix(export.Description, description+"; directory=") {
 			return fmt.Errorf("%w: NFS export %q targets %q", errVolumeConflict, export.ExportPath, export.FSPath)
 		}
-		opts.OriginalDirectoryID = strings.TrimPrefix(export.Description, description+"; directory=")
+		if err := applyClaimState(opts, strings.TrimPrefix(export.Description, description+"; directory=")); err != nil {
+			return err
+		}
 		found = true
 	}
 
@@ -175,7 +206,9 @@ func (b *qumuloBackend) CheckVolume(ctx context.Context, opts *volumeOptions) er
 		if opts.Protocol != protocolSMB || share.ShareName != opts.ResourceName || share.FSPath != opts.FSPath || !strings.HasPrefix(share.Description, description+"; directory=") {
 			return fmt.Errorf("%w: SMB share %q targets %q", errVolumeConflict, share.ShareName, share.FSPath)
 		}
-		opts.OriginalDirectoryID = strings.TrimPrefix(share.Description, description+"; directory=")
+		if err := applyClaimState(opts, strings.TrimPrefix(share.Description, description+"; directory=")); err != nil {
+			return err
+		}
 		found = true
 	}
 	if !found {
@@ -196,12 +229,28 @@ func (b *qumuloBackend) CheckVolume(ctx context.Context, opts *volumeOptions) er
 	return nil
 }
 
+// applyClaimState parses the "<directory ID>[; restore=pending]" tail of a
+// matching managed description. Any other tail is an unknown claim state and
+// is treated as a conflict rather than adopted.
+func applyClaimState(opts *volumeOptions, tail string) error {
+	directoryID, pending := strings.CutSuffix(tail, restoreClaimPendingSuffix)
+	if directoryID == "" || strings.Contains(directoryID, ";") {
+		return fmt.Errorf("%w: existing claim has an unrecognized state", errVolumeConflict)
+	}
+	if pending && opts.ContentSource == nil {
+		return fmt.Errorf("%w: existing claim is an unfinished snapshot restore", errVolumeConflict)
+	}
+	opts.OriginalDirectoryID = directoryID
+	opts.RestorePending = pending
+	return nil
+}
+
 func (b *qumuloBackend) EnsureQuota(ctx context.Context, fileID string, limit int64) (int64, error) {
 	return b.conn.EnsureQuotaAtLeast(ctx, fileID, limit)
 }
 
 func (b *qumuloBackend) EnsureNFS(ctx context.Context, opts volumeOptions) (storageResource, error) {
-	description, err := managedDescription(opts)
+	description, err := claimDescription(opts)
 	if err != nil {
 		return storageResource{}, err
 	}
@@ -237,7 +286,7 @@ func (b *qumuloBackend) EnsureNFS(ctx context.Context, opts volumeOptions) (stor
 }
 
 func (b *qumuloBackend) EnsureSMB(ctx context.Context, opts volumeOptions) (storageResource, error) {
-	description, err := managedDescription(opts)
+	description, err := claimDescription(opts)
 	if err != nil {
 		return storageResource{}, err
 	}
@@ -287,6 +336,16 @@ func (b *qumuloBackend) EnsureSMB(ctx context.Context, opts volumeOptions) (stor
 // field prevents a deleted-and-recreated object from satisfying a stale
 // handle merely because it reused the same path or display name.
 func (b *qumuloBackend) ValidateVolume(ctx context.Context, h volumeHandle) error {
+	return b.validateVolumeClaim(ctx, h, managedDescriptionForHandle(h))
+}
+
+// ValidateRestoreStaging proves the same identities as ValidateVolume for a
+// claim that is still marked as an unfinished restore.
+func (b *qumuloBackend) ValidateRestoreStaging(ctx context.Context, h volumeHandle) error {
+	return b.validateVolumeClaim(ctx, h, restorePendingDescription(h))
+}
+
+func (b *qumuloBackend) validateVolumeClaim(ctx context.Context, h volumeHandle, expectedDescription string) error {
 	attrs, err := b.conn.FileAttributes(ctx, h.FSPath)
 	if err != nil {
 		return err
@@ -295,7 +354,6 @@ func (b *qumuloBackend) ValidateVolume(ctx context.Context, h volumeHandle) erro
 		return fmt.Errorf("%w: backing directory identity changed", errVolumeNotFound)
 	}
 
-	expectedDescription := managedDescriptionForHandle(h)
 	switch h.Protocol {
 	case protocolNFS:
 		export, err := b.conn.GetNFSExport(ctx, h.ResourceID)
@@ -336,8 +394,26 @@ func (b *qumuloBackend) ValidateVolume(ctx context.Context, h volumeHandle) erro
 // completed prevents a concurrent same-name CreateVolume from reusing the
 // still-existing directory and having it removed by the older DeleteVolume.
 func (b *qumuloBackend) PrepareVolumeDeletion(ctx context.Context, h volumeHandle) error {
-	description := volumeDeletionDescription(h)
-	managedDescription := managedDescriptionForHandle(h)
+	return b.transitionClaim(ctx, h, managedDescriptionForHandle(h), volumeDeletionDescription(h), "claim")
+}
+
+// CompleteRestore publishes a verified restore. A claim that is already in
+// the published state is success, so a lost response is safe to retry.
+func (b *qumuloBackend) CompleteRestore(ctx context.Context, h volumeHandle) error {
+	return b.transitionClaim(ctx, h, restorePendingDescription(h), managedDescriptionForHandle(h), "restore")
+}
+
+// PrepareRestoreCleanup claims an unfinished restore for deletion. Because
+// the transition is conditional on the pending marker and the resource ETag,
+// a completed (published) or foreign claim can never be claimed here.
+func (b *qumuloBackend) PrepareRestoreCleanup(ctx context.Context, h volumeHandle) error {
+	return b.transitionClaim(ctx, h, restorePendingDescription(h), volumeDeletionDescription(h), "restore_cleanup")
+}
+
+// transitionClaim conditionally rewrites the description of the exact signed
+// export/share from one claim state to another. Reaching the target state
+// already is success; any third state is refused without writing.
+func (b *qumuloBackend) transitionClaim(ctx context.Context, h volumeHandle, from, to, metric string) error {
 	for attempt := 0; attempt < 3; attempt++ {
 		switch h.Protocol {
 		case protocolNFS:
@@ -348,20 +424,20 @@ func (b *qumuloBackend) PrepareVolumeDeletion(ctx context.Context, h volumeHandl
 			if export == nil || export.ID != h.ResourceID || export.ExportPath != h.ResourceName || export.FSPath != h.FSPath {
 				return fmt.Errorf("%w: refusing to claim a renamed or retargeted NFS export", errVolumeIdentityChanged)
 			}
-			if export.Description == description {
+			if export.Description == to {
 				return nil
 			}
-			if export.Description != managedDescription {
+			if export.Description != from {
 				return fmt.Errorf("%w: NFS export ownership marker changed; refusing to overwrite it", errVolumeIdentityChanged)
 			}
 			if !usableCSIETag(export.ETag) {
 				return fmt.Errorf("%w: NFS export has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
 			}
-			_, err = b.conn.PatchNFSExport(ctx, h.ResourceID, qumulo.PatchNFSExportRequest{Description: &description}, qumulo.NFSExportWriteOptions{IfMatch: export.ETag})
+			_, err = b.conn.PatchNFSExport(ctx, h.ResourceID, qumulo.PatchNFSExportRequest{Description: &to}, qumulo.NFSExportWriteOptions{IfMatch: export.ETag})
 			if retry, failed := classifyDeletionClaimWriteError(err); failed != nil {
 				return failed
 			} else if retry {
-				b.recordRetry("claim_nfs")
+				b.recordRetry(metric + "_nfs")
 				continue
 			}
 			return nil
@@ -373,20 +449,20 @@ func (b *qumuloBackend) PrepareVolumeDeletion(ctx context.Context, h volumeHandl
 			if share == nil || share.ID != h.ResourceID || share.ShareName != h.ResourceName || share.FSPath != h.FSPath {
 				return fmt.Errorf("%w: refusing to claim a renamed or retargeted SMB share", errVolumeIdentityChanged)
 			}
-			if share.Description == description {
+			if share.Description == to {
 				return nil
 			}
-			if share.Description != managedDescription {
+			if share.Description != from {
 				return fmt.Errorf("%w: SMB share ownership marker changed; refusing to overwrite it", errVolumeIdentityChanged)
 			}
 			if !usableCSIETag(share.ETag) {
 				return fmt.Errorf("%w: SMB share has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
 			}
-			_, err = b.conn.PatchSMBShare(ctx, h.ResourceID, qumulo.PatchSMBShareRequest{Description: &description}, qumulo.SMBShareWriteOptions{IfMatch: share.ETag})
+			_, err = b.conn.PatchSMBShare(ctx, h.ResourceID, qumulo.PatchSMBShareRequest{Description: &to}, qumulo.SMBShareWriteOptions{IfMatch: share.ETag})
 			if retry, failed := classifyDeletionClaimWriteError(err); failed != nil {
 				return failed
 			} else if retry {
-				b.recordRetry("claim_smb")
+				b.recordRetry(metric + "_smb")
 				continue
 			}
 			return nil
@@ -394,7 +470,7 @@ func (b *qumuloBackend) PrepareVolumeDeletion(ctx context.Context, h volumeHandl
 			return fmt.Errorf("%w: unsupported volume protocol", errVolumeIdentityChanged)
 		}
 	}
-	return fmt.Errorf("prepare volume deletion: %w during concurrent modification", errVolumeIdentityChanged)
+	return fmt.Errorf("transition volume claim: %w during concurrent modification", errVolumeIdentityChanged)
 }
 
 func deletionClaimReadError(err error, resource string) error {
@@ -426,6 +502,10 @@ const volumeDeletionDescriptionPrefix = "Deletion in progress by " + DefaultDriv
 func volumeDeletionDescription(h volumeHandle) string {
 	sum := sha256.Sum256([]byte(string(h.Protocol) + "\x00" + h.ResourceID + "\x00" + h.DirectoryID + "\x00" + h.FSPath + "\x00" + h.SpecFingerprint))
 	return volumeDeletionDescriptionPrefix + hex.EncodeToString(sum[:16])
+}
+
+func restorePendingDescription(h volumeHandle) string {
+	return managedDescriptionForHandle(h) + restoreClaimPendingSuffix
 }
 
 func managedDescriptionForHandle(h volumeHandle) string {
@@ -554,8 +634,8 @@ func (b *qumuloBackend) CreateSnapshot(ctx context.Context, directoryID, suffix 
 	return b.conn.CreateSnapshot(ctx, directoryID, suffix)
 }
 
-func (b *qumuloBackend) FindSnapshot(ctx context.Context, directoryID, suffix string) (*qumulo.Snapshot, error) {
-	return b.conn.FindSnapshotBySuffix(ctx, directoryID, suffix)
+func (b *qumuloBackend) ListSnapshots(ctx context.Context, directoryID string) ([]qumulo.Snapshot, error) {
+	return b.conn.ListSnapshots(ctx, directoryID)
 }
 
 func (b *qumuloBackend) GetSnapshot(ctx context.Context, id string) (*qumulo.Snapshot, error) {
@@ -570,8 +650,24 @@ func (b *qumuloBackend) HasDriverSnapshots(ctx context.Context, directoryID stri
 	return b.conn.HasDriverSnapshots(ctx, directoryID)
 }
 
-func (b *qumuloBackend) CopySnapshotTree(ctx context.Context, sourcePath, sourceDirID, snapshotID, destPath string) error {
-	return b.conn.CopySnapshotTree(ctx, sourcePath, sourceDirID, snapshotID, destPath)
+func (b *qumuloBackend) SnapshotUsage(ctx context.Context, directoryID, snapshotID string) (int64, error) {
+	return (&qumuloRestoreFS{conn: b.conn}).usage(ctx, directoryID, snapshotID)
+}
+
+func (b *qumuloBackend) RestoreSnapshot(ctx context.Context, req restoreRequest) error {
+	return restoreSnapshotTree(ctx, &qumuloRestoreFS{conn: b.conn}, req, defaultRestoreLimits())
+}
+
+// contentSourceSpec is the canonical volume content source bound into the
+// immutable volume specification.
+type contentSourceSpec struct {
+	Kind              string `json:"kind"`
+	Version           int    `json:"version"`
+	Endpoint          string `json:"endpoint"`
+	RESTPort          string `json:"restPort"`
+	SnapshotID        string `json:"snapshotID"`
+	SourceDirectoryID string `json:"sourceDirectoryID"`
+	NameSuffix        string `json:"nameSuffix"`
 }
 
 type immutableVolumeSpec struct {
@@ -600,6 +696,9 @@ type immutableVolumeSpec struct {
 	SMBTrustee           qumulo.Identity `json:"smbTrustee,omitempty"`
 	InitialCapacity      int64           `json:"initialCapacity"`
 	InitialCapacityLimit int64           `json:"initialCapacityLimit,omitempty"`
+	// ContentSource is omitted for plain volumes so their fingerprint, and
+	// therefore every existing claim marker and handle, is unchanged.
+	ContentSource *contentSourceSpec `json:"contentSource,omitempty"`
 }
 
 func volumeSpecFingerprint(opts volumeOptions) (string, error) {
@@ -611,6 +710,7 @@ func volumeSpecFingerprint(opts volumeOptions) (string, error) {
 		RESTPort: opts.RESTPort, FSPath: opts.FSPath, ResourceName: opts.ResourceName, DirectoryMode: opts.DirectoryMode,
 		AllowedNetworks: networks, AllowAllHosts: opts.AllowAllHosts, QuotaEnabled: opts.QuotaEnabled, DeleteData: opts.DeleteData,
 		InitialCapacity: opts.RequestedCapacity, InitialCapacityLimit: opts.CapacityLimit,
+		ContentSource: opts.ContentSource,
 	}
 	if opts.Protocol == protocolNFS {
 		spec.NFSExportPath, spec.NFSRequirePrivileged, spec.NFSVersion = opts.NFSExportPath, opts.NFSRequirePrivileged, opts.NFSVersion
@@ -635,6 +735,23 @@ func managedDescription(opts volumeOptions) (string, error) {
 	description := fmt.Sprintf("Managed by %s; volume=%s; spec=%s", DefaultDriverName, opts.ResourceName, fingerprint)
 	if opts.OriginalDirectoryID != "" {
 		description += "; directory=" + opts.OriginalDirectoryID
+	}
+	return description, nil
+}
+
+// claimDescription is the description written when establishing or
+// re-establishing a claim: the managed description plus the pending marker
+// while a restore is unverified.
+func claimDescription(opts volumeOptions) (string, error) {
+	description, err := managedDescription(opts)
+	if err != nil {
+		return "", err
+	}
+	if opts.RestorePending {
+		if opts.ContentSource == nil || opts.OriginalDirectoryID == "" {
+			return "", fmt.Errorf("a pending restore claim requires a content source and directory")
+		}
+		description += restoreClaimPendingSuffix
 	}
 	return description, nil
 }
