@@ -1023,3 +1023,104 @@ func TestDeleteRetryRejectsRecreatedDirectory(t *testing.T) {
 		t.Fatalf("delete touched recreated volume: %#v", backend)
 	}
 }
+
+type retryCreateBackend struct {
+	*fakeBackend
+	created      bool
+	id           string
+	deleteFails  bool
+	createCount  int
+	cleanupCount int
+}
+
+func (b *retryCreateBackend) EnsureOwnedDirectory(_ context.Context, path, expected string) (*qumulo.FileAttributes, error) {
+	if expected != "" {
+		if !b.created || b.id != expected {
+			return nil, errVolumeConflict
+		}
+		return &qumulo.FileAttributes{ID: b.id, Path: path}, nil
+	}
+	if b.created {
+		return nil, errVolumeConflict
+	}
+	b.created = true
+	b.createCount++
+	b.id = fmt.Sprintf("id-%d", b.createCount)
+	b.directory = path
+	b.attrs = &qumulo.FileAttributes{ID: b.id, Path: path}
+	return b.attrs, nil
+}
+func (b *retryCreateBackend) EnsurePendingDirectory(ctx context.Context, path, id string) (*qumulo.FileAttributes, error) {
+	return b.EnsureOwnedDirectory(ctx, path, id)
+}
+func (b *retryCreateBackend) CleanupUnclaimedDirectory(ctx context.Context, opts volumeOptions, id string) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	b.cleanupCount++
+	if id != b.id {
+		return false, errVolumeConflict
+	}
+	if b.deleteFails {
+		return false, errors.New("delete failed")
+	}
+	b.created = false
+	return true, nil
+}
+func TestCreateRetryAfterClaimFailure(t *testing.T) {
+	for _, proto := range []string{"nfs", "smb"} {
+		for _, deleteFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deleteFails=%v", proto, deleteFails), func(t *testing.T) {
+				cfg := Config{Name: DefaultDriverName, Mode: "controller", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", BasePath: "/volumes", HandleKey: testHandleKey}
+				b := &retryCreateBackend{fakeBackend: &fakeBackend{ensureErr: errors.New("transient claim failure")}, deleteFails: deleteFails}
+				d := New(cfg, nil)
+				d.connector = storageBackendConnector{backend: b}
+				params := map[string]string{"protocol": proto, "allowedNetworks": "10.0.0.0/8", "quotaEnabled": "false"}
+				if proto == "smb" {
+					params["smbTrusteeAuthID"] = "42"
+				}
+				req := &csi.CreateVolumeRequest{Name: "claim", Parameters: params, VolumeCapabilities: []*csi.VolumeCapability{mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)}}
+				if _, err := d.CreateVolume(context.Background(), req); err == nil {
+					t.Fatal("expected claim failure")
+				}
+				if b.cleanupCount != 1 {
+					t.Fatalf("cleanup calls=%d", b.cleanupCount)
+				}
+				b.ensureErr = nil
+				if _, err := d.CreateVolume(context.Background(), req); err != nil {
+					t.Fatalf("retry: %v", err)
+				}
+				want := 2
+				if deleteFails {
+					want = 1
+				}
+				if b.createCount != want {
+					t.Fatalf("creates=%d want=%d", b.createCount, want)
+				}
+			})
+		}
+	}
+}
+
+type invalidMountMounter struct{ fakeMounter }
+
+func (m *invalidMountMounter) Mount(ctx context.Context, source, target, fs string, options []string) error {
+	if err := m.fakeMounter.Mount(ctx, source, target, fs, options); err != nil {
+		return err
+	}
+	m.record.Source = "wrong:/share"
+	return nil
+}
+func TestNodePublishUnmountsFailedVerification(t *testing.T) {
+	root := secureTempDir(t)
+	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Address: "unix://" + filepath.Join(root, "csi.sock"), Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
+	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
+	id, _ := h.encode(cfg.HandleKey)
+	m := &invalidMountMounter{}
+	d := New(cfg, nil)
+	d.mounter = m
+	_, err := d.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: id, TargetPath: filepath.Join(root, "pods", "a"), VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)})
+	if status.Code(err) != codes.FailedPrecondition || m.mounted || m.unmountCalls != 1 {
+		t.Fatalf("err=%v mounted=%v unmounts=%d", err, m.mounted, m.unmountCalls)
+	}
+}

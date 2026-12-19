@@ -79,6 +79,42 @@ func (b *qumuloBackend) EnsureOwnedDirectory(ctx context.Context, fsPath, expect
 	return attrs, nil
 }
 
+// EnsurePendingDirectory only reuses an ID recorded after a successful create.
+func (b *qumuloBackend) EnsurePendingDirectory(ctx context.Context, fsPath, id string) (*qumulo.FileAttributes, error) {
+	attrs, err := b.conn.FileAttributes(ctx, fsPath)
+	if err != nil {
+		if api, ok := qumulo.AsAPIError(err); ok && api.IsNotFound() {
+			return b.EnsureOwnedDirectory(ctx, fsPath, "")
+		}
+		return nil, err
+	}
+	if attrs == nil || attrs.ID != id {
+		return nil, fmt.Errorf("%w: pending directory identity changed", errVolumeConflict)
+	}
+	return attrs, nil
+}
+
+// CleanupUnclaimedDirectory never recursively deletes or follows a path that
+// may now refer to a different object. A claim or uncertain read prevents it.
+func (b *qumuloBackend) CleanupUnclaimedDirectory(ctx context.Context, opts volumeOptions, id string) (bool, error) {
+	check := opts
+	check.OriginalDirectoryID = ""
+	if err := b.CheckVolume(ctx, &check); err != nil {
+		return false, err
+	}
+	if check.OriginalDirectoryID != "" {
+		return false, nil
+	}
+	_, err := b.conn.DoJSON(ctx, http.MethodDelete, "/v1/files/"+url.PathEscape(id), nil, nil, nil, nil)
+	if err != nil {
+		if api, ok := qumulo.AsAPIError(err); ok && api.IsNotFound() {
+			return true, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func (b *qumuloBackend) SetDirectoryMode(ctx context.Context, fsPath, id, mode string) (*qumulo.FileAttributes, error) {
 	attrs, err := b.conn.FileAttributes(ctx, fsPath)
 	if err != nil || attrs == nil || attrs.ID != id {
@@ -309,6 +345,9 @@ func (b *qumuloBackend) PrepareVolumeDeletion(ctx context.Context, h volumeHandl
 			if export.Description != managedDescription {
 				return fmt.Errorf("%w: NFS export ownership marker changed; refusing to overwrite it", errVolumeIdentityChanged)
 			}
+			if !usableCSIETag(export.ETag) {
+				return fmt.Errorf("%w: NFS export has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
+			}
 			_, err = b.conn.PatchNFSExport(ctx, h.ResourceID, qumulo.PatchNFSExportRequest{Description: &description}, qumulo.NFSExportWriteOptions{IfMatch: export.ETag})
 			if retry, failed := classifyDeletionClaimWriteError(err); failed != nil {
 				return failed
@@ -330,6 +369,9 @@ func (b *qumuloBackend) PrepareVolumeDeletion(ctx context.Context, h volumeHandl
 			}
 			if share.Description != managedDescription {
 				return fmt.Errorf("%w: SMB share ownership marker changed; refusing to overwrite it", errVolumeIdentityChanged)
+			}
+			if !usableCSIETag(share.ETag) {
+				return fmt.Errorf("%w: SMB share has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
 			}
 			_, err = b.conn.PatchSMBShare(ctx, h.ResourceID, qumulo.PatchSMBShareRequest{Description: &description}, qumulo.SMBShareWriteOptions{IfMatch: share.ETag})
 			if retry, failed := classifyDeletionClaimWriteError(err); failed != nil {
@@ -411,6 +453,9 @@ func (b *qumuloBackend) DeleteVolumeResource(ctx context.Context, h volumeHandle
 			if export.Description != expectedDescription {
 				return fmt.Errorf("%w: refusing to delete an NFS export whose ownership marker changed", errVolumeIdentityChanged)
 			}
+			if !usableCSIETag(export.ETag) {
+				return fmt.Errorf("%w: NFS export has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
+			}
 			etag = export.ETag
 			if err := b.conn.DeleteNFSExport(ctx, h.ResourceID, etag); err != nil {
 				if retry, done := classifyConditionalDeleteError(err); done {
@@ -434,6 +479,9 @@ func (b *qumuloBackend) DeleteVolumeResource(ctx context.Context, h volumeHandle
 			}
 			if share.Description != expectedDescription {
 				return fmt.Errorf("%w: refusing to delete an SMB share whose ownership marker changed", errVolumeIdentityChanged)
+			}
+			if !usableCSIETag(share.ETag) {
+				return fmt.Errorf("%w: SMB share has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
 			}
 			etag = share.ETag
 			if err := b.conn.DeleteSMBShare(ctx, h.ResourceID, etag); err != nil {
@@ -551,4 +599,9 @@ func managedVolumeName(description string) string {
 	rest := strings.TrimPrefix(description, prefix)
 	name, _, _ := strings.Cut(rest, ";")
 	return name
+}
+
+func usableCSIETag(etag string) bool {
+	etag = strings.TrimSpace(etag)
+	return etag != "" && !strings.HasPrefix(etag, "W/")
 }

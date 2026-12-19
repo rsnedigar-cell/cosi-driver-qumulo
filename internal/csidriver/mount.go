@@ -277,8 +277,34 @@ func validateRequestedMountOptions(record mountRecord, requested []string, readO
 			continue
 		}
 		if _, value, found := strings.Cut(option, "="); found {
-			if got, ok := state.values[key]; !ok || got != value {
+			got, ok := state.values[key]
+			matched := ok && got == value
+			switch key {
+			case "actimeo":
+				if !matched && (record.FSType == "nfs" || record.FSType == "nfs4") {
+					matched = true
+					for _, component := range []string{"acregmin", "acregmax", "acdirmin", "acdirmax"} {
+						if state.values[component] != value {
+							matched = false
+						}
+					}
+				}
+			case "lookupcache":
+				matched = matched || (value == "positive" && got == "pos") || (value == "all" && !ok)
+			case "rsize", "wsize":
+				requested, reqErr := strconv.ParseUint(value, 10, 32)
+				actual, gotErr := strconv.ParseUint(got, 10, 32)
+				matched = ok && reqErr == nil && gotErr == nil && actual > 0 && actual <= requested
+			}
+			if !matched {
 				return fmt.Errorf("existing mount does not contain requested option %q", key)
+			}
+			continue
+		}
+		opposites := map[string]string{"exec": "noexec", "atime": "noatime", "async": "sync"}
+		if opposite, isDefault := opposites[key]; isDefault {
+			if state.flags[opposite] {
+				return fmt.Errorf("existing mount contradicts requested option %q", key)
 			}
 			continue
 		}
@@ -394,13 +420,17 @@ func ensurePrivateStateDirectory(stateDir string) error {
 	if err := validateStateOwner(info); err != nil {
 		return err
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("CSI state directory %q must have mode 0700; correct host permissions", stateDir)
-	}
 	if err := os.Chmod(stateDir, 0o700); err != nil {
 		return fmt.Errorf("secure CSI state directory: %w", err)
 	}
-	return nil
+	info, err = os.Lstat(stateDir)
+	if err != nil {
+		return fmt.Errorf("verify CSI state directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeSetuid|os.ModeSetgid|os.ModeSticky|os.ModePerm) != 0o700 {
+		return fmt.Errorf("CSI state directory %q must have mode 0700", stateDir)
+	}
+	return validateStateOwner(info)
 }
 
 func writeSMBCredentials(stateDir string, secrets map[string]string) (string, func(), error) {
