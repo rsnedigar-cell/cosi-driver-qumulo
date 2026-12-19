@@ -109,7 +109,7 @@ until independent restore is proven. Assumed REST shapes pending a live lock:
 | `GET /v3/snapshots/` | Required `filter` query; `{entries, paging}`; `id` is a JSON number |
 | `DELETE /v3/snapshots/{id}` | 202; 404 treated as success |
 | Directory listing | `GET /v1/files/{ref}/entries/?snapshot=<id>` |
-| File restore | `POST /v1/files/{dest}/copy-chunk` with `source_path`/`source_id` + `source_snapshot` |
+| File restore | `POST /v1/files/{dest}/copy-chunk` with `source_id` + `source_snapshot`; continuations bind and forward `source_stream_id`/`source_etag` |
 | Feature floor | Directory snapshots gated at Core 5.3.3 (pending confirmation of the v3 introducing version) |
 
 Remaining validation gaps, stated plainly: AD/LDAP SMB trustees were not

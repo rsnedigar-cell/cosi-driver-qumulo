@@ -299,8 +299,9 @@ from asking the driver to delete the volume at all.
 ## Snapshots
 
 The CSI driver can create Qumulo directory snapshots and restore them into
-**new** volumes. Create, delete, list, and restore are implemented; they are
-unit-tested against a fake Qumulo server and **not yet live-verified**.
+**new** volumes. Create, delete, and restore are implemented (`ListSnapshots`
+is not — see below); they are unit-tested against a fake Qumulo server and
+**not yet live-verified**.
 Qumulo snapshots are copy-on-write and instantaneous. Restore walks the
 snapshot and copies files server-side, so restore time grows with data size.
 
@@ -379,7 +380,7 @@ provisioner default, `120s` (Helm `csi.controller.provisionerTimeout`;
 Kustomize `deploy/csi/base/controller.yaml` — the snapshots overlay keeps
 that value; edit the provisioner args list there to tune). The snapshotter
 default (`300s`; Helm `csi.controller.snapshotterTimeout`) bounds
-snapshot create/delete/list RPCs, not the restore copy.
+snapshot create/delete RPCs, not the restore copy.
 
 The copy itself is bounded by `QUMULO_CSI_RESTORE_TIMEOUT`, a Go duration
 such as `2h` or `1h30m` (the driver refuses values under one minute at
@@ -410,25 +411,67 @@ Symlinks and special files (devices, FIFOs, sockets) are not copied: any
 such entry fails the whole restore explicitly (`FailedPrecondition`) and
 the destination is never published as a usable volume. Names the REST
 client cannot create fail the same way. Check for symlinks/special files
-in a source tree before promising a restore from it.
+in a source tree before promising a restore from it. When Core reports
+them, the restore is rejected from the snapshot's `/aggregates/` totals
+**before** any staging is written; the copy itself still rejects such
+entries as a backstop.
+
+Two further fail-closed rules protect the copy. Every directory listing
+page must report `child_count`, stable across pages, matching the entries
+actually listed — a page without it (or a count that changes mid-listing)
+aborts the restore rather than trusting an unverifiable tree. And a
+multi-request file copy binds `source_stream_id`/`source_etag` from the
+first copy-chunk continuation, requires them (and the source identity)
+to stay identical in every later continuation, and forwards them on
+every later request; a continuation that changes source, stalls, or
+carries an unusable validator fails the restore.
+
+Restore ownership across replicas: both packages run two controller
+replicas, and the pending claim in the export/share description carries
+the owning job's token and a lease sequence while a copy runs —
+`; restore=pending; owner=<token>; lease=<n>` (a new claim is bare
+`; restore=pending`; a released claim keeps its sequence with no owner:
+`; restore=pending; lease=<n>`). Only the owner may write into the
+staging directory; it renews the lease roughly every 20 seconds while
+its job runs. A `CreateVolume` on another replica for the same claim
+answers `Aborted` (“a snapshot restore into this volume is running on
+another controller replica; retry later”) instead of copying in
+parallel. If the owning replica crashes (or restarts with a new token),
+another replica takes the claim over only after observing it unchanged
+for the full lease — about 2 minutes. An owner that loses its claim
+stops writing and deletes nothing. A job that fails for any other reason
+releases the claim (`owner=` removed, lease incremented) once all of its
+requests have returned, so a retry on any replica resumes at once. A
+permanent failure (for example an unsupported entry) for an exact
+request is remembered for about 10 minutes and answered from memory,
+instead of re-staging, re-copying, and re-deleting on every retry.
 
 If a restore then fails permanently (for example an unsupported entry) on
 a volume whose StorageClass sets `deleteData: "false"`, the driver keeps
-the unpublished staging claim — marked `restore=pending` in the
-export/share description — and logs `remove it manually` with the path,
-because deleting user data was opted out of. The claim is never returned
-as a usable volume, but it blocks reusing the name until it is removed.
-Manual cleanup, in order:
+the unpublished staging claim — marked `restore=pending` (with its
+`lease=<n>` sequence, and no `owner=`) in the export/share description —
+and logs `remove it manually` with the path, because deleting user data
+was opted out of. The claim is never returned as a usable volume, but it
+blocks reusing the name until it is removed. **Do not remove a claim
+whose lease is still live**: if the description carries `owner=<token>`
+and the lease is still advancing (or changed within the last ~2
+minutes), a copy is running on some replica — leave the staging alone
+and let the provisioner retry (`Aborted`) or the lease expire. Manual
+cleanup, in order:
 
 1. Delete the restore PVC so the provisioner stops retrying (the staging
    was never published and no workload can be using it).
-2. Verify the staging path is `<basePath>/<protocol>/<resource-name>` for
+2. Re-read the export/share description and confirm the claim is no
+   longer owned (`owner=` absent) with a lease that has stopped
+   advancing; if an `owner=` is present and the lease is still live,
+   stop here and wait — that replica may still be writing.
+3. Verify the staging path is `<basePath>/<protocol>/<resource-name>` for
    that PVC and that it resolves to the same directory ID the claim
    carries; refuse to proceed if the path now names a different object.
-3. Remove its NFS export or SMB share, then tree-delete the staging
+4. Remove its NFS export or SMB share, then tree-delete the staging
    directory by that verified ID. Never delete by path alone when the ID
    does not match, and never touch the source directory or snapshot.
-4. Retry the provision with a corrected source (a snapshot containing a
+5. Retry the provision with a corrected source (a snapshot containing a
    symlink or special file can never restore successfully).
 
 Snapshot IDs are compact `qs2:` handles:
@@ -489,14 +532,17 @@ as a shortcut around the retained-snapshot guard.
 Users will see a `.snapshot/` directory inside NFS/SMB mounts. Restores skip
 that directory and never recurse into it.
 
-ListSnapshots **is** implemented and advertised when snapshots are
-enabled (`CreateSnapshot`, `DeleteSnapshot`, `ListSnapshots`, and restore
-as a `CreateVolume` content source); with snapshots disabled the driver
-advertises no snapshot capability, `CreateSnapshot`/`ListSnapshots`
-return `Unimplemented`, and `DeleteSnapshot` alone stays available to
-clean up snapshots taken earlier. Each listed entry carries the
-`source_volume_id` of its source volume, and listing can be filtered by
-snapshot ID and/or source volume ID.
+ListSnapshots is **not** implemented or advertised, in either mode. The
+driver never advertises `LIST_SNAPSHOTS` and does not implement the RPC,
+so it falls through to the embedded `Unimplemented` handler: a CSI
+volume ID is a signed handle that cannot be reconstructed from Core
+state, so a listing could not populate the required `source_volume_id`
+of every entry. When snapshots are enabled the driver advertises
+`CREATE_DELETE_SNAPSHOT` (`CreateSnapshot`, `DeleteSnapshot`, and
+restore as a `CreateVolume` content source); with snapshots disabled it
+advertises no snapshot capability, `CreateSnapshot` returns
+`Unimplemented`, and `DeleteSnapshot` alone stays available to clean up
+snapshots taken earlier.
 
 Cloning, group snapshots, snapshot expiry/scheduling, raw
 block volumes, Windows node mounting, tenant-aware preview APIs, and volume

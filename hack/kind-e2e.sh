@@ -266,8 +266,10 @@ if helm template ci deploy/helm/cosi-driver-qumulo \
 fi
 grep -q 'csi.snapshots.enabled=true requires csi.enabled=true' "$TMP/helm-snap-guard.err" \
   || fail "helm snapshots guard error must explain the csi.enabled=true requirement"
-# Docs must not regress to the contradicted claims (synchronous copy,
-# ListSnapshots unsupported, expiration:"").
+# Docs must not regress to contradicted claims (synchronous copy,
+# expiration:"") and must keep the truthful ListSnapshots statement:
+# the RPC is not implemented/advertised (source_volume_id cannot be
+# reconstructed from Core state) and falls through to Unimplemented.
 grep -q 'QUMULO_CSI_RESTORE_TIMEOUT' docs/csi.md \
   || fail "docs/csi.md must document QUMULO_CSI_RESTORE_TIMEOUT"
 grep -q 'restore=pending' docs/csi.md \
@@ -276,9 +278,15 @@ grep -q 'qs2:' docs/csi.md \
   || fail "docs/csi.md must document the qs2 snapshot ID format"
 grep -qi 'delete snapshots before disabling' docs/csi.md \
   || fail "docs/csi.md must document deleting snapshots before disabling"
-if grep -q 'Cloning, ListSnapshots' docs/csi.md; then
-  fail "docs/csi.md must not list ListSnapshots as unsupported"
+grep -q 'ListSnapshots is \*\*not\*\*' docs/csi.md \
+  || fail "docs/csi.md must state ListSnapshots is not supported/advertised"
+if grep -q 'ListSnapshots \*\*is\*\* implemented' docs/csi.md; then
+  fail "docs/csi.md must not claim ListSnapshots is implemented/advertised"
 fi
+grep -q 'owner=' docs/csi.md \
+  || fail "docs/csi.md must document the restore claim owner/lease format"
+grep -q 'another controller replica' docs/csi.md \
+  || fail "docs/csi.md must document cross-replica restore Aborted/takeover"
 if grep -q 'expiration:""' docs/status.md; then
   fail "docs/status.md must send expiration: null, not expiration:\"\""
 fi

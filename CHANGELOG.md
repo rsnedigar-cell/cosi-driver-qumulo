@@ -86,7 +86,10 @@
   driver's credentials-map key), waiting for the grant and that key to
   appear before asserting the Secret.
 - **CSI volume snapshots** for `file.qumulo.com`: CreateSnapshot, DeleteSnapshot,
-  ListSnapshots, and restore into a new volume from a snapshot dataSource.
+  and restore into a new volume from a snapshot dataSource. `ListSnapshots`
+  is not supported or advertised (a CSI volume ID cannot be reconstructed
+  from Core state, so `source_volume_id` cannot be populated for every
+  entry); the RPC returns `Unimplemented`.
   Qumulo directory snapshots are instantaneous; restore is a server-side tree copy. The
   snapshotter sidecar is off by default (Helm `csi.snapshots.enabled`,
   Kustomize overlay `deploy/csi/snapshots`) so clusters without snapshot CRDs
