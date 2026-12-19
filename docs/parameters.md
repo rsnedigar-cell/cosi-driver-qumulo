@@ -104,7 +104,10 @@ The sidecar serializes driver credentials into `BucketInfo.spec.secretS3`:
 | `endpoint` | `https://<host>:9000` |
 | `region` | class `region` |
 
-The credentials map key is `"s3"`. The usual mount path is `/cosi/BucketInfo`.
+The driver's credentials map key is `"s3"`, but that is not a Secret key:
+the COSI sidecar stores the serialized document in the consumer Secret
+under the key `BucketInfo`, mounted as the file `/cosi/BucketInfo` when
+the whole Secret is mounted at `/cosi`.
 
 ## CSI StorageClass summary
 

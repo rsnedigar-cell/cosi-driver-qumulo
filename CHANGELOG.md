@@ -81,6 +81,10 @@
   conditions), renames the Namespace object for
   `KIND_E2E_APP_NAMESPACE` overrides, and substitutes the e2e ports as
   quoted strings so `restPort`/`s3Port` are never applied as integers.
+  It also reads the BucketInfo document from the consumer Secret's
+  `BucketInfo` key (the COSI v0.2.2 sidecar key; `"s3"` is only the
+  driver's credentials-map key), waiting for the grant and that key to
+  appear before asserting the Secret.
 
 ## 0.2.0 - 2026-08-17
 
