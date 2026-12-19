@@ -147,6 +147,8 @@ func (c *Connection) FindSnapshotBySuffix(ctx context.Context, sourceFileID, nam
 
 // DeleteSnapshot waits for deletion to be confirmed by a 404. A 202 only
 // accepts the request; a timeout leaves the snapshot protected by the caller.
+// Poll for at most one second per call, or until the caller deadline, so the
+// controller can report an accepted but unfinished delete and retry safely.
 func (c *Connection) DeleteSnapshot(ctx context.Context, id string) error {
 	return c.DeleteSnapshotIfMatch(ctx, id, "")
 }
@@ -156,8 +158,15 @@ func (c *Connection) DeleteSnapshotIfMatch(ctx context.Context, id, etag string)
 	if err := validateSnapshotID(id); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
+	pending := func() error {
+		if parent.Err() != nil {
+			return fmt.Errorf("%w: snapshot %s: %w", ErrSnapshotDeletionInProgress, id, parent.Err())
+		}
+		return fmt.Errorf("%w: snapshot %s", ErrSnapshotDeletionInProgress, id)
+	}
 	var headers http.Header
 	if etag != "" {
 		headers = http.Header{"If-Match": []string{etag}}
@@ -176,7 +185,7 @@ func (c *Connection) DeleteSnapshotIfMatch(ctx context.Context, id, etag string)
 				return nil
 			}
 			if ctx.Err() != nil {
-				return fmt.Errorf("%w: snapshot %s: %w", ErrSnapshotDeletionInProgress, id, ctx.Err())
+				return pending()
 			}
 			return err
 		}
@@ -186,7 +195,7 @@ func (c *Connection) DeleteSnapshotIfMatch(ctx context.Context, id, etag string)
 			if !timer.Stop() {
 				<-timer.C
 			}
-			return fmt.Errorf("%w: snapshot %s: %w", ErrSnapshotDeletionInProgress, id, ctx.Err())
+			return pending()
 		case <-timer.C:
 		}
 	}
@@ -227,7 +236,8 @@ type snapshotCopyJob struct {
 
 // CopySnapshotTree walks a snapshot (skipping .snapshot) and copies files
 // server-side into destPath. Directories are created with the recorded mode.
-// Restore cost is proportional to data size.
+// Restore cost is proportional to data size. This legacy helper is not the
+// CSI production restore engine; CSI uses its own bounded, owned restore.
 func (c *Connection) CopySnapshotTree(ctx context.Context, sourcePath, sourceDirID, snapshotID, destPath string) error {
 	if strings.TrimSpace(snapshotID) == "" {
 		return fmt.Errorf("snapshot id is required")

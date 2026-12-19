@@ -21,8 +21,12 @@ func (c *Connection) CreateDirectory(ctx context.Context, parent, name string) (
 	if err := validateDirectoryName(name); err != nil {
 		return nil, err
 	}
+	requestPath, err := filePath(parent, "/entries/")
+	if err != nil {
+		return nil, err
+	}
 	var out FileAttributes
-	_, err := c.DoJSON(ctx, http.MethodPost, filePath(parent, "/entries/"), nil, nil, createDirectoryRequest{
+	_, err = c.DoJSON(ctx, http.MethodPost, requestPath, nil, nil, createDirectoryRequest{
 		Name:   name,
 		Action: "CREATE_DIRECTORY",
 	}, &out)
@@ -57,8 +61,12 @@ func (c *Connection) createFile(ctx context.Context, parent, name, verifier stri
 	if err := validateDirectoryName(name); err != nil {
 		return nil, err
 	}
+	requestPath, err := filePath(parent, "/entries/")
+	if err != nil {
+		return nil, err
+	}
 	var out FileAttributes
-	_, err := c.DoJSON(ctx, http.MethodPost, filePath(parent, "/entries/"), nil, nil, createDirectoryRequest{
+	_, err = c.DoJSON(ctx, http.MethodPost, requestPath, nil, nil, createDirectoryRequest{
 		Name:     name,
 		Action:   "CREATE_FILE",
 		Verifier: verifier,

@@ -33,8 +33,8 @@ var FeatureMinima = map[string]string{
 	FeatureBucketPolicy:  "7.1.0",
 	FeatureQuota:         "5.3.3",
 	FeatureTreeDelete:    "5.3.3",
-	// Directory snapshots predate the driver's 7.2 floor. The v3 REST
-	// surface is pending a live lock against Core 7.9.2.2.
+	// Provisional feature floor; the v3 REST surface requires live
+	// qualification against the target Core 7.11 release.
 	FeatureSnapshots: "5.3.3",
 }
 
