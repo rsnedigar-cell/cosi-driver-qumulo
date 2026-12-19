@@ -25,7 +25,8 @@ be combined:
 
 | Secret | Mounted or supplied to | Required keys | Purpose |
 |---|---|---|---|
-| `qumulo-cosi-creds` | COSI driver and CSI controller; never CSI node | `token`, or `username` + `password`; optional `ca.crt` | Administrative Qumulo REST operations |
+| `qumulo-cosi-creds` | COSI driver only | `token`, or `username` + `password`; optional `ca.crt` | COSI administrative Qumulo REST operations |
+| `qumulo-csi-creds` | CSI controller only; never CSI node | exactly one of `token` or `username` + `password`; optional `ca.crt` | CSI administrative Qumulo REST operations |
 | `qumulo-csi-handle-key` | CSI controller and every CSI node | `key`, at least 32 bytes | HMAC authentication of CSI volume handles |
 | `qumulo-smb-credentials` | Kubelet passes it only to SMB `NodePublishVolume` | `username` + `password`; optional `domain` | SMB data-plane mount authentication |
 
@@ -64,7 +65,7 @@ Create the controller and SMB Secrets separately:
 # password; use that same value in the Kubernetes Secret below.
 qq auth_add_user --name k8s-smb --password
 
-kubectl create secret generic qumulo-cosi-creds \
+kubectl create secret generic qumulo-csi-creds \
   --namespace qumulo-cosi \
   --from-literal=token='PASTE_THE_QUMULO_ACCESS_TOKEN' \
   --from-file=ca.crt=./qumulo-ca.crt
@@ -139,7 +140,7 @@ top-level root from `/` by itself.
    ```bash
    cd deploy/csi
    kustomize edit set image \
-     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0"
+     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0-csi"
    cd ../..
    ```
 
@@ -188,9 +189,15 @@ one-off `--set image.repository=...` remaining in effect when it is omitted
 from an upgrade. Use `--reuse-values` only when retaining every previous
 release override is intentional.
 
-The chart uses `qumulo.existingSecret` for the controller REST credential and
-`csi.handleKeySecret` for the handle key. The defaults are
-`qumulo-cosi-creds` and `qumulo-csi-handle-key`. See the chart
+The chart uses `qumulo.existingSecret` for the COSI controller credential,
+`csi.existingSecret` (default `qumulo-csi-creds`) for the CSI controller
+credential, and `csi.handleKeySecret` for the handle key. The COSI and CSI
+Secrets are separate by design: CSI rejects a Secret combining a token with
+username/password, while COSI warns and prefers the token, so sharing one
+Secret makes rotation unpredictable. Rotate each Secret atomically with
+exactly one authentication method. Existing releases that pointed CSI at
+`qumulo-cosi-creds` keep working by setting `csi.existingSecret=qumulo-cosi-creds`
+until the dedicated Secret is created. See the chart
 [`values.yaml`](../deploy/helm/cosi-driver-qumulo/values.yaml) and
 [`README.md`](../deploy/helm/cosi-driver-qumulo/README.md).
 

@@ -61,6 +61,8 @@ spec:
           args:
             - --csi-address=/csi/csi.sock
             - --probe-timeout=3s
+            # Host-network liveness port. Helm parameterizes this as
+            # csi.node.livenessPort; keep all three 9809s in sync here.
             - --http-endpoint=127.0.0.1:9809
             - --v=2
           resources:

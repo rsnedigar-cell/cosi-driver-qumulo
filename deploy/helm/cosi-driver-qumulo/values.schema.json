@@ -1,216 +1,688 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
-  "required": ["replicaCount", "image", "sidecar", "driverName", "metrics", "qumulo", "serviceAccount", "rbac", "csi"],
+  "required": [
+    "cosi",
+    "replicaCount",
+    "image",
+    "sidecar",
+    "driverName",
+    "metrics",
+    "qumulo",
+    "serviceAccount",
+    "rbac",
+    "csi"
+  ],
   "properties": {
-    "replicaCount": { "type": "integer", "minimum": 1 },
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 1
+    },
     "image": {
       "type": "object",
-      "required": ["repository", "tag", "digest", "pullPolicy"],
+      "required": [
+        "repository",
+        "tag",
+        "digest",
+        "pullPolicy"
+      ],
       "properties": {
-        "repository": { "type": "string", "minLength": 1 },
-        "tag": { "type": "string", "minLength": 1 },
-        "digest": { "type": "string", "pattern": "^$|^sha256:[a-f0-9]{64}$" },
-        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
-      }
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^$|^sha256:[a-f0-9]{64}$"
+        },
+        "pullPolicy": {
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "sidecar": {
       "type": "object",
-      "required": ["image", "resources"],
+      "required": [
+        "image",
+        "resources"
+      ],
       "properties": {
-        "image": { "type": "string", "minLength": 1 },
-        "resources": { "type": "object" }
-      }
+        "image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resources": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
     },
-    "driverName": { "type": "string", "minLength": 1 },
+    "driverName": {
+      "type": "string",
+      "minLength": 1
+    },
     "metrics": {
       "type": "object",
-      "required": ["enabled", "port", "service"],
+      "required": [
+        "enabled",
+        "port",
+        "service"
+      ],
       "properties": {
-        "enabled": { "type": "boolean" },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "enabled": {
+          "type": "boolean"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
         "service": {
           "type": "object",
-          "required": ["enabled", "type", "annotations"],
+          "required": [
+            "enabled",
+            "type",
+            "annotations"
+          ],
           "properties": {
-            "enabled": { "type": "boolean" },
-            "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
-            "annotations": { "type": "object" }
-          }
+            "enabled": {
+              "type": "boolean"
+            },
+            "type": {
+              "enum": [
+                "ClusterIP",
+                "NodePort",
+                "LoadBalancer"
+              ]
+            },
+            "annotations": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
         }
-      }
+      },
+      "additionalProperties": false
     },
     "qumulo": {
       "type": "object",
-      "required": ["endpoint", "restPort", "s3Port", "region", "basePath", "versionFloor", "existingSecret"],
+      "required": [
+        "endpoint",
+        "restPort",
+        "s3Port",
+        "region",
+        "basePath",
+        "versionFloor",
+        "existingSecret",
+        "caFile",
+        "insecureSkipTLSVerify"
+      ],
       "properties": {
-        "endpoint": { "type": "string", "minLength": 1 },
-        "restPort": { "type": "string", "pattern": "^[0-9]+$" },
-        "s3Port": { "type": "string", "pattern": "^[0-9]+$" },
-        "region": { "type": "string", "minLength": 1 },
-        "basePath": { "type": "string", "pattern": "^/" },
-        "versionFloor": { "type": "string", "minLength": 1 },
-        "existingSecret": { "type": "string", "minLength": 1 }
-      }
+        "endpoint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "restPort": {
+          "type": "string",
+          "pattern": "^[0-9]+$"
+        },
+        "s3Port": {
+          "type": "string",
+          "pattern": "^[0-9]+$"
+        },
+        "region": {
+          "type": "string",
+          "minLength": 1
+        },
+        "basePath": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "versionFloor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "existingSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "caFile": {
+          "type": "string"
+        },
+        "insecureSkipTLSVerify": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
     },
     "serviceAccount": {
       "type": "object",
-      "required": ["create", "name", "annotations"],
+      "required": [
+        "create",
+        "name",
+        "annotations"
+      ],
       "properties": {
-        "create": { "type": "boolean" },
-        "name": { "type": "string" },
-        "annotations": { "type": "object" }
-      }
+        "create": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "annotations": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
     },
     "rbac": {
       "type": "object",
-      "required": ["create"],
-      "properties": { "create": { "type": "boolean" } }
+      "required": [
+        "create"
+      ],
+      "properties": {
+        "create": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
     },
     "csi": {
       "type": "object",
-      "required": ["enabled", "driverName", "dataServer", "basePath", "allowedNetworks", "existingSecret", "handleKeySecret", "caFile", "insecureSkipTLSVerify", "rbac", "serviceAccount", "controller", "node", "storageClasses"],
+      "required": [
+        "enabled",
+        "driverName",
+        "dataServer",
+        "basePath",
+        "allowedNetworks",
+        "existingSecret",
+        "handleKeySecret",
+        "caFile",
+        "insecureSkipTLSVerify",
+        "rbac",
+        "serviceAccount",
+        "controller",
+        "node",
+        "storageClasses"
+      ],
       "properties": {
-        "enabled": { "type": "boolean" },
-        "image": { "type": "string" },
-        "imageDigest": { "type": "string", "pattern": "^$|^sha256:[a-f0-9]{64}$" },
-        "driverName": { "type": "string", "minLength": 1, "maxLength": 63 },
-        "dataServer": { "type": "string" },
-        "basePath": { "type": "string", "pattern": "^/[^/].*" },
+        "enabled": {
+          "type": "boolean"
+        },
+        "image": {
+          "type": "string"
+        },
+        "imageDigest": {
+          "type": "string",
+          "pattern": "^$|^sha256:[a-f0-9]{64}$"
+        },
+        "driverName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63
+        },
+        "dataServer": {
+          "type": "string"
+        },
+        "basePath": {
+          "type": "string",
+          "pattern": "^/[^/].*"
+        },
         "allowedNetworks": {
           "type": "array",
           "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^\\s,;]+$" }
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "^[^\\s,;]+$"
+          }
         },
-        "existingSecret": { "type": "string" },
-        "handleKeySecret": { "type": "string", "minLength": 1 },
-        "caFile": { "type": "string" },
-        "insecureSkipTLSVerify": { "type": "boolean" },
+        "existingSecret": {
+          "type": "string"
+        },
+        "handleKeySecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "caFile": {
+          "type": "string"
+        },
+        "insecureSkipTLSVerify": {
+          "type": "boolean"
+        },
         "rbac": {
           "type": "object",
-          "required": ["create"],
-          "properties": { "create": { "type": "boolean" } }
+          "required": [
+            "create"
+          ],
+          "properties": {
+            "create": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         },
         "serviceAccount": {
           "type": "object",
-          "required": ["create", "controllerName", "nodeName", "annotations"],
+          "required": [
+            "create",
+            "controllerName",
+            "nodeName",
+            "annotations"
+          ],
           "properties": {
-            "create": { "type": "boolean" },
-            "controllerName": { "type": "string" },
-            "nodeName": { "type": "string" },
-            "annotations": { "type": "object" }
-          }
+            "create": {
+              "type": "boolean"
+            },
+            "controllerName": {
+              "type": "string"
+            },
+            "nodeName": {
+              "type": "string"
+            },
+            "annotations": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
         },
         "controller": {
           "type": "object",
-          "required": ["replicaCount", "provisionerImage", "resizerImage", "livenessImage", "resources", "sidecarResources"],
+          "required": [
+            "replicaCount",
+            "provisionerImage",
+            "resizerImage",
+            "livenessImage",
+            "resources",
+            "sidecarResources"
+          ],
           "properties": {
-            "replicaCount": { "type": "integer", "minimum": 1 },
-            "provisionerImage": { "type": "string", "minLength": 1 },
-            "resizerImage": { "type": "string", "minLength": 1 },
-            "livenessImage": { "type": "string", "minLength": 1 },
-            "resources": { "type": "object" },
-            "sidecarResources": { "type": "object" }
-          }
+            "replicaCount": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "provisionerImage": {
+              "type": "string",
+              "minLength": 1
+            },
+            "resizerImage": {
+              "type": "string",
+              "minLength": 1
+            },
+            "livenessImage": {
+              "type": "string",
+              "minLength": 1
+            },
+            "resources": {
+              "type": "object"
+            },
+            "sidecarResources": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
         },
         "node": {
           "type": "object",
-          "required": ["registrarImage", "livenessImage", "kubeletPath", "resources", "sidecarResources", "nodeSelector", "tolerations"],
+          "required": [
+            "livenessPort",
+            "registrarImage",
+            "livenessImage",
+            "kubeletPath",
+            "resources",
+            "sidecarResources",
+            "nodeSelector",
+            "tolerations"
+          ],
           "properties": {
-            "registrarImage": { "type": "string", "minLength": 1 },
-            "livenessImage": { "type": "string", "minLength": 1 },
-            "kubeletPath": { "type": "string", "pattern": "^/[^/].*" },
-            "resources": { "type": "object" },
-            "sidecarResources": { "type": "object" },
-            "nodeSelector": { "type": "object" },
-            "tolerations": { "type": "array" }
-          }
+            "registrarImage": {
+              "type": "string",
+              "minLength": 1
+            },
+            "livenessImage": {
+              "type": "string",
+              "minLength": 1
+            },
+            "kubeletPath": {
+              "type": "string",
+              "pattern": "^/[^/].*"
+            },
+            "resources": {
+              "type": "object"
+            },
+            "sidecarResources": {
+              "type": "object"
+            },
+            "nodeSelector": {
+              "type": "object"
+            },
+            "tolerations": {
+              "type": "array"
+            },
+            "livenessPort": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          },
+          "additionalProperties": false
         },
         "storageClasses": {
           "type": "object",
-          "required": ["nfs", "smb"],
+          "required": [
+            "nfs",
+            "smb"
+          ],
           "properties": {
             "nfs": {
               "type": "object",
-              "required": ["create", "name", "reclaimPolicy", "directoryMode", "quotaEnabled", "deleteData", "nfsVersion", "exportPrefix", "requirePrivilegedPort", "rootSquash", "anonymousUID", "anonymousGID"],
+              "required": [
+                "create",
+                "name",
+                "reclaimPolicy",
+                "directoryMode",
+                "quotaEnabled",
+                "deleteData",
+                "nfsVersion",
+                "exportPrefix",
+                "requirePrivilegedPort",
+                "rootSquash",
+                "anonymousUID",
+                "anonymousGID"
+              ],
               "properties": {
-                "create": { "type": "boolean" },
-                "name": { "type": "string", "minLength": 1 },
-                "reclaimPolicy": { "enum": ["Delete", "Retain"] },
-                "directoryMode": { "type": "string", "pattern": "^0[0-7]{3}$" },
-                "quotaEnabled": { "type": "boolean" },
-                "deleteData": { "type": "boolean" },
-                "nfsVersion": { "enum": ["3", "4.1"] },
-                "exportPrefix": { "type": "string", "pattern": "^/" },
-                "requirePrivilegedPort": { "type": "boolean" },
-                "rootSquash": { "type": "boolean" },
-                "anonymousUID": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-                "anonymousGID": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
-              }
+                "create": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "reclaimPolicy": {
+                  "enum": [
+                    "Delete",
+                    "Retain"
+                  ]
+                },
+                "directoryMode": {
+                  "type": "string",
+                  "pattern": "^0[0-7]{3}$"
+                },
+                "quotaEnabled": {
+                  "type": "boolean"
+                },
+                "deleteData": {
+                  "type": "boolean"
+                },
+                "nfsVersion": {
+                  "enum": [
+                    "3",
+                    "4.1"
+                  ]
+                },
+                "exportPrefix": {
+                  "type": "string",
+                  "pattern": "^/"
+                },
+                "requirePrivilegedPort": {
+                  "type": "boolean"
+                },
+                "rootSquash": {
+                  "type": "boolean"
+                },
+                "anonymousUID": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                },
+                "anonymousGID": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                }
+              },
+              "additionalProperties": false
             },
             "smb": {
               "type": "object",
-              "required": ["create", "name", "reclaimPolicy", "directoryMode", "quotaEnabled", "deleteData", "requireEncryption", "accessBasedEnumeration", "smbTrusteeAuthID", "smbTrusteeDomain", "smbTrusteeName", "allowAllSMBUsers", "credentialsSecret"],
+              "required": [
+                "create",
+                "name",
+                "reclaimPolicy",
+                "directoryMode",
+                "quotaEnabled",
+                "deleteData",
+                "requireEncryption",
+                "accessBasedEnumeration",
+                "smbTrusteeAuthID",
+                "smbTrusteeDomain",
+                "smbTrusteeName",
+                "allowAllSMBUsers",
+                "credentialsSecret"
+              ],
               "properties": {
-                "create": { "type": "boolean" },
-                "name": { "type": "string", "minLength": 1 },
-                "reclaimPolicy": { "enum": ["Delete", "Retain"] },
-                "directoryMode": { "type": "string", "pattern": "^0[0-7]{3}$" },
-                "quotaEnabled": { "type": "boolean" },
-                "deleteData": { "type": "boolean" },
-                "requireEncryption": { "type": "boolean" },
-                "accessBasedEnumeration": { "type": "boolean" },
-                "smbTrusteeAuthID": { "type": "string", "pattern": "^$|.*\\S.*" },
-                "smbTrusteeDomain": { "type": "string", "pattern": "^$|.*\\S.*" },
-                "smbTrusteeName": { "type": "string", "pattern": "^$|.*\\S.*" },
-                "allowAllSMBUsers": { "type": "boolean" },
-                "credentialsSecret": { "type": "string" }
+                "create": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "reclaimPolicy": {
+                  "enum": [
+                    "Delete",
+                    "Retain"
+                  ]
+                },
+                "directoryMode": {
+                  "type": "string",
+                  "pattern": "^0[0-7]{3}$"
+                },
+                "quotaEnabled": {
+                  "type": "boolean"
+                },
+                "deleteData": {
+                  "type": "boolean"
+                },
+                "requireEncryption": {
+                  "type": "boolean"
+                },
+                "accessBasedEnumeration": {
+                  "type": "boolean"
+                },
+                "smbTrusteeAuthID": {
+                  "type": "string",
+                  "pattern": "^$|.*\\S.*"
+                },
+                "smbTrusteeDomain": {
+                  "type": "string",
+                  "pattern": "^$|.*\\S.*"
+                },
+                "smbTrusteeName": {
+                  "type": "string",
+                  "pattern": "^$|.*\\S.*"
+                },
+                "allowAllSMBUsers": {
+                  "type": "boolean"
+                },
+                "credentialsSecret": {
+                  "type": "string"
+                }
               },
               "allOf": [
                 {
                   "if": {
                     "properties": {
-                      "create": { "const": true },
-                      "allowAllSMBUsers": { "const": false }
+                      "create": {
+                        "const": true
+                      },
+                      "allowAllSMBUsers": {
+                        "const": false
+                      }
                     }
                   },
                   "then": {
                     "anyOf": [
                       {
-                        "properties": { "smbTrusteeAuthID": { "minLength": 1 } }
+                        "properties": {
+                          "smbTrusteeAuthID": {
+                            "minLength": 1
+                          }
+                        }
                       },
                       {
                         "properties": {
-                          "smbTrusteeDomain": { "minLength": 1 },
-                          "smbTrusteeName": { "minLength": 1 }
+                          "smbTrusteeDomain": {
+                            "minLength": 1
+                          },
+                          "smbTrusteeName": {
+                            "minLength": 1
+                          }
                         }
                       }
                     ]
                   }
                 }
-              ]
+              ],
+              "additionalProperties": false
             }
-          }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "cosi": {
+      "type": "object",
+      "required": [
+        "enabled"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
         }
       }
+    },
+    "nameOverride": {
+      "type": "string"
+    },
+    "fullnameOverride": {
+      "type": "string"
+    },
+    "resources": {
+      "type": "object"
+    },
+    "affinity": {
+      "type": "object"
+    },
+    "nodeSelector": {
+      "type": "object"
+    },
+    "tolerations": {
+      "type": "array"
+    },
+    "imagePullSecrets": {
+      "type": "array"
     }
   },
   "allOf": [
     {
       "if": {
-        "required": ["csi"],
+        "required": [
+          "csi"
+        ],
         "properties": {
           "csi": {
-            "required": ["enabled"],
-            "properties": { "enabled": { "const": true } }
+            "required": [
+              "enabled"
+            ],
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
           }
         }
       },
       "then": {
         "properties": {
-          "csi": { "properties": { "allowedNetworks": { "minItems": 1 } } }
+          "csi": {
+            "properties": {
+              "allowedNetworks": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "csi"
+        ],
+        "properties": {
+          "csi": {
+            "required": [
+              "enabled",
+              "storageClasses"
+            ],
+            "properties": {
+              "enabled": {
+                "const": true
+              },
+              "storageClasses": {
+                "required": [
+                  "smb"
+                ],
+                "properties": {
+                  "smb": {
+                    "required": [
+                      "create"
+                    ],
+                    "properties": {
+                      "create": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "csi": {
+            "properties": {
+              "storageClasses": {
+                "properties": {
+                  "smb": {
+                    "properties": {
+                      "credentialsSecret": {
+                        "minLength": 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
-  ]
+  ],
+  "additionalProperties": false
 }

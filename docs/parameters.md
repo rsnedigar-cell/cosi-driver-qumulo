@@ -53,16 +53,29 @@ end-to-end (SigV4 PUT/GET/DELETE) on Core 7.9.2.2.
 
 ## Driver credentials Secret
 
-Keys the driver reads from the mounted `qumulo-cosi-creds` Secret (or, in a
-custom deployment with explicitly supplied Kubernetes client credentials, a
-class-referenced Secret):
+Two readers exist; their key aliases differ. Do not mix them up.
+
+Mounted Secret files (`/etc/qumulo/credentials`, the standard manifests):
+the COSI driver reads exactly these filenames — there is no `bearer` or
+`ca.pem` alias on this path.
 
 | Key | Required | Notes |
 |---|---|---|
-| `token` | one of token or user/pass | Qumulo access token (preferred). Aliases: `accessToken`, `bearer`. |
+| `token` | one auth method | Qumulo access token (preferred). Alias: `accessToken`. |
+| `accessToken` | one auth method | Alias for `token`. |
 | `username` | with `password` | Fallback session login. |
 | `password` | with `username` | Fallback session login. |
-| `ca.crt` | no | PEM bundle for REST TLS. Alias: `ca.pem`. |
+| `ca.crt` | no | PEM bundle for REST TLS. No alias on the mounted path. |
+
+If both a token and username/password are present, COSI logs a warning and
+uses the token; CSI rejects the combination. Rotate atomically with exactly
+one authentication method per Secret, and keep the COSI and CSI Secrets
+separate (`qumulo-cosi-creds` vs `qumulo-csi-creds`).
+
+Class-referenced Secret values (advanced custom deployment only, with
+explicitly supplied Kubernetes client credentials): this API-map reader
+additionally accepts `bearer` as a token alias and `ca.pem` as a CA alias.
+The mounted-file reader above does not.
 
 ## Credential Secret keys (what apps see)
 

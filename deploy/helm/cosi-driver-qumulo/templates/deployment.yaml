@@ -1,3 +1,4 @@
+{{- if .Values.cosi.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -76,6 +77,12 @@ spec:
               value: {{ .Values.qumulo.basePath | quote }}
             - name: QUMULO_VERSION_FLOOR
               value: {{ .Values.qumulo.versionFloor | quote }}
+            {{- if .Values.qumulo.caFile }}
+            - name: QUMULO_CA_FILE
+              value: {{ .Values.qumulo.caFile | quote }}
+            {{- end }}
+            - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
+              value: {{ .Values.qumulo.insecureSkipTLSVerify | quote }}
           {{- if .Values.metrics.enabled }}
           ports:
             - name: metrics
@@ -148,3 +155,4 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}

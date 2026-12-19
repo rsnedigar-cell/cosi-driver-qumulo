@@ -1,0 +1,14 @@
+# Shared bootstrap for the COSI and CSI drivers. Apply separately, before
+# either overlay:
+#
+#   kubectl apply -f deploy/namespace.yaml
+#
+# Neither deploy/kustomize nor deploy/csi owns this Namespace, so
+# `kubectl delete -k` on either overlay cannot erase the other driver or
+# the CSI handle-signing Secret (qumulo-csi-handle-key).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: qumulo-cosi
+  labels:
+    app.kubernetes.io/name: cosi-driver-qumulo

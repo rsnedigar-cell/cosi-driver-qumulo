@@ -1,3 +1,9 @@
+# COSI (s3.qumulo.com) controller. Set cosi.enabled=false for a CSI-only
+# release; the COSI Deployment, ServiceAccount/RBAC and metrics Service are
+# then omitted entirely.
+cosi:
+  enabled: true
+
 replicaCount: 1
 
 image:
@@ -38,6 +44,13 @@ qumulo:
   region: us-east-1
   basePath: /k8s-buckets
   versionFloor: "7.2.0"
+  # Process-level trust bundle for every COSI RPC (including IDs-only
+  # Revoke/Delete after restart). When set, it must point at the mounted
+  # ca.crt in the credentials Secret, e.g. /etc/qumulo/credentials/ca.crt.
+  caFile: ""
+  # Keep false outside a disposable lab. True disables REST TLS verification
+  # for the driver process only; it is never inherited from a BucketClass.
+  insecureSkipTLSVerify: false
   # Create this Secret before installing. The chart does not mint credentials.
   #   kubectl create secret generic qumulo-cosi-creds -n qumulo-cosi --from-literal=token='...'
   existingSecret: qumulo-cosi-creds
@@ -65,7 +78,11 @@ csi:
   dataServer: ""
   basePath: /k8s-volumes
   allowedNetworks: []
-  existingSecret: "" # Defaults to qumulo.existingSecret.
+  # Dedicated CSI credentials Secret. Defaults to qumulo-csi-creds and is
+  # deliberately separate from the COSI Secret: rotate atomically with
+  # exactly one authentication method per Secret (token OR username/password).
+  # CSI rejects a Secret combining both; COSI warns and prefers the token.
+  existingSecret: ""
   handleKeySecret: qumulo-csi-handle-key
   caFile: ""
   insecureSkipTLSVerify: false
@@ -79,6 +96,9 @@ csi:
 
   controller:
     replicaCount: 2
+    # Sidecar pins are digest-pinned and must stay identical in
+    # deploy/csi/*.yaml. Qualified against the Kubernetes 1.37/1.38 floor;
+    # re-verify each pin on upgrade (lag alone is not a vulnerability).
     provisionerImage: registry.k8s.io/sig-storage/csi-provisioner:v6.3.0@sha256:a4b0b1a37605b7b04a293e136edf7006ec1786a8eb3f4e5a945f81d667dcc371
     resizerImage: registry.k8s.io/sig-storage/csi-resizer:v2.2.1@sha256:ea1d25e23479000c7e8eeb92d827df66258df4e482ca054c5e7ce3fc0f5c41a5
     livenessImage: registry.k8s.io/sig-storage/livenessprobe:v2.19.0@sha256:06da0d5b8908072f2e4522692aee8dc119fba7247a9658497e1153992cd777e9
@@ -96,6 +116,10 @@ csi:
         memory: 256Mi
 
   node:
+    # Host-network liveness port (127.0.0.1). Parameterized because 9809 can
+    # collide on a shared host; the livenessprobe endpoint and both node
+    # probes follow this value. Keep deploy/csi/node.yaml 9809 in sync.
+    livenessPort: 9809
     registrarImage: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0@sha256:f9de845b170155199f2a2a3f9531cf13d78e31235e9db6b6582a8b0db0a50dad
     livenessImage: registry.k8s.io/sig-storage/livenessprobe:v2.19.0@sha256:06da0d5b8908072f2e4522692aee8dc119fba7247a9658497e1153992cd777e9
     kubeletPath: /var/lib/kubelet
@@ -152,6 +176,8 @@ resources:
   limits:
     memory: 256Mi
 
-nodeSelector: {}
+# COSI is a Linux-only workload (distroless/static, unix socket sidecar).
+nodeSelector:
+  kubernetes.io/os: linux
 tolerations: []
 affinity: {}
