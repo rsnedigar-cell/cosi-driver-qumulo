@@ -2,15 +2,31 @@ package driver
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
-	"strings"
+	"net"
+	"net/http"
+	"net/url"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/config"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
+// errOwnershipUnproven means a bucket exists at the requested name but the
+// driver cannot prove it created it, or it was created with different
+// parameters. Adopting it could hand a foreign bucket (and on delete, its
+// data) to a claim.
+var errOwnershipUnproven = errors.New("bucket exists but is not owned by this request")
+
+// toStatus maps an error to a gRPC status using types only: gRPC statuses
+// pass through, context errors keep their code, Qumulo REST errors map by
+// HTTP status / error_class, and the driver's typed sentinels map by
+// errors.Is. Message text is never inspected, so wording changes cannot move
+// an error into a different retry class.
 func toStatus(err error) error {
 	if err == nil {
 		return nil
@@ -18,51 +34,101 @@ func toStatus(err error) error {
 	if _, ok := status.FromError(err); ok {
 		return err
 	}
-	if api, ok := qumulo.AsAPIError(err); ok {
-		switch {
-		case api.IsAuth():
-			return status.Errorf(codes.Unauthenticated, "Qumulo auth failed (%s): %s; check the driver Secret and the service-account role", api.ErrorClass, api.Description)
-		case api.IsAlreadyExists():
-			return status.Errorf(codes.AlreadyExists, "%s", api.Error())
-		case api.IsNotEmpty():
-			return status.Errorf(codes.FailedPrecondition, "%s", api.Error())
-		case api.StatusCode >= 500 || api.StatusCode == 429:
-			return status.Errorf(codes.Unavailable, "%s", api.Error())
-		case api.StatusCode == 400:
-			return status.Errorf(codes.InvalidArgument, "%s", api.Error())
-		default:
-			return status.Errorf(codes.Internal, "%s", api.Error())
-		}
-	}
 	msg := err.Error()
 	switch {
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, msg)
 	case errors.Is(err, context.DeadlineExceeded):
 		return status.Error(codes.DeadlineExceeded, msg)
-	case strings.Contains(msg, "S3 server is disabled"):
-		return status.Error(codes.FailedPrecondition, msg)
-	case strings.Contains(msg, "below the driver floor"):
-		return status.Error(codes.FailedPrecondition, msg)
-	case strings.Contains(msg, "requires Qumulo Core"):
+	}
+
+	if api, ok := qumulo.AsAPIError(err); ok {
+		return status.Error(apiErrorCode(api), apiErrorMessage(api, msg))
+	}
+
+	switch {
+	case errors.Is(err, config.ErrInvalidParameter),
+		errors.Is(err, qumulo.ErrFeatureUnsupported):
 		return status.Error(codes.InvalidArgument, msg)
-	case strings.Contains(msg, "unknown accessMode"),
-		strings.Contains(msg, "quotaLimit"),
-		strings.Contains(msg, "versioning"),
-		strings.Contains(msg, "bucket name"),
-		strings.Contains(msg, "basePath"),
-		strings.Contains(msg, "restPort"),
-		strings.Contains(msg, "s3Port"),
-		strings.Contains(msg, "region"),
-		strings.Contains(msg, "unknown class parameter"),
-		strings.Contains(msg, "is not a valid boolean"):
-		return status.Error(codes.InvalidArgument, msg)
-	case strings.Contains(strings.ToLower(msg), "connection refused"),
-		strings.Contains(strings.ToLower(msg), "timeout"),
-		strings.Contains(strings.ToLower(msg), "no such host"),
-		strings.Contains(msg, "qumulo request"):
+	case errors.Is(err, config.ErrCredentials):
+		return status.Error(codes.Unauthenticated, msg)
+	case errors.Is(err, config.ErrTrust),
+		errors.Is(err, qumulo.ErrS3Disabled),
+		errors.Is(err, qumulo.ErrVersionBelowFloor),
+		errors.Is(err, qumulo.ErrPolicyMalformed),
+		errors.Is(err, qumulo.ErrConditionalWriteUnavailable),
+		errors.Is(err, qumulo.ErrDeletionUnverified),
+		errors.Is(err, qumulo.ErrACLMalformed):
+		return status.Error(codes.FailedPrecondition, msg)
+	case errors.Is(err, qumulo.ErrConcurrentModification):
+		return status.Error(codes.Aborted, msg)
+	case errors.Is(err, qumulo.ErrResourceClaimConflict),
+		errors.Is(err, errOwnershipUnproven):
+		return status.Error(codes.AlreadyExists, msg)
+	case isTLSVerificationError(err):
+		// A trust failure is configuration, not transient transport.
+		return status.Error(codes.FailedPrecondition, msg)
+	case isTransportError(err):
 		return status.Error(codes.Unavailable, msg)
 	default:
 		return status.Error(codes.Internal, msg)
 	}
+}
+
+func apiErrorCode(api *qumulo.APIError) codes.Code {
+	switch {
+	case api.IsUnauthenticated():
+		return codes.Unauthenticated
+	case api.IsPermissionDenied():
+		return codes.PermissionDenied
+	case api.IsNotFound():
+		return codes.NotFound
+	case api.IsPreconditionFailed():
+		return codes.Aborted
+	case api.IsAlreadyExists():
+		return codes.AlreadyExists
+	case api.IsNotEmpty():
+		return codes.FailedPrecondition
+	case api.IsRetryableServer():
+		return codes.Unavailable
+	case api.StatusCode == http.StatusBadRequest:
+		return codes.InvalidArgument
+	default:
+		return codes.Internal
+	}
+}
+
+func apiErrorMessage(api *qumulo.APIError, msg string) string {
+	switch {
+	case api.IsUnauthenticated():
+		return "Qumulo authentication failed; check the driver credentials Secret: " + msg
+	case api.IsPermissionDenied():
+		return "Qumulo denied the operation; check the service account's RBAC role: " + msg
+	default:
+		return msg
+	}
+}
+
+func isTLSVerificationError(err error) bool {
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var verify *tls.CertificateVerificationError
+	return errors.As(err, &unknownAuthority) ||
+		errors.As(err, &hostname) ||
+		errors.As(err, &invalid) ||
+		errors.As(err, &verify)
+}
+
+func isTransportError(err error) bool {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
 }

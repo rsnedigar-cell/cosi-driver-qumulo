@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -102,5 +103,85 @@ func TestRemoveStatementForAuthIDPreservesReplacementIdentity(t *testing.T) {
 	RemoveStatementForAuthID(p, "cosi-access", "new-auth-id")
 	if len(p.Statement) != 0 {
 		t.Fatal("matching revoke did not remove statement")
+	}
+}
+
+func TestUpsertEquivalentStatementIsNoOp(t *testing.T) {
+	sid := "cosi-cosi-0123456789abcdef0123456789abcdef"
+	// Core may echo Action as []any in a different order and Principal as a
+	// bare string; an equivalent grant must not be rewritten.
+	acts := append([]string(nil), Actions[ModeRW]...)
+	for i, j := 0, len(acts)-1; i < j; i, j = i+1, j-1 {
+		acts[i], acts[j] = acts[j], acts[i]
+	}
+	actionJSON, _ := json.Marshal(acts)
+	raw := `{"Statement":[{"Sid":"` + sid + `","Effect":"Allow","Principal":{"Qumulo":"auth_id:7"},"Action":` + string(actionJSON) + `}]}`
+	var p qumulo.Policy
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := json.Marshal(p)
+	if err := UpsertStatement(&p, sid, "7", "rw", "b"); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := json.Marshal(p)
+	if string(before) != string(after) {
+		t.Fatalf("equivalent upsert rewrote the policy:\n%s\n%s", before, after)
+	}
+	// A different mode is a real change.
+	if err := UpsertStatement(&p, sid, "7", "ro", "b"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := actionStrings(p.Statement[0].Action)
+	if !EqualActions(got, Actions[ModeRO]) {
+		t.Fatalf("mode change not applied: %v", got)
+	}
+}
+
+func TestUpsertCollapsesDuplicatesAndLeavesOthersIntact(t *testing.T) {
+	sid := "cosi-cosi-0123456789abcdef0123456789abcdef"
+	operator := qumulo.PolicyStatement{
+		Sid: "operator", Effect: "Allow", Principal: qumulo.QumuloPrincipal("9"), Action: "s3:GetObject",
+		Condition: json.RawMessage(`{"Bool":{"aws:SecureTransport":"true"}}`),
+	}
+	p := &qumulo.Policy{Statement: []qumulo.PolicyStatement{
+		{Sid: sid, Effect: "Allow", Principal: qumulo.QumuloPrincipal("7"), Action: []string{"s3:GetObject"}},
+		operator,
+		{Sid: sid, Effect: "Deny", Principal: qumulo.QumuloPrincipal("7"), Action: []string{"s3:*"}},
+	}}
+	if err := UpsertStatement(p, sid, "7", "ro", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Statement) != 2 || p.Statement[0].Sid != sid || p.Statement[1].Sid != "operator" {
+		t.Fatalf("duplicates not collapsed in place: %+v", p.Statement)
+	}
+	if string(p.Statement[1].Condition) != string(operator.Condition) || p.Statement[1].Action != "s3:GetObject" {
+		t.Fatalf("operator statement altered: %+v", p.Statement[1])
+	}
+	if p.Version == "" {
+		t.Fatal("a changed policy must carry a Version")
+	}
+	// A driver-sid statement with a Condition is not equivalent and is replaced.
+	p.Statement[0].Condition = json.RawMessage(`{"x":{}}`)
+	if err := UpsertStatement(p, sid, "7", "ro", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Statement[0].Condition) != 0 {
+		t.Fatal("conditioned driver statement was treated as equivalent")
+	}
+}
+
+func TestUpsertRejectsInvalidInput(t *testing.T) {
+	if err := UpsertStatement(nil, "s", "1", "rw", "b"); err == nil {
+		t.Fatal("nil policy accepted")
+	}
+	if err := UpsertStatement(qumulo.EmptyPolicy(), "", "1", "rw", "b"); err == nil {
+		t.Fatal("empty sid accepted")
+	}
+	if err := UpsertStatement(qumulo.EmptyPolicy(), "s", "", "rw", "b"); err == nil {
+		t.Fatal("empty auth id accepted")
+	}
+	if !IsManagedSID("cosi-cosi-0123456789abcdef0123456789abcdef") || IsManagedSID("operator") {
+		t.Fatal("IsManagedSID misclassifies")
 	}
 }

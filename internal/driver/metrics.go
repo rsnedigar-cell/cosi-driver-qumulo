@@ -17,6 +17,10 @@ type Metrics struct {
 	rpcCount    *prometheus.CounterVec
 	rpcLatency  *prometheus.HistogramVec
 	qumuloClass *prometheus.CounterVec
+	// deleteIntent records how each managed delete resolved its data
+	// retention decision, so rollouts can see retained-for-ambiguity
+	// deletes without reading logs.
+	deleteIntent *prometheus.CounterVec
 }
 
 func NewMetrics() *Metrics {
@@ -45,7 +49,19 @@ func newMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "qumulo_cosi_api_errors_total",
 			Help: "Qumulo REST errors by error_class",
 		}, []string{"error_class"}),
+		deleteIntent: f.NewCounterVec(prometheus.CounterOpts{
+			Name: "qumulo_cosi_delete_intent_total",
+			Help: "Managed bucket deletes by resolved data-retention intent and the source of that decision",
+		}, []string{"intent", "source"}),
 	}
+}
+
+// ObserveDeleteIntent counts one resolved delete decision.
+func (m *Metrics) ObserveDeleteIntent(intent, source string) {
+	if m == nil || m.deleteIntent == nil {
+		return
+	}
+	m.deleteIntent.WithLabelValues(intent, source).Inc()
 }
 
 func (m *Metrics) UnaryInterceptor(log *slog.Logger) grpc.UnaryServerInterceptor {

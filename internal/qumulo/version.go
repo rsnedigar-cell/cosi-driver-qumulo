@@ -75,7 +75,7 @@ func CheckFloor(cluster, floor string) error {
 		fv = abs
 	}
 	if cv.LessThan(fv) {
-		return fmt.Errorf("Qumulo Core %s is below the driver floor %s (S3 GA is %s)", cv, fv, AbsoluteMinimum)
+		return fmt.Errorf("%w: Qumulo Core %s is below the driver floor %s (S3 GA is %s)", ErrVersionBelowFloor, cv, fv, AbsoluteMinimum)
 	}
 	return nil
 }

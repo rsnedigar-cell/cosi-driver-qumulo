@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,6 +22,13 @@ import (
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
+// objectLocks serializes create, grant and revoke per cluster and object
+// across every Driver instance and cached connection in this process.
+var objectLocks = qumulo.NewKeyedMutex()
+
+// maxAccessKeysPerUser is Core's per-user S3 access key limit.
+const maxAccessKeysPerUser = 2
+
 // Driver implements COSI Identity + Provisioner.
 type Driver struct {
 	cosi.UnimplementedIdentityServer
@@ -30,6 +39,7 @@ type Driver struct {
 	cache   *qumulo.Cache
 	secrets config.SecretReader
 	metrics *Metrics
+	pending *pendingCreates
 }
 
 func New(cfg config.Driver, secrets config.SecretReader, log *slog.Logger, metrics *Metrics) *Driver {
@@ -45,6 +55,7 @@ func New(cfg config.Driver, secrets config.SecretReader, log *slog.Logger, metri
 		cache:   qumulo.NewCache(16),
 		secrets: secrets,
 		metrics: metrics,
+		pending: newPendingCreates(),
 	}
 }
 
@@ -52,45 +63,77 @@ func (d *Driver) DriverGetInfo(_ context.Context, _ *cosi.DriverGetInfoRequest) 
 	return &cosi.DriverGetInfoResponse{Name: d.cfg.Name}, nil
 }
 
+// connect resolves credentials and trust exactly the same way for every RPC
+// (the class has already been bound to the driver-level credential source,
+// TLS policy, region and S3 port) and returns a cached connection.
 func (d *Driver) connect(ctx context.Context, class config.Class) (*qumulo.Connection, config.Class, error) {
 	if class.Endpoint == "" {
-		return nil, class, status.Error(codes.InvalidArgument, "no Qumulo endpoint: set BucketClass parameters.endpoint or QUMULO_ENDPOINT")
+		return nil, class, status.Error(codes.InvalidArgument, "no Qumulo endpoint: set QUMULO_ENDPOINT on the driver")
 	}
 	creds, ca, err := config.ResolveCredentials(ctx, class, d.cfg, d.secrets)
 	if err != nil {
-		return nil, class, status.Errorf(codes.Unauthenticated, "%s", err.Error())
+		return nil, class, toStatus(err)
 	}
 	key := qumulo.CacheKey(class.Endpoint, class.RESTPort, creds, ca, class.InsecureSkipTLSVerify)
 	conn, err := d.cache.Get(key, func() (*qumulo.Connection, error) {
 		dc := class.DialConfig(creds, ca, d.log)
 		dc.Logger = d.log
+		dc.AllowUnconditionalPolicyWrites = d.cfg.AllowUnconditionalPolicyWrites
 		return qumulo.NewConnection(dc)
 	})
 	if err != nil {
-		return nil, class, err
+		return nil, class, status.Errorf(codes.FailedPrecondition, "configure Qumulo connection: %v", err)
 	}
 	if _, err := conn.EnsureVersion(ctx, d.cfg.VersionFloor); err != nil {
-		return nil, class, err
+		return nil, class, toStatus(err)
 	}
 	if _, err := conn.RequireS3Enabled(ctx); err != nil {
-		return nil, class, err
+		return nil, class, toStatus(err)
 	}
 	return conn, class, nil
 }
 
+// classFrom parses create/grant parameters strictly. Any per-class override
+// of the credential source, TLS verification, region or S3 port that differs
+// from the driver-level setting is rejected: COSI v0.2.2 revokes with IDs
+// only, so a class-only override would make teardown use different
+// credentials or trust than the grant that created the access.
 func (d *Driver) classFrom(params map[string]string) (config.Class, error) {
 	class, err := config.ParseClass(params, d.cfg)
+	if err != nil {
+		return class, err
+	}
+	class, err = config.EnforceDriverBinding(params, class, d.cfg)
 	if err != nil {
 		return class, err
 	}
 	return d.bindClassToDriverEndpoint(class)
 }
 
+// cleanupIgnoredKeys are connection-identity parameters a replayed cleanup
+// context may carry but that cleanup never honors: delete and revoke always
+// use the driver-level values, so a stale or once-accepted value can neither
+// redirect nor block teardown.
+var cleanupIgnoredKeys = []string{
+	"credentialsSecretName", "credentialsSecretNamespace", "insecureSkipTLSVerify", "region", "s3Port",
+}
+
 // classFromCleanup parses replayed delete/revoke contexts leniently: unknown
 // stored parameters are dropped rather than failing the RPC, so cleanup can
 // never be blocked by a key a different driver version once accepted.
 func (d *Driver) classFromCleanup(params map[string]string) (config.Class, error) {
-	class, err := config.ParseClassForCleanup(params, d.cfg)
+	filtered := make(map[string]string, len(params))
+	for k, v := range params {
+		filtered[k] = v
+	}
+	for _, k := range cleanupIgnoredKeys {
+		delete(filtered, k)
+	}
+	class, err := config.ParseClassForCleanup(filtered, d.cfg)
+	if err != nil {
+		return class, err
+	}
+	class, err = config.BindToDriver(class, d.cfg)
 	if err != nil {
 		return class, err
 	}
@@ -122,7 +165,7 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 	}
 	conn, class, err := d.connect(ctx, class)
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, err
 	}
 
 	if class.ExistingBucketName != "" {
@@ -131,27 +174,25 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 
 	name, err := naming.BucketName(class.BucketPrefix, req.GetName())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-
 	if err := d.ensureFeatures(ctx, conn, class); err != nil {
 		return nil, toStatus(err)
 	}
 
 	wantPath := naming.RootPath(class.BasePath, name)
+	spec := newBucketSpec(name, wantPath, class)
+	fingerprint := spec.Fingerprint()
+	key := pendingKey(conn.ClusterKey(), name)
+	unlock, err := objectLocks.Lock(ctx, "create\x00"+key)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	defer unlock()
+
 	existing, gerr := conn.GetBucket(ctx, name)
 	if gerr == nil && existing != nil {
-		if pathsMatch(existing.Path, wantPath) {
-			// Retried create: an earlier attempt may have created the bucket
-			// and then failed on versioning/quota/lock. Reconcile every
-			// requested property before reporting success.
-			if err := d.ensureBucketConfig(ctx, conn, class, name, existing, wantPath); err != nil {
-				return nil, toStatus(err)
-			}
-			d.log.Info("create bucket idempotent hit", "bucket", name, "path", existing.Path)
-			return d.createOK(ctx, conn, class, name, existing)
-		}
-		return nil, status.Errorf(codes.AlreadyExists, "bucket %q already exists at path %q, expected %q", name, existing.Path, wantPath)
+		return d.reconcileExisting(ctx, conn, class, spec, key, existing)
 	}
 	if gerr != nil && !notFound(gerr) {
 		// Never create after an inconclusive existence check. A transport,
@@ -159,79 +200,207 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 		// free, and proceeding could collide with a foreign bucket.
 		return nil, toStatus(gerr)
 	}
+	if prior, ok := d.pending.has(key); ok && prior != fingerprint {
+		return nil, status.Errorf(codes.AlreadyExists, "an earlier create of bucket %q with different parameters has not completed; refusing a conflicting create", name)
+	}
 
+	// create_fs_path reuses an existing directory, so a pre-existing root
+	// would silently become this bucket's data (and, on purge, be deleted).
+	// Only a directory this process may itself have created is acceptable.
+	if _, aerr := conn.FileAttributes(ctx, wantPath); aerr == nil {
+		again, gerr := conn.GetBucket(ctx, name)
+		if gerr == nil && again != nil {
+			return d.reconcileExisting(ctx, conn, class, spec, key, again)
+		}
+		if gerr != nil && !notFound(gerr) {
+			return nil, toStatus(gerr)
+		}
+		if !d.pending.matches(key, fingerprint) {
+			return nil, status.Errorf(codes.AlreadyExists, "bucket root %q already exists and this driver cannot prove it created it; refusing to adopt it (import it with existingBucketName, or remove it)", wantPath)
+		}
+	} else if !notFound(aerr) {
+		return nil, toStatus(fmt.Errorf("check bucket root %q before create: %w", wantPath, aerr))
+	}
+
+	d.pending.record(key, fingerprint)
+	created, err := d.postBucket(ctx, conn, name, wantPath, class.ObjectLockEnabled)
+	if err != nil {
+		if alreadyExists(err) {
+			again, gerr := conn.GetBucket(ctx, name)
+			if gerr != nil {
+				return nil, toStatus(fmt.Errorf("reconcile bucket %q after create conflict: %w", name, gerr))
+			}
+			return d.reconcileExisting(ctx, conn, class, spec, key, again)
+		}
+		if definitiveRejection(err) {
+			d.pending.clear(key)
+		}
+		return nil, toStatus(err)
+	}
+	if created == nil || created.Path == "" {
+		created, err = conn.GetBucket(ctx, name)
+		if err != nil {
+			return nil, toStatus(fmt.Errorf("resolve created bucket %q: %w", name, err))
+		}
+	}
+	if !pathsMatch(created.Path, wantPath) {
+		return nil, status.Errorf(codes.Internal, "created bucket %q reports root %q, expected %q", name, created.Path, wantPath)
+	}
+	resp, err := d.finishCreate(ctx, conn, class, spec, key, created, nil)
+	if err == nil {
+		d.log.Info("created bucket", "bucket", name, "path", wantPath, "endpoint", class.Endpoint)
+	}
+	return resp, err
+}
+
+// postBucket creates the bucket private (deny-by-default). Older cores
+// reject the private field; they get a plain create, and finishCreate writes
+// the deny-by-default policy before the bucket is reported.
+func (d *Driver) postBucket(ctx context.Context, conn *qumulo.Connection, name, wantPath string, objectLock bool) (*qumulo.Bucket, error) {
 	createFS := true
 	private := true
-	ol := class.ObjectLockEnabled
 	creq := qumulo.CreateBucketRequest{
 		Name:         name,
 		Path:         wantPath,
 		CreateFSPath: &createFS,
 		Private:      &private,
 	}
-	if ol {
+	if objectLock {
+		ol := true
 		creq.ObjectLockEnabled = &ol
 	}
-
 	created, err := conn.CreateBucket(ctx, creq)
+	if err != nil && classPrivateUnsupported(err) {
+		d.log.Warn("Qumulo Core rejected private-at-create; creating without it and writing the deny-by-default policy immediately", "bucket", name)
+		creq.Private = nil
+		created, err = conn.CreateBucket(ctx, creq)
+	}
+	return created, err
+}
+
+// reconcileExisting handles a bucket that already exists at the requested
+// name. It succeeds only for a bucket this driver provably created with the
+// identical parameters: a matching ownership marker, or (same process only)
+// a create this process issued whose response or follow-up steps were lost.
+// Everything else is AlreadyExists, returned before any mutation.
+func (d *Driver) reconcileExisting(ctx context.Context, conn *qumulo.Connection, class config.Class, spec bucketSpec, key string, b *qumulo.Bucket) (*cosi.DriverCreateBucketResponse, error) {
+	if b == nil {
+		return nil, status.Errorf(codes.Internal, "bucket %q lookup returned no bucket", spec.Name)
+	}
+	if !pathsMatch(b.Path, spec.Path) {
+		return nil, status.Errorf(codes.AlreadyExists, "bucket %q already exists at path %q, expected %q", spec.Name, b.Path, spec.Path)
+	}
+	attrs, err := conn.FileAttributes(ctx, b.Path)
 	if err != nil {
-		if api, ok := qumulo.AsAPIError(err); ok && api.IsAlreadyExists() {
-			again, gerr := conn.GetBucket(ctx, name)
-			if gerr != nil {
-				return nil, toStatus(fmt.Errorf("reconcile bucket %q after create conflict: %w", name, gerr))
-			}
-			if again != nil && pathsMatch(again.Path, wantPath) {
-				// Same reconcile obligation as the idempotent-hit path: a
-				// prior attempt may have created the bucket and failed on a
-				// later property step.
-				if err := d.ensureBucketConfig(ctx, conn, class, name, again, wantPath); err != nil {
-					return nil, toStatus(err)
-				}
-				return d.createOK(ctx, conn, class, name, again)
-			}
-			return nil, status.Errorf(codes.AlreadyExists, "bucket %q already exists with a different path", name)
+		return nil, toStatus(fmt.Errorf("resolve root identity of existing bucket %q: %w", spec.Name, err))
+	}
+	pol, _, err := conn.GetBucketPolicy(ctx, spec.Name)
+	if err != nil {
+		if errors.Is(err, qumulo.ErrPolicyMalformed) {
+			return nil, toStatus(fmt.Errorf("%w: bucket %q policy is unreadable, so ownership cannot be verified: %v", errOwnershipUnproven, spec.Name, err))
 		}
-		// Older cores reject `private: true` — retry without it and PUT an empty-principal policy.
-		if classPrivateUnsupported(err) {
-			creq.Private = nil
-			created, err = conn.CreateBucket(ctx, creq)
-			if err != nil {
-				if api, ok := qumulo.AsAPIError(err); ok && api.IsAlreadyExists() {
-					again, gerr := conn.GetBucket(ctx, name)
-					if gerr != nil {
-						return nil, toStatus(fmt.Errorf("reconcile legacy bucket %q after create conflict: %w", name, gerr))
-					}
-					if again != nil && pathsMatch(again.Path, wantPath) {
-						if err := d.ensureBucketConfig(ctx, conn, class, name, again, wantPath); err != nil {
-							return nil, toStatus(err)
-						}
-						return d.createOK(ctx, conn, class, name, again)
-					}
-					return nil, status.Errorf(codes.AlreadyExists, "bucket %q already exists with a different path", name)
-				}
-				return nil, toStatus(err)
-			}
-			if lerr := d.lockDownLegacy(ctx, conn, name); lerr != nil {
-				// Keep the registered bucket so the next idempotent create can
-				// find the exact path and retry the lockdown. Unregistering here
-				// can orphan the newly-created filesystem path and make every
-				// later create fail with an fs-entry-exists conflict.
-				return nil, toStatus(fmt.Errorf("apply deny-by-default policy on legacy Core: %w", lerr))
-			}
-		} else {
-			return nil, toStatus(err)
+		if !notFound(err) {
+			return nil, toStatus(fmt.Errorf("read ownership of existing bucket %q: %w", spec.Name, err))
+		}
+		pol = &qumulo.Policy{}
+	}
+	fingerprint := spec.Fingerprint()
+	if m, ok := parseOwnershipMarker(pol.ID()); ok {
+		if m.BucketName != spec.Name || m.RootFileID != attrs.ID {
+			return nil, toStatus(fmt.Errorf("%w: bucket %q carries an ownership marker for bucket %q root %q (live root %q)", errOwnershipUnproven, spec.Name, m.BucketName, m.RootFileID, attrs.ID))
+		}
+		if m.SpecHash != fingerprint {
+			return nil, toStatus(fmt.Errorf("%w: bucket %q was created with different parameters; refusing to reconfigure it", errOwnershipUnproven, spec.Name))
+		}
+		d.log.Info("create bucket idempotent hit", "bucket", spec.Name, "path", b.Path)
+		return d.finishCreate(ctx, conn, class, spec, key, b, attrs)
+	}
+	if pol.HasID() {
+		return nil, toStatus(fmt.Errorf("%w: bucket %q has a policy Id this driver did not write", errOwnershipUnproven, spec.Name))
+	}
+	if !d.pending.matches(key, fingerprint) {
+		return nil, toStatus(fmt.Errorf("%w: bucket %q exists at %q without this driver's ownership marker; refusing to adopt it (import it with existingBucketName instead)", errOwnershipUnproven, spec.Name, b.Path))
+	}
+	d.log.Info("completing interrupted create", "bucket", spec.Name, "path", b.Path)
+	return d.finishCreate(ctx, conn, class, spec, key, b, attrs)
+}
+
+// finishCreate makes ownership durable, asserts deny-by-default, then applies
+// every requested property. Each step is idempotent; any failure fails the
+// create and the sidecar's retry reconciles again.
+func (d *Driver) finishCreate(ctx context.Context, conn *qumulo.Connection, class config.Class, spec bucketSpec, key string, b *qumulo.Bucket, attrs *qumulo.FileAttributes) (*cosi.DriverCreateBucketResponse, error) {
+	if attrs == nil {
+		var err error
+		attrs, err = conn.FileAttributes(ctx, b.Path)
+		if err != nil {
+			return nil, toStatus(fmt.Errorf("resolve bucket root identity for durable bucket id: %w", err))
 		}
 	}
-	if created != nil && created.Name != "" {
-		name = created.Name
+	if attrs.ID == "" {
+		return nil, status.Errorf(codes.Internal, "bucket %q root %q has an empty file id", spec.Name, b.Path)
+	}
+	marker := newOwnershipMarker(spec, attrs.ID).String()
+	policyWasAbsent := false
+	err := conn.MutateBucketPolicy(ctx, spec.Name, func(p *qumulo.Policy) error {
+		policyWasAbsent = p.Version == "" && len(p.Statement) == 0 && len(p.Extra) == 0
+		if p.HasID() && p.ID() != marker {
+			return fmt.Errorf("%w: bucket %q policy Id changed to %q while the create was in progress", errOwnershipUnproven, spec.Name, p.ID())
+		}
+		changed := false
+		if p.Version == "" {
+			p.Version = qumulo.EmptyPolicy().Version
+			changed = true
+		}
+		if p.Statement == nil {
+			p.Statement = []qumulo.PolicyStatement{}
+		}
+		if p.ID() != marker {
+			p.SetID(marker)
+			changed = true
+		}
+		if !changed {
+			return qumulo.ErrPolicyUnchanged
+		}
+		return nil
+	})
+	if err != nil {
+		if policyWasAbsent {
+			// A bucket without any policy is readable and writable by every
+			// S3 user. If deny-by-default cannot be written, unregister it
+			// (the root is kept, and this process's retry re-registers it)
+			// rather than leave it exposed.
+			cleanupCtx, cancel := accessKeyCleanupContext(ctx)
+			if uerr := conn.DeleteBucket(cleanupCtx, spec.Name, false); uerr != nil && !notFound(uerr) {
+				d.log.Error("could not unregister unprotected bucket after failed policy write", "bucket", spec.Name, "err", uerr)
+			} else {
+				d.log.Warn("unregistered bucket that has no policy after the deny-by-default write failed", "bucket", spec.Name)
+			}
+			cancel()
+		}
+		return nil, toStatus(fmt.Errorf("record ownership and deny-by-default policy on bucket %q: %w", spec.Name, err))
 	}
 
-	if err := d.ensureBucketConfig(ctx, conn, class, name, created, wantPath); err != nil {
-		return nil, toStatus(err)
+	if spec.Versioning != "" && b.Versioning != spec.Versioning {
+		v := spec.Versioning
+		if _, err := conn.PatchBucket(ctx, spec.Name, qumulo.PatchBucketRequest{Versioning: &v}); err != nil {
+			return nil, toStatus(fmt.Errorf("apply versioning %s: %w", v, err))
+		}
 	}
-
-	d.log.Info("created bucket", "bucket", name, "path", wantPath, "endpoint", class.Endpoint)
-	return d.createOK(ctx, conn, class, name, created)
+	if spec.ObjectLock && !b.LockConfig.Enabled {
+		lc := qumulo.LockConfig{Enabled: true}
+		if _, err := conn.PatchBucket(ctx, spec.Name, qumulo.PatchBucketRequest{LockConfig: &lc}); err != nil {
+			return nil, toStatus(fmt.Errorf("apply object lock: %w", err))
+		}
+	}
+	if spec.QuotaLimit > 0 {
+		// Never shrink: an operator (or an earlier expansion) may have grown
+		// the quota, and lowering it below usage would break writes.
+		if _, err := conn.EnsureQuotaAtLeast(ctx, attrs.ID, spec.QuotaLimit); err != nil {
+			return nil, toStatus(fmt.Errorf("set quota: %w", err))
+		}
+	}
+	d.pending.clear(key)
+	return d.createOK(conn, class, spec.Name, b.Path, attrs.ID), nil
 }
 
 // importExistingBucket binds a pre-existing (brownfield) bucket to the claim
@@ -242,7 +411,7 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 func (d *Driver) importExistingBucket(ctx context.Context, conn *qumulo.Connection, class config.Class) (*cosi.DriverCreateBucketResponse, error) {
 	name := class.ExistingBucketName
 	if err := naming.ValidateBucketName(name); err != nil {
-		return nil, toStatus(err)
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	b, err := conn.GetBucket(ctx, name)
 	if err != nil {
@@ -271,108 +440,35 @@ func (d *Driver) importExistingBucket(ctx context.Context, conn *qumulo.Connecti
 		Managed:    false,
 	}
 	return &cosi.DriverCreateBucketResponse{
-		BucketId: id.String(),
-		BucketInfo: &cosi.Protocol{
-			Type: &cosi.Protocol_S3{
-				S3: &cosi.S3{
-					Region:           class.Region,
-					SignatureVersion: cosi.S3SignatureVersion_S3V4,
-				},
-			},
-		},
+		BucketId:   id.String(),
+		BucketInfo: s3BucketInfo(class),
 	}, nil
 }
 
-// ensureBucketConfig applies every class-requested property to an existing
-// driver-created bucket. It runs on fresh creates and on idempotent retries
-// so a bucket is never reported Ready with a requested setting missing.
-// Every step is idempotent; any failure fails the create (the sidecar
-// retries, and the retry reconciles again).
-func (d *Driver) ensureBucketConfig(ctx context.Context, conn *qumulo.Connection, class config.Class, name string, current *qumulo.Bucket, expectedPath string) error {
-	// Re-assert deny-by-default whenever a driver-created bucket has no
-	// policy statements. This closes both the legacy private-at-create
-	// fallback window and an ambiguous POST outcome where Core committed the
-	// non-private create but the client never received its response. Never
-	// touch a policy carrying grant or operator-managed statements.
-	if err := conn.MutateBucketPolicy(ctx, name, func(p *qumulo.Policy) error {
-		if len(p.Statement) > 0 {
-			return qumulo.ErrPolicyUnchanged
-		}
-		*p = *qumulo.EmptyPolicy()
-		return nil
-	}); err != nil {
-		return fmt.Errorf("assert deny-by-default bucket policy: %w", err)
-	}
-	if class.Versioning == "Enabled" || class.Versioning == "Suspended" {
-		if current == nil || current.Versioning != class.Versioning {
-			v := class.Versioning
-			if _, err := conn.PatchBucket(ctx, name, qumulo.PatchBucketRequest{Versioning: &v}); err != nil {
-				return fmt.Errorf("apply versioning %s: %w", v, err)
-			}
-		}
-	}
-	if class.ObjectLockEnabled && (current == nil || !current.LockConfig.Enabled) {
-		lc := qumulo.LockConfig{Enabled: true}
-		if _, err := conn.PatchBucket(ctx, name, qumulo.PatchBucketRequest{LockConfig: &lc}); err != nil {
-			return fmt.Errorf("apply object lock: %w", err)
-		}
-	}
-	if class.QuotaLimit > 0 {
-		path := ""
-		if current != nil {
-			path = current.Path
-		}
-		if path == "" {
-			path = expectedPath
-		}
-		if err := d.applyQuota(ctx, conn, path, class.QuotaLimit); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (d *Driver) createOK(ctx context.Context, conn *qumulo.Connection, class config.Class, name string, current *qumulo.Bucket) (*cosi.DriverCreateBucketResponse, error) {
-	root := ""
-	if current != nil {
-		root = current.Path
-	}
-	if root == "" {
-		b, err := conn.GetBucket(ctx, name)
-		if err != nil {
-			return nil, toStatus(fmt.Errorf("resolve bucket root for durable bucket id: %w", err))
-		}
-		root = b.Path
-	}
-	if root == "" {
-		return nil, status.Errorf(codes.Internal, "bucket %q has an empty filesystem root", name)
-	}
-	attrs, err := conn.FileAttributes(ctx, root)
-	if err != nil {
-		return nil, toStatus(fmt.Errorf("resolve bucket root identity for durable bucket id: %w", err))
-	}
-	if attrs.ID == "" {
-		return nil, status.Errorf(codes.Internal, "bucket %q root %q has an empty file id", name, root)
-	}
+func (d *Driver) createOK(conn *qumulo.Connection, class config.Class, name, root, rootFileID string) *cosi.DriverCreateBucketResponse {
 	id := naming.BucketID{
 		Endpoint:   conn.EndpointHost(),
 		RESTPort:   conn.RESTPort(),
 		BucketName: name,
 		RootPath:   root,
-		RootFileID: attrs.ID,
+		RootFileID: rootFileID,
 		Managed:    true,
 	}
 	return &cosi.DriverCreateBucketResponse{
-		BucketId: id.String(),
-		BucketInfo: &cosi.Protocol{
-			Type: &cosi.Protocol_S3{
-				S3: &cosi.S3{
-					Region:           class.Region,
-					SignatureVersion: cosi.S3SignatureVersion_S3V4,
-				},
+		BucketId:   id.String(),
+		BucketInfo: s3BucketInfo(class),
+	}
+}
+
+func s3BucketInfo(class config.Class) *cosi.Protocol {
+	return &cosi.Protocol{
+		Type: &cosi.Protocol_S3{
+			S3: &cosi.S3{
+				Region:           class.Region,
+				SignatureVersion: cosi.S3SignatureVersion_S3V4,
 			},
 		},
-	}, nil
+	}
 }
 
 func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteBucketRequest) (*cosi.DriverDeleteBucketResponse, error) {
@@ -383,6 +479,7 @@ func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteB
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	contextPresent := len(req.GetDeleteContext()) > 0
 	class, err := d.classFromCleanup(req.GetDeleteContext())
 	if err != nil {
 		return nil, toStatus(err)
@@ -393,13 +490,7 @@ func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteB
 	}
 	conn, class, err := d.connect(ctx, class)
 	if err != nil {
-		return nil, toStatus(err)
-	}
-	if !id.Managed {
-		// Handles that do not prove the provisioner created the directory
-		// (pre-0.2.0 q1/q2, and brownfield imports) always retain data.
-		class.DeleteRootDir = false
-		class.PurgeOnDelete = false
+		return nil, err
 	}
 
 	name := id.BucketName
@@ -421,57 +512,65 @@ func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteB
 		}
 		return &cosi.DriverDeleteBucketResponse{}, nil
 	}
-	if class.PurgeOnDelete {
-		// q2 bucket IDs retain the immutable root path + file id captured at
-		// create time. That lets a retry safely finish tree-delete after the
-		// bucket record has already been unregistered, without reconstructing
-		// a potentially wrong path from mutable class parameters.
-		b, gerr := conn.GetBucket(ctx, name)
-		if gerr != nil {
-			if notFound(gerr) {
-				if err := validatePurgeRoot(id.RootPath); err != nil {
-					return nil, err
-				}
-				attrs, aerr := conn.FileAttributes(ctx, id.RootPath)
-				if aerr != nil {
-					if notFound(aerr) {
-						// The earlier tree-delete completed (possibly after its
-						// response was lost). The retry is now complete.
-						return &cosi.DriverDeleteBucketResponse{}, nil
-					}
-					return nil, toStatus(aerr)
-				}
-				if attrs.ID != id.RootFileID {
-					return nil, status.Errorf(codes.FailedPrecondition, "refusing resumed purge for bucket %q: root %q now has file id %q, expected %q", name, id.RootPath, attrs.ID, id.RootFileID)
-				}
-				d.log.Warn("purgeOnDelete: resuming tree-delete after bucket unregister", "bucket", name, "path", id.RootPath, "fileID", id.RootFileID)
-				if err := conn.TreeDelete(ctx, id.RootFileID); err != nil {
-					return nil, toStatus(err)
-				}
-				return &cosi.DriverDeleteBucketResponse{}, nil
-			}
+
+	contextIntent := intentFromClass(class)
+	b, gerr := conn.GetBucket(ctx, name)
+	if gerr != nil {
+		if !notFound(gerr) {
 			return nil, toStatus(gerr)
 		}
-		root := b.Path
-		if err := validatePurgeRoot(root); err != nil {
+		// Already unregistered. Only a purge can have work left (the
+		// tree-delete after unregister), and with the ownership marker gone
+		// together with the bucket, only an explicit purge context may
+		// resume it. Anything less certain retains the data.
+		if id.Managed && contextPresent && contextIntent == intentPurge {
+			return d.resumePurge(ctx, conn, id)
+		}
+		if id.Managed && !contextPresent {
+			d.log.Info("bucket already unregistered and no delete context; retaining any remaining root data", "bucket", name, "path", id.RootPath)
+		}
+		return &cosi.DriverDeleteBucketResponse{}, nil
+	}
+
+	// A q2/q3 handle binds destructive operations to the exact filesystem
+	// object created for this bucket. If the bucket name or path was reused
+	// after an earlier delete, do not touch the replacement.
+	if !pathsMatch(b.Path, id.RootPath) {
+		return nil, status.Errorf(codes.FailedPrecondition, "refusing delete for bucket %q: live root %q differs from recorded root %q", name, b.Path, id.RootPath)
+	}
+	rootGone := false
+	attrs, aerr := conn.FileAttributes(ctx, b.Path)
+	if aerr != nil {
+		if !notFound(aerr) {
+			return nil, toStatus(fmt.Errorf("verify bucket root identity before delete: %w", aerr))
+		}
+		rootGone = true
+	} else if attrs.ID != id.RootFileID {
+		return nil, status.Errorf(codes.FailedPrecondition, "refusing delete for bucket %q: live root file id %q differs from recorded id %q", name, attrs.ID, id.RootFileID)
+	}
+
+	intent := intentRetain
+	if id.Managed {
+		intent, err = d.resolveDeleteIntent(ctx, conn, id, contextPresent, contextIntent)
+		if err != nil {
 			return nil, err
 		}
-		if id.RootPath != "" && !pathsMatch(root, id.RootPath) {
-			return nil, status.Errorf(codes.FailedPrecondition, "refusing purge for bucket %q: live root %q differs from recorded root %q", name, root, id.RootPath)
-		}
-		attrs, aerr := conn.FileAttributes(ctx, root)
-		if aerr != nil && !notFound(aerr) {
-			return nil, toStatus(aerr)
-		}
-		if attrs != nil && id.RootFileID != "" && attrs.ID != id.RootFileID {
-			return nil, status.Errorf(codes.FailedPrecondition, "refusing purge for bucket %q: live root file id %q differs from recorded id %q", name, attrs.ID, id.RootFileID)
-		}
-		d.log.Warn("purgeOnDelete: unregistering bucket and tree-deleting its root", "bucket", name, "path", root)
+	}
+
+	if rootGone {
 		if err := conn.DeleteBucket(ctx, name, false); err != nil && !notFound(err) {
 			return nil, toStatus(err)
 		}
-		if attrs == nil {
-			return &cosi.DriverDeleteBucketResponse{}, nil
+		return &cosi.DriverDeleteBucketResponse{}, nil
+	}
+
+	if intent == intentPurge {
+		if err := validatePurgeRoot(b.Path); err != nil {
+			return nil, err
+		}
+		d.log.Warn("purgeOnDelete: unregistering bucket and tree-deleting its root", "bucket", name, "path", b.Path)
+		if err := conn.DeleteBucket(ctx, name, false); err != nil && !notFound(err) {
+			return nil, toStatus(err)
 		}
 		if err := conn.TreeDelete(ctx, attrs.ID); err != nil {
 			return nil, toStatus(err)
@@ -479,40 +578,18 @@ func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteB
 		return &cosi.DriverDeleteBucketResponse{}, nil
 	}
 
-	// A q2 handle binds destructive retries to the exact filesystem object
-	// created for this bucket. If the bucket name/path was reused after an
-	// earlier delete, do not delete the replacement bucket.
-	if id.RootPath != "" && id.RootFileID != "" {
-		b, gerr := conn.GetBucket(ctx, name)
-		if gerr != nil {
-			if notFound(gerr) {
-				return &cosi.DriverDeleteBucketResponse{}, nil
-			}
-			return nil, toStatus(gerr)
-		}
-		if !pathsMatch(b.Path, id.RootPath) {
-			return nil, status.Errorf(codes.FailedPrecondition, "refusing delete for bucket %q: live root %q differs from recorded root %q", name, b.Path, id.RootPath)
-		}
-		attrs, aerr := conn.FileAttributes(ctx, b.Path)
-		if aerr != nil {
-			return nil, toStatus(fmt.Errorf("verify bucket root identity before delete: %w", aerr))
-		}
-		if attrs.ID != id.RootFileID {
-			return nil, status.Errorf(codes.FailedPrecondition, "refusing delete for bucket %q: live root file id %q differs from recorded id %q", name, attrs.ID, id.RootFileID)
-		}
-	}
-
-	if class.DeleteRootDir {
+	deleteRoot := intent == intentDeleteEmpty
+	if deleteRoot {
 		if _, err := conn.AbortAllUploads(ctx, name); err != nil && !notFound(err) {
 			d.log.Warn("abort uploads before delete", "bucket", name, "err", err)
 		}
 	}
-	err = conn.DeleteBucket(ctx, name, class.DeleteRootDir)
+	err = conn.DeleteBucket(ctx, name, deleteRoot)
 	if err == nil || notFound(err) {
 		return &cosi.DriverDeleteBucketResponse{}, nil
 	}
 	if api, ok := qumulo.AsAPIError(err); ok && api.IsNotEmpty() {
-		if class.DeleteRootDir {
+		if deleteRoot {
 			// retry once after aborting MPUs
 			if _, aerr := conn.AbortAllUploads(ctx, name); aerr == nil {
 				if rerr := conn.DeleteBucket(ctx, name, true); rerr == nil || notFound(rerr) {
@@ -523,6 +600,72 @@ func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteB
 		return nil, status.Errorf(codes.FailedPrecondition, "bucket %q root is not empty (or has in-progress uploads). Empty the bucket or set purgeOnDelete=true on the BucketClass. (%s)", name, api.Error())
 	}
 	return nil, toStatus(err)
+}
+
+// resolveDeleteIntent combines the durable ownership marker with the
+// replayed delete context. When both exist the less destructive one wins;
+// when neither exists, data is retained.
+func (d *Driver) resolveDeleteIntent(ctx context.Context, conn *qumulo.Connection, id naming.BucketID, contextPresent bool, contextIntent deleteIntent) (deleteIntent, error) {
+	pol, _, err := conn.GetBucketPolicy(ctx, id.BucketName)
+	if err != nil {
+		switch {
+		case notFound(err):
+			pol = &qumulo.Policy{}
+		case errors.Is(err, qumulo.ErrPolicyMalformed):
+			d.log.Warn("bucket policy is unreadable; ownership marker unavailable", "bucket", id.BucketName, "err", err)
+			pol = &qumulo.Policy{}
+		default:
+			return intentRetain, toStatus(fmt.Errorf("read deletion intent for bucket %q: %w", id.BucketName, err))
+		}
+	}
+	m, ok := parseOwnershipMarker(pol.ID())
+	intent, source := intentRetain, "none"
+	switch {
+	case ok && (m.BucketName != id.BucketName || m.RootFileID != id.RootFileID):
+		d.log.Warn("ownership marker does not match the bucket handle; retaining data", "bucket", id.BucketName, "markerBucket", m.BucketName, "markerRoot", m.RootFileID, "handleRoot", id.RootFileID)
+		source = "marker-mismatch"
+	case ok && contextPresent:
+		intent, source = m.Intent, "marker+context"
+		if m.Intent != contextIntent {
+			intent = leastDestructive(m.Intent, contextIntent)
+			source = "marker+context-disagree"
+			d.log.Warn("delete context disagrees with the recorded deletion intent; using the less destructive one", "bucket", id.BucketName, "recorded", m.Intent, "context", contextIntent, "chosen", intent)
+		}
+	case ok:
+		intent, source = m.Intent, "marker"
+	case contextPresent:
+		intent, source = contextIntent, "context"
+	default:
+		d.log.Warn("no recorded deletion intent and no delete context; unregistering and retaining data", "bucket", id.BucketName)
+	}
+	d.metrics.ObserveDeleteIntent(string(intent), source)
+	return intent, nil
+}
+
+// resumePurge finishes a purge whose unregister already happened. The
+// handle's immutable root path and file id bind the tree-delete to the
+// exact object the driver created.
+func (d *Driver) resumePurge(ctx context.Context, conn *qumulo.Connection, id naming.BucketID) (*cosi.DriverDeleteBucketResponse, error) {
+	if err := validatePurgeRoot(id.RootPath); err != nil {
+		return nil, err
+	}
+	attrs, aerr := conn.FileAttributes(ctx, id.RootPath)
+	if aerr != nil {
+		if notFound(aerr) {
+			// The earlier tree-delete completed (possibly after its
+			// response was lost). The retry is now complete.
+			return &cosi.DriverDeleteBucketResponse{}, nil
+		}
+		return nil, toStatus(aerr)
+	}
+	if attrs.ID != id.RootFileID {
+		return nil, status.Errorf(codes.FailedPrecondition, "refusing resumed purge for bucket %q: root %q now has file id %q, expected %q", id.BucketName, id.RootPath, attrs.ID, id.RootFileID)
+	}
+	d.log.Warn("purgeOnDelete: resuming tree-delete after bucket unregister", "bucket", id.BucketName, "path", id.RootPath, "fileID", id.RootFileID)
+	if err := conn.TreeDelete(ctx, id.RootFileID); err != nil {
+		return nil, toStatus(err)
+	}
+	return &cosi.DriverDeleteBucketResponse{}, nil
 }
 
 func validatePurgeRoot(root string) error {
@@ -562,7 +705,7 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 	}
 	conn, class, err := d.connect(ctx, class)
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, err
 	}
 	var root string
 	if id.RootPath == "" || id.RootFileID == "" {
@@ -587,6 +730,12 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 	}
 
 	username := naming.Username(req.GetBucketId(), req.GetName())
+	unlock, err := objectLocks.Lock(ctx, accessLockKey(conn, username))
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	defer unlock()
+
 	pass, err := randomPassword()
 	if err != nil {
 		return nil, toStatus(err)
@@ -602,38 +751,15 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 		}
 	}
 
-	// Rotate driver-owned keys so a retried Grant always returns a usable
-	// secret. Reference the user by auth_id, never by name: Core 7.9.2.2
-	// name resolution can hit the tombstone of a previously deleted
-	// same-named user (cred_invalid_local_user_error).
-	if err := d.rotateKeys(ctx, conn, username, local.ID); err != nil {
-		return nil, toStatus(err)
-	}
-	key, err := conn.CreateAccessKey(ctx, qumulo.Identity{AuthID: local.ID})
+	key, err := d.issueAccessKey(ctx, conn, username, local.ID)
 	if err != nil {
-		// A transport error can arrive after Core committed the POST but before
-		// its one-time secret reached us. Remove any unverifiable credential so
-		// a failed Grant never leaves an unknown active key behind.
-		cleanupCtx, cleanupCancel := accessKeyCleanupContext(ctx)
-		cleanupErr := d.rotateKeys(cleanupCtx, conn, username, local.ID)
-		cleanupCancel()
-		if cleanupErr != nil {
-			d.log.Error("clean up access keys after failed create", "user", username, "err", cleanupErr)
-		}
-		return nil, toStatus(fmt.Errorf("create access key: %w", err))
-	}
-	if key == nil || key.AccessKeyID == "" || key.SecretAccessKey == "" {
-		cleanupCtx, cleanupCancel := accessKeyCleanupContext(ctx)
-		cleanupErr := d.rotateKeys(cleanupCtx, conn, username, local.ID)
-		cleanupCancel()
-		if cleanupErr != nil {
-			d.log.Error("clean up incomplete access-key response", "user", username, "err", cleanupErr)
-		}
-		return nil, status.Error(codes.Internal, "Qumulo returned an incomplete access key")
+		return nil, err
 	}
 	grantComplete := false
 	defer func() {
 		if !grantComplete {
+			// Only the key minted by this attempt is removed: earlier keys
+			// may already be stored in the consumer Secret.
 			cleanupCtx, cleanupCancel := accessKeyCleanupContext(ctx)
 			defer cleanupCancel()
 			if cleanupErr := conn.DeleteAccessKey(cleanupCtx, key.AccessKeyID); cleanupErr != nil && !notFound(cleanupErr) {
@@ -653,6 +779,13 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 	grantResult, err := conn.GrantDirectoryAccess(ctx, root, local.ID, class.AccessMode, class.ACLFallbackChmod)
 	if err != nil {
 		return nil, toStatus(fmt.Errorf("grant filesystem access on %s: %w", root, err))
+	}
+
+	if err := ctx.Err(); err != nil {
+		// The caller is gone, so this response (and its one-time secret)
+		// can never be delivered. Retire the new key instead of stranding an
+		// unknown active credential.
+		return nil, toStatus(err)
 	}
 
 	acct := naming.AccountID{
@@ -679,6 +812,115 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 			},
 		},
 	}, nil
+}
+
+func accessLockKey(conn *qumulo.Connection, username string) string {
+	return "access\x00" + conn.ClusterKey() + "\x00" + username
+}
+
+// issueAccessKey mints a key for a (possibly replayed) grant without ever
+// deleting the key a consumer may already hold.
+//
+// The COSI sidecar creates the consumer Secret only when it is absent and
+// then records status; a replayed Grant (lost response, status-update
+// conflict, sidecar restart) gets a new key whose secret the sidecar
+// discards, while the Secret keeps the key from the first delivered
+// response. Rotating every existing key on replay, as earlier versions did,
+// therefore revoked the credential the workload was actually using.
+//
+// Core allows two keys per user, so at the limit the oldest key (the one
+// the Secret was written from) is kept and only newer, undelivered replay
+// keys are retired. If key creation fails, only keys that did not exist
+// before this attempt are removed.
+func (d *Driver) issueAccessKey(ctx context.Context, conn *qumulo.Connection, username, authID string) (*qumulo.AccessKey, error) {
+	existing, err := conn.ListAccessKeysByOwner(ctx, username, authID)
+	if err != nil && !notFound(err) {
+		return nil, toStatus(fmt.Errorf("list access keys for %s: %w", username, err))
+	}
+	keep, retire := partitionReplayKeys(existing)
+	for _, k := range retire {
+		d.log.Info("retiring undelivered replay access key to stay under the per-user limit", "user", username, "access_key_prefix", naming.AccessKeyPrefix(k.AccessKeyID))
+		if err := conn.DeleteAccessKey(ctx, k.AccessKeyID); err != nil && !notFound(err) {
+			return nil, toStatus(fmt.Errorf("retire replay access key: %w", err))
+		}
+	}
+	keepIDs := map[string]struct{}{}
+	for _, k := range keep {
+		keepIDs[k.AccessKeyID] = struct{}{}
+	}
+	sweep := func(reason string, minted string) {
+		cleanupCtx, cancel := accessKeyCleanupContext(ctx)
+		defer cancel()
+		if minted != "" {
+			if err := conn.DeleteAccessKey(cleanupCtx, minted); err != nil && !notFound(err) {
+				d.log.Error("clean up access key", "reason", reason, "user", username, "err", err)
+			}
+		}
+		// A transport error can arrive after Core committed the POST but
+		// before its one-time secret reached us: remove any key that did not
+		// exist before this attempt.
+		keys, err := conn.ListAccessKeysByOwner(cleanupCtx, username, authID)
+		if err != nil && !notFound(err) {
+			d.log.Error("list access keys for cleanup", "reason", reason, "user", username, "err", err)
+			return
+		}
+		for _, k := range keys {
+			if _, ok := keepIDs[k.AccessKeyID]; ok {
+				continue
+			}
+			if err := conn.DeleteAccessKey(cleanupCtx, k.AccessKeyID); err != nil && !notFound(err) {
+				d.log.Error("clean up access key", "reason", reason, "user", username, "access_key_prefix", naming.AccessKeyPrefix(k.AccessKeyID), "err", err)
+			}
+		}
+	}
+	key, err := conn.CreateAccessKey(ctx, qumulo.Identity{AuthID: authID})
+	if err != nil {
+		sweep("failed create", "")
+		return nil, toStatus(fmt.Errorf("create access key: %w", err))
+	}
+	if key == nil || key.AccessKeyID == "" || key.SecretAccessKey == "" {
+		minted := ""
+		if key != nil {
+			minted = key.AccessKeyID
+		}
+		sweep("incomplete create response", minted)
+		return nil, status.Error(codes.Internal, "Qumulo returned an incomplete access key")
+	}
+	return key, nil
+}
+
+// partitionReplayKeys decides which existing keys survive a replayed grant.
+// Below the per-user limit nothing is retired. At the limit the oldest key
+// is kept (ordered by creation_time when every key has a parseable one,
+// otherwise by Core's listing order, which is creation order).
+func partitionReplayKeys(existing []qumulo.AccessKey) (keep, retire []qumulo.AccessKey) {
+	if len(existing) < maxAccessKeysPerUser {
+		return existing, nil
+	}
+	ordered := append([]qumulo.AccessKey(nil), existing...)
+	times := make([]time.Time, len(ordered))
+	allTimed := true
+	for i, k := range ordered {
+		t, err := time.Parse(time.RFC3339Nano, k.CreationTime)
+		if err != nil {
+			allTimed = false
+			break
+		}
+		times[i] = t
+	}
+	if allTimed {
+		idx := make([]int, len(ordered))
+		for i := range idx {
+			idx[i] = i
+		}
+		sort.SliceStable(idx, func(a, b int) bool { return times[idx[a]].Before(times[idx[b]]) })
+		sorted := make([]qumulo.AccessKey, len(ordered))
+		for i, j := range idx {
+			sorted[i] = ordered[j]
+		}
+		ordered = sorted
+	}
+	return ordered[:1], ordered[1:]
 }
 
 func verifiedBucketRoot(ctx context.Context, conn *qumulo.Connection, id naming.BucketID) (string, error) {
@@ -728,10 +970,15 @@ func (d *Driver) DriverRevokeBucketAccess(ctx context.Context, req *cosi.DriverR
 	if !sameClusterEndpoint(aid.Endpoint, bid.RESTPort, bid.Endpoint, bid.RESTPort) {
 		return nil, status.Errorf(codes.InvalidArgument, "account_id endpoint %q does not match bucket_id endpoint %q:%s", aid.Endpoint, bid.Endpoint, bid.RESTPort)
 	}
-	conn, class, err := d.connect(ctx, class)
+	conn, _, err := d.connect(ctx, class)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := objectLocks.Lock(ctx, accessLockKey(conn, aid.Username))
 	if err != nil {
 		return nil, toStatus(err)
 	}
+	defer unlock()
 	if bid.RootPath == "" || bid.RootFileID == "" || aid.AuthID == "" {
 		return d.revokeLegacy(ctx, conn, bid, aid)
 	}
@@ -879,34 +1126,10 @@ func (d *Driver) revokeLegacy(ctx context.Context, conn *qumulo.Connection, bid 
 	return &cosi.DriverRevokeBucketAccessResponse{}, nil
 }
 
-func (d *Driver) rotateKeys(ctx context.Context, conn *qumulo.Connection, username, authID string) error {
-	keys, err := conn.ListAccessKeysByOwner(ctx, username, authID)
-	if err != nil && !notFound(err) {
-		return err
-	}
-	for _, k := range keys {
-		if err := conn.DeleteAccessKey(ctx, k.AccessKeyID); err != nil && !notFound(err) {
-			return err
-		}
-	}
-	return nil
-}
-
 const accessKeyCleanupTimeout = 30 * time.Second
 
 func accessKeyCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), accessKeyCleanupTimeout)
-}
-
-func (d *Driver) applyQuota(ctx context.Context, conn *qumulo.Connection, path string, limit int64) error {
-	attrs, err := conn.FileAttributes(ctx, path)
-	if err != nil {
-		return fmt.Errorf("lookup bucket root for quota: %w", err)
-	}
-	if err := conn.CreateQuota(ctx, attrs.ID, limit); err != nil {
-		return fmt.Errorf("set quota: %w", err)
-	}
-	return nil
 }
 
 func (d *Driver) ensureFeatures(ctx context.Context, conn *qumulo.Connection, class config.Class) error {
@@ -928,16 +1151,10 @@ func (d *Driver) ensureFeatures(ctx context.Context, conn *qumulo.Connection, cl
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("class requests %s, which requires Qumulo Core %s (cluster is %s)", feat, min, rev)
+			return fmt.Errorf("%w: class requests %s, which requires Qumulo Core %s (cluster is %s)", qumulo.ErrFeatureUnsupported, feat, min, rev)
 		}
 	}
 	return nil
-}
-
-func (d *Driver) lockDownLegacy(ctx context.Context, conn *qumulo.Connection, bucket string) error {
-	// Empty-principal deny-by-default stand-in: a policy with no Allow
-	// statements. Creator + RBAC still have access via Core defaults.
-	return conn.PutBucketPolicy(ctx, bucket, qumulo.EmptyPolicy(), "")
 }
 
 func notFound(err error) bool {
@@ -952,6 +1169,16 @@ func alreadyExists(err error) bool {
 		return api.IsAlreadyExists()
 	}
 	return false
+}
+
+// definitiveRejection reports a create failure that proves nothing was
+// committed (a client error other than a conflict).
+func definitiveRejection(err error) bool {
+	api, ok := qumulo.AsAPIError(err)
+	if !ok {
+		return false
+	}
+	return api.StatusCode >= 400 && api.StatusCode < 500 && api.StatusCode != http.StatusConflict && api.StatusCode != http.StatusTooManyRequests
 }
 
 func classPrivateUnsupported(err error) bool {

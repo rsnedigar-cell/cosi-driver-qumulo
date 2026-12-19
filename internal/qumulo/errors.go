@@ -35,6 +35,35 @@ const (
 // must not patch that resource into the new request's shape.
 var ErrResourceClaimConflict = errors.New("protocol resource is claimed by a different specification")
 
+// Typed client-side failures. Callers map these with errors.Is instead of
+// matching message text, which keeps gRPC status codes stable when wording
+// changes.
+var (
+	// ErrS3Disabled means the cluster's S3 server is turned off.
+	ErrS3Disabled = errors.New("S3 server is disabled on this Qumulo cluster")
+	// ErrVersionBelowFloor means the cluster is older than the configured
+	// minimum Core version.
+	ErrVersionBelowFloor = errors.New("Qumulo Core version is below the driver floor")
+	// ErrFeatureUnsupported means a requested feature needs a newer Core.
+	ErrFeatureUnsupported = errors.New("requested feature is not supported by this Qumulo Core version")
+	// ErrPolicyMalformed means a bucket policy (or its response envelope) has a
+	// shape the client does not understand. Mutations fail closed rather than
+	// risk dropping operator-managed content.
+	ErrPolicyMalformed = errors.New("bucket policy has an unrecognized or malformed structure")
+	// ErrConditionalWriteUnavailable means the server did not supply a usable
+	// validator (ETag) or ignores conditional writes, and the caller has not
+	// opted in to unconditional single-writer mutation.
+	ErrConditionalWriteUnavailable = errors.New("conditional write is unavailable")
+	// ErrConcurrentModification means optimistic-concurrency retries were
+	// exhausted, or a verified write was overwritten by another writer.
+	ErrConcurrentModification = errors.New("concurrent modification did not settle")
+	// ErrDeletionUnverified means a delete job finished (or vanished) but the
+	// target object is still present.
+	ErrDeletionUnverified = errors.New("deletion could not be verified")
+	// ErrACLMalformed means an ACL response had an unrecognized shape.
+	ErrACLMalformed = errors.New("ACL response has an unrecognized structure")
+)
+
 // APIError is a parsed Qumulo REST error envelope.
 type APIError struct {
 	StatusCode  int    `json:"-"`
@@ -90,6 +119,46 @@ func (e *APIError) IsAlreadyExists() bool {
 	}
 }
 
+// IsUnauthenticated reports a rejected or missing credential (HTTP 401).
+func (e *APIError) IsUnauthenticated() bool {
+	if e == nil {
+		return false
+	}
+	if e.StatusCode == http.StatusUnauthorized {
+		return true
+	}
+	return e.StatusCode != http.StatusForbidden && e.ErrorClass == ErrClassAuthInvalidCreds
+}
+
+// IsPermissionDenied reports an authenticated caller lacking a privilege
+// (HTTP 403). It is distinct from IsUnauthenticated so operators can tell a
+// bad Secret from an under-privileged role.
+func (e *APIError) IsPermissionDenied() bool {
+	if e == nil {
+		return false
+	}
+	if e.StatusCode == http.StatusForbidden {
+		return true
+	}
+	return e.StatusCode != http.StatusUnauthorized && e.ErrorClass == ErrClassAuthNotAuthorized
+}
+
+// IsPreconditionFailed reports an If-Match/ETag mismatch (HTTP 412).
+func (e *APIError) IsPreconditionFailed() bool {
+	if e == nil {
+		return false
+	}
+	return e.StatusCode == http.StatusPreconditionFailed || e.ErrorClass == ErrClassRESTPrecondition
+}
+
+// IsRetryableServer reports throttling or a server-side failure.
+func (e *APIError) IsRetryableServer() bool {
+	if e == nil {
+		return false
+	}
+	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= http.StatusInternalServerError
+}
+
 func (e *APIError) IsAuth() bool {
 	if e == nil {
 		return false
@@ -136,7 +205,9 @@ func parseAPIError(status int, body []byte) *APIError {
 		switch status {
 		case http.StatusNotFound:
 			api.ErrorClass = ErrClassRESTNotFound
-		case http.StatusUnauthorized, http.StatusForbidden:
+		case http.StatusUnauthorized:
+			api.ErrorClass = ErrClassAuthInvalidCreds
+		case http.StatusForbidden:
 			api.ErrorClass = ErrClassAuthNotAuthorized
 		case http.StatusConflict:
 			api.ErrorClass = ErrClassFSEntryExists

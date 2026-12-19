@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -26,6 +27,42 @@ const (
 	EnvVersionFloor       = "QUMULO_VERSION_FLOOR"
 	EnvInsecureTLS        = "QUMULO_INSECURE_SKIP_TLS_VERIFY"
 	EnvCAFile             = "QUMULO_CA_FILE"
+
+	// EnvCredentialsSecretName / EnvCredentialsSecretNamespace configure a
+	// driver-level credentials Secret. When set, every RPC — including the
+	// IDs-only RevokeBucketAccess and a DeleteBucket without context — uses
+	// it; class parameters may only repeat the same reference.
+	EnvCredentialsSecretName      = "QUMULO_CREDENTIALS_SECRET_NAME"
+	EnvCredentialsSecretNamespace = "QUMULO_CREDENTIALS_SECRET_NAMESPACE"
+	// EnvAllowUnconditionalPolicyWrites opts in to bucket-policy writes
+	// without a usable ETag. Only for a single coordinated writer.
+	EnvAllowUnconditionalPolicyWrites = "QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES"
+	// EnvAllowTokenPasswordOverlap is a transition switch: a credential
+	// source carrying both a token and username/password is rejected unless
+	// this is true, in which case the token wins (with a warning).
+	EnvAllowTokenPasswordOverlap = "QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP"
+	// EnvEnableGRPCReflection exposes gRPC server reflection for debugging.
+	EnvEnableGRPCReflection = "QUMULO_COSI_ENABLE_GRPC_REFLECTION"
+)
+
+// Typed configuration failures, mapped to gRPC codes with errors.Is.
+var (
+	// ErrInvalidParameter marks an invalid or conflicting class parameter.
+	ErrInvalidParameter = errors.New("invalid class parameter")
+	// ErrCredentials marks a missing, unreadable, or ambiguous credential
+	// source.
+	ErrCredentials = errors.New("qumulo credentials unavailable")
+	// ErrTrust marks a missing, unreadable, or conflicting CA bundle.
+	ErrTrust = errors.New("qumulo TLS trust configuration invalid")
+)
+
+// Credential key aliases accepted identically from a Secret and from a
+// mounted credentials directory.
+var (
+	tokenKeys    = []string{"token", "accessToken", "bearer"}
+	usernameKeys = []string{"username", "user"}
+	passwordKeys = []string{"password"}
+	caKeys       = []string{"ca.crt", "ca.pem"}
 )
 
 // Driver is process-level configuration.
@@ -45,6 +82,19 @@ type Driver struct {
 	Kubeconfig       string
 	SecretNamespaces []string // empty = driver's own namespace only
 	DriverNamespace  string
+
+	// CredentialsSecretName/Namespace select a driver-level credentials
+	// Secret used by every RPC. Empty means the mounted directory or
+	// environment.
+	CredentialsSecretName      string
+	CredentialsSecretNamespace string
+	// AllowUnconditionalPolicyWrites: see EnvAllowUnconditionalPolicyWrites.
+	AllowUnconditionalPolicyWrites bool
+	// AllowTokenPasswordOverlap: see EnvAllowTokenPasswordOverlap.
+	AllowTokenPasswordOverlap bool
+	// EnableGRPCReflection registers the gRPC reflection service. Off by
+	// default; enable only while debugging.
+	EnableGRPCReflection bool
 }
 
 func FromEnv() Driver {
@@ -52,7 +102,7 @@ func FromEnv() Driver {
 	if ns == "" {
 		ns = "qumulo-cosi"
 	}
-	insecure, _ := strconv.ParseBool(os.Getenv(EnvInsecureTLS))
+	insecure := envBool(EnvInsecureTLS)
 	floor := os.Getenv(EnvVersionFloor)
 	if floor == "" {
 		floor = qumulo.DefaultFloor
@@ -98,7 +148,18 @@ func FromEnv() Driver {
 		CAFile:           os.Getenv(EnvCAFile),
 		DriverNamespace:  ns,
 		SecretNamespaces: extra,
+
+		CredentialsSecretName:          strings.TrimSpace(os.Getenv(EnvCredentialsSecretName)),
+		CredentialsSecretNamespace:     strings.TrimSpace(os.Getenv(EnvCredentialsSecretNamespace)),
+		AllowUnconditionalPolicyWrites: envBool(EnvAllowUnconditionalPolicyWrites),
+		AllowTokenPasswordOverlap:      envBool(EnvAllowTokenPasswordOverlap),
+		EnableGRPCReflection:           envBool(EnvEnableGRPCReflection),
 	}
+}
+
+func envBool(key string) bool {
+	v, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv(key)))
+	return v
 }
 
 // Class is the resolved per-RPC class parameters.
@@ -129,7 +190,7 @@ func ParseClass(params map[string]string, d Driver) (Class, error) {
 	}
 	for key := range params {
 		if _, ok := classParameterKeys[key]; !ok {
-			return Class{}, fmt.Errorf("unknown class parameter %q", key)
+			return Class{}, fmt.Errorf("%w: unknown class parameter %q", ErrInvalidParameter, key)
 		}
 	}
 	return parseClassValidated(params, d)
@@ -151,6 +212,14 @@ func ParseClassForCleanup(params map[string]string, d Driver) (Class, error) {
 }
 
 func parseClassValidated(params map[string]string, d Driver) (Class, error) {
+	c, err := parseClassValues(params, d)
+	if err != nil && !errors.Is(err, ErrInvalidParameter) {
+		err = fmt.Errorf("%w: %w", ErrInvalidParameter, err)
+	}
+	return c, err
+}
+
+func parseClassValues(params map[string]string, d Driver) (Class, error) {
 	regionInput := d.DefaultRegion
 	if raw, ok := params["region"]; ok {
 		regionInput = raw
@@ -302,38 +371,127 @@ type SecretReader interface {
 	GetSecret(ctx context.Context, namespace, name string) (map[string][]byte, error)
 }
 
-// ResolveCredentials returns cluster credentials for a class, preferring
-// a referenced Secret then the mounted default directory / env.
+// DriverRegion is the process-level S3 region reported to every consumer.
+func (d Driver) DriverRegion() string {
+	return first(d.DefaultRegion, naming.DefaultRegion)
+}
+
+// DriverS3Port is the process-level S3 port reported to every consumer.
+func (d Driver) DriverS3Port() (string, error) {
+	port, err := validatedPort("s3Port", first(d.DefaultS3Port, naming.DefaultS3Port))
+	if err != nil {
+		return "", fmt.Errorf("%w: QUMULO_S3_PORT: %w", ErrInvalidParameter, err)
+	}
+	return port, nil
+}
+
+// DriverCredentialsSecretNamespace is the namespace of the driver-level
+// credentials Secret.
+func (d Driver) DriverCredentialsSecretNamespace() string {
+	return first(d.CredentialsSecretNamespace, d.DriverNamespace)
+}
+
+// EnforceDriverBinding rejects class parameters that would make a create or
+// grant use a different credential source, TLS trust policy, region, or S3
+// port than the IDs-only cleanup RPCs. COSI v0.2.2 sends no parameters on
+// RevokeBucketAccess, so any per-class override would silently diverge at
+// teardown (for example a class-only insecureSkipTLSVerify that revoke cannot
+// see). It returns the class bound to the driver-level settings.
+func EnforceDriverBinding(params map[string]string, class Class, d Driver) (Class, error) {
+	present := func(key string) (string, bool) {
+		v, ok := params[key]
+		if !ok || strings.TrimSpace(v) == "" {
+			return "", false
+		}
+		return strings.TrimSpace(v), true
+	}
+	if _, ok := present("insecureSkipTLSVerify"); ok && class.InsecureSkipTLSVerify != d.InsecureSkipTLS {
+		return class, fmt.Errorf("%w: insecureSkipTLSVerify=%t conflicts with the driver-level %s=%t; TLS policy must be identical for create, grant, revoke and delete", ErrInvalidParameter, class.InsecureSkipTLSVerify, EnvInsecureTLS, d.InsecureSkipTLS)
+	}
+	if name, ok := present("credentialsSecretName"); ok {
+		if strings.TrimSpace(d.CredentialsSecretName) == "" {
+			return class, fmt.Errorf("%w: credentialsSecretName %q requires the driver to be configured with the same Secret (%s) so revoke and delete use identical credentials", ErrInvalidParameter, name, EnvCredentialsSecretName)
+		}
+		if name != strings.TrimSpace(d.CredentialsSecretName) {
+			return class, fmt.Errorf("%w: credentialsSecretName %q differs from the driver-level Secret %q", ErrInvalidParameter, name, d.CredentialsSecretName)
+		}
+	}
+	if ns, ok := present("credentialsSecretNamespace"); ok && ns != d.DriverCredentialsSecretNamespace() {
+		return class, fmt.Errorf("%w: credentialsSecretNamespace %q differs from the driver-level namespace %q", ErrInvalidParameter, ns, d.DriverCredentialsSecretNamespace())
+	}
+	if _, ok := present("region"); ok && class.Region != d.DriverRegion() {
+		return class, fmt.Errorf("%w: region %q differs from the driver-level region %q (%s); BucketClass and BucketAccessClass must agree", ErrInvalidParameter, class.Region, d.DriverRegion(), EnvRegion)
+	}
+	if _, ok := present("s3Port"); ok {
+		want, err := d.DriverS3Port()
+		if err != nil {
+			return class, err
+		}
+		if class.S3Port != want {
+			return class, fmt.Errorf("%w: s3Port %q differs from the driver-level S3 port %q (%s); BucketClass and BucketAccessClass must agree", ErrInvalidParameter, class.S3Port, want, EnvS3Port)
+		}
+	}
+	return BindToDriver(class, d)
+}
+
+// BindToDriver replaces every connection-identity setting on class with the
+// driver-level value: credential source, TLS verification, region and S3
+// port. Cleanup RPCs use it unconditionally so a stale or missing stored
+// context can never select different credentials or trust.
+func BindToDriver(class Class, d Driver) (Class, error) {
+	class.CredentialsSecretName = strings.TrimSpace(d.CredentialsSecretName)
+	class.CredentialsSecretNamespace = ""
+	if class.CredentialsSecretName != "" {
+		class.CredentialsSecretNamespace = d.DriverCredentialsSecretNamespace()
+	}
+	class.InsecureSkipTLSVerify = d.InsecureSkipTLS
+	class.Region = d.DriverRegion()
+	port, err := d.DriverS3Port()
+	if err != nil {
+		return class, err
+	}
+	class.S3Port = port
+	return class, nil
+}
+
+// ResolveCredentials returns cluster credentials and the CA bundle for a
+// class: the referenced Secret when set (EnforceDriverBinding/BindToDriver
+// make that the driver-level Secret), otherwise the mounted directory, then
+// the environment. The trust bundle is resolved the same way for every
+// source; see resolveTrust.
 func ResolveCredentials(ctx context.Context, class Class, d Driver, secrets SecretReader) (qumulo.Credentials, []byte, error) {
 	if class.CredentialsSecretName != "" {
 		if secrets == nil {
-			return qumulo.Credentials{}, nil, fmt.Errorf("credentialsSecretName set but no Kubernetes client configured")
+			return qumulo.Credentials{}, nil, fmt.Errorf("%w: credentialsSecretName set but no Kubernetes client configured", ErrCredentials)
 		}
 		ns := class.CredentialsSecretNamespace
+		if ns == "" {
+			ns = d.DriverNamespace
+		}
 		if !namespaceAllowed(ns, d) {
-			return qumulo.Credentials{}, nil, fmt.Errorf("refusing to read secret %s/%s: namespace not allowed (driver namespace %q, extras %v)", ns, class.CredentialsSecretName, d.DriverNamespace, d.SecretNamespaces)
+			return qumulo.Credentials{}, nil, fmt.Errorf("%w: refusing to read secret %s/%s: namespace not allowed (driver namespace %q, extras %v)", ErrCredentials, ns, class.CredentialsSecretName, d.DriverNamespace, d.SecretNamespaces)
 		}
 		data, err := secrets.GetSecret(ctx, ns, class.CredentialsSecretName)
 		if err != nil {
-			return qumulo.Credentials{}, nil, fmt.Errorf("read credentials secret %s/%s: %w", ns, class.CredentialsSecretName, err)
+			return qumulo.Credentials{}, nil, fmt.Errorf("%w: read credentials secret %s/%s: %w", ErrCredentials, ns, class.CredentialsSecretName, err)
 		}
-		c, ca, err := credsFromMap(data)
+		c, ca, err := credsFromMapWithPolicy(data, d.AllowTokenPasswordOverlap)
 		if err != nil {
-			return c, ca, err
+			return c, nil, err
 		}
-		ca, err = configuredCABundle(ca, d.CAFile)
+		ca, err = resolveTrust(ca, d.CAFile)
 		return c, ca, err
 	}
 	dir := d.CredentialsDir
 	var mountedCA []byte
 	if dir != "" {
-		c, ca, err := credsFromDir(dir)
+		c, ca, material, err := credsFromDirWithPolicy(dir, d.AllowTokenPasswordOverlap)
 		if err != nil {
-			return c, nil, fmt.Errorf("read credentials directory %q: %w", dir, err)
+			return c, nil, fmt.Errorf("%w: read credentials directory %q: %w", ErrCredentials, dir, err)
 		}
 		mountedCA = ca
-		if c.HasToken() || c.HasPassword() {
-			ca, err = configuredCABundle(ca, d.CAFile)
+		if material {
+			ca, err = resolveTrust(ca, d.CAFile)
 			return c, ca, err
 		}
 	}
@@ -344,36 +502,53 @@ func ResolveCredentials(ctx context.Context, class Class, d Driver, secrets Secr
 	hasUser := strings.TrimSpace(user) != ""
 	hasPassword := strings.TrimSpace(pass) != ""
 	if hasUser != hasPassword {
-		return c, nil, fmt.Errorf("QUMULO_USERNAME and QUMULO_PASSWORD must either both be set or both be unset")
+		return c, nil, fmt.Errorf("%w: QUMULO_USERNAME and QUMULO_PASSWORD must either both be set or both be unset", ErrCredentials)
 	}
 	if c.HasToken() && (hasUser || hasPassword) {
-		return c, nil, fmt.Errorf("environment credentials cannot combine QUMULO_TOKEN with QUMULO_USERNAME/QUMULO_PASSWORD")
+		return c, nil, fmt.Errorf("%w: environment credentials cannot combine QUMULO_TOKEN with QUMULO_USERNAME/QUMULO_PASSWORD", ErrCredentials)
 	}
-	ca, err := configuredCABundle(mountedCA, d.CAFile)
+	ca, err := resolveTrust(mountedCA, d.CAFile)
 	if err != nil {
 		return c, nil, err
 	}
 	if !c.HasToken() && !c.HasPassword() {
-		return c, ca, fmt.Errorf("no Qumulo credentials: set class credentialsSecretName or mount %s or export QUMULO_TOKEN", dir)
+		return c, ca, fmt.Errorf("%w: no Qumulo credentials: set the driver-level %s, mount %s, or export QUMULO_TOKEN", ErrCredentials, EnvCredentialsSecretName, dir)
 	}
 	return c, ca, nil
 }
 
-// configuredCABundle preserves a CA supplied alongside credentials and only
-// falls back to the process-level CA file when those credentials do not carry
-// one. An explicitly configured CA file must be readable and non-empty: silently
-// falling back to the host trust store would connect under a different trust
-// policy than the operator requested.
-func configuredCABundle(ca []byte, path string) ([]byte, error) {
-	if len(ca) > 0 || strings.TrimSpace(path) == "" {
-		return ca, nil
-	}
-	b, err := os.ReadFile(path)
+// PreflightCredentials resolves the driver-level credential source and
+// trust bundle once, so a misconfigured Secret, overlapping authentication
+// methods, or a conflicting CA is reported at startup instead of on the
+// first teardown.
+func PreflightCredentials(ctx context.Context, d Driver, secrets SecretReader) error {
+	class, err := BindToDriver(Class{}, d)
 	if err != nil {
-		return nil, fmt.Errorf("read CA file %q: %w", path, err)
+		return err
+	}
+	_, _, err = ResolveCredentials(ctx, class, d, secrets)
+	return err
+}
+
+// resolveTrust selects the one CA bundle used for every RPC. The bundle can
+// come from the credential source (Secret ca.crt/ca.pem or mounted ca.crt)
+// or from QUMULO_CA_FILE. An explicitly configured CA file must be readable
+// and non-empty, and when both are present they must be identical: silently
+// preferring one would let create/grant and revoke/delete verify the cluster
+// against different roots.
+func resolveTrust(credentialCA []byte, caFile string) ([]byte, error) {
+	if strings.TrimSpace(caFile) == "" {
+		return credentialCA, nil
+	}
+	b, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("%w: read CA file %q: %w", ErrTrust, caFile, err)
 	}
 	if strings.TrimSpace(string(b)) == "" {
-		return nil, fmt.Errorf("read CA file %q: file is empty", path)
+		return nil, fmt.Errorf("%w: read CA file %q: file is empty", ErrTrust, caFile)
+	}
+	if len(credentialCA) > 0 && strings.TrimSpace(string(credentialCA)) != strings.TrimSpace(string(b)) {
+		return nil, fmt.Errorf("%w: CA bundle in the credential source differs from %s %q; configure exactly one trust bundle", ErrTrust, EnvCAFile, caFile)
 	}
 	return b, nil
 }
@@ -390,115 +565,117 @@ func namespaceAllowed(ns string, d Driver) bool {
 	return false
 }
 
-func credsFromMap(data map[string][]byte) (qumulo.Credentials, []byte, error) {
-	c := qumulo.Credentials{
-		Token:    stringFrom(data, "token", "accessToken", "bearer"),
-		Username: stringFrom(data, "username", "user"),
-		Password: stringFrom(data, "password"),
-	}
-	tokenPresent := hasAnyMapKey(data, "token", "accessToken", "bearer")
-	usernamePresent := hasAnyMapKey(data, "username", "user")
-	passwordPresent := hasAnyMapKey(data, "password")
-	if usernamePresent != passwordPresent {
-		return c, nil, fmt.Errorf("secret username and password must either both be present or both be absent")
-	}
-	if tokenPresent && (usernamePresent || passwordPresent) {
-		return c, nil, fmt.Errorf("secret cannot combine token credentials with username/password")
-	}
-	for _, key := range []string{"ca.crt", "ca.pem"} {
-		if raw, ok := data[key]; ok && strings.TrimSpace(string(raw)) == "" {
-			return c, nil, fmt.Errorf("secret key %q is present but empty", key)
+// credentialLookup returns the trimmed value for key, whether it was
+// present, and an error when it is present but unusable.
+type credentialLookup func(key string) (value string, present bool, err error)
+
+// parseCredentialMaterial applies one rule set to every credential source:
+// the same key aliases, the same empty-value handling, the same conflict
+// checks, and the same token+password overlap policy.
+func parseCredentialMaterial(lookup credentialLookup, source string, allowOverlap bool) (qumulo.Credentials, []byte, bool, error) {
+	pick := func(keys []string) (string, bool, error) {
+		value, found := "", false
+		for _, key := range keys {
+			v, ok, err := lookup(key)
+			if err != nil {
+				return "", true, err
+			}
+			if !ok {
+				continue
+			}
+			if found && v != value {
+				return "", true, fmt.Errorf("%s has conflicting values for aliases %v", source, keys)
+			}
+			value, found = v, true
 		}
+		return value, found, nil
 	}
-	ca, ok := data["ca.crt"]
-	if !ok {
-		ca = data["ca.pem"]
+	token, tokenPresent, err := pick(tokenKeys)
+	if err != nil {
+		return qumulo.Credentials{}, nil, true, err
 	}
-	if !c.HasToken() && !c.HasPassword() {
-		return c, ca, fmt.Errorf("secret has neither token nor username/password")
+	username, usernamePresent, err := pick(usernameKeys)
+	if err != nil {
+		return qumulo.Credentials{}, nil, true, err
+	}
+	password, passwordPresent, err := pick(passwordKeys)
+	if err != nil {
+		return qumulo.Credentials{}, nil, true, err
+	}
+	ca, caPresent, err := pick(caKeys)
+	if err != nil {
+		return qumulo.Credentials{}, nil, true, err
+	}
+	material := tokenPresent || usernamePresent || passwordPresent
+	if usernamePresent != passwordPresent {
+		return qumulo.Credentials{}, nil, material, fmt.Errorf("%s username and password must either both be present or both be absent", source)
+	}
+	if tokenPresent && usernamePresent {
+		if !allowOverlap {
+			return qumulo.Credentials{}, nil, material, fmt.Errorf("%s combines a token with username/password; keep one authentication method per source (set %s=true only during a credential transition)", source, EnvAllowTokenPasswordOverlap)
+		}
+		slog.Warn("credential source contains both a token and username/password; using the token because the overlap transition switch is enabled", "source", source, "switch", EnvAllowTokenPasswordOverlap)
+		username, password = "", ""
+	}
+	c := qumulo.Credentials{Token: token, Username: username, Password: password}
+	var caBytes []byte
+	if caPresent {
+		caBytes = []byte(ca)
+	}
+	if material && !c.HasToken() && !c.HasPassword() {
+		return c, nil, material, fmt.Errorf("%s credentials are incomplete", source)
+	}
+	return c, caBytes, material, nil
+}
+
+func credsFromMap(data map[string][]byte) (qumulo.Credentials, []byte, error) {
+	return credsFromMapWithPolicy(data, false)
+}
+
+func credsFromMapWithPolicy(data map[string][]byte, allowOverlap bool) (qumulo.Credentials, []byte, error) {
+	lookup := func(key string) (string, bool, error) {
+		raw, ok := data[key]
+		if !ok {
+			return "", false, nil
+		}
+		v := strings.TrimSpace(string(raw))
+		if v == "" {
+			return "", true, fmt.Errorf("secret key %q is present but empty", key)
+		}
+		return v, true, nil
+	}
+	c, ca, material, err := parseCredentialMaterial(lookup, "secret", allowOverlap)
+	if err != nil {
+		return c, nil, fmt.Errorf("%w: %w", ErrCredentials, err)
+	}
+	if !material {
+		return c, ca, fmt.Errorf("%w: secret has neither token nor username/password", ErrCredentials)
 	}
 	return c, ca, nil
 }
 
-func hasAnyMapKey(data map[string][]byte, keys ...string) bool {
-	for _, key := range keys {
-		if _, ok := data[key]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func stringFrom(data map[string][]byte, keys ...string) string {
-	for _, k := range keys {
-		if v, ok := data[k]; ok && len(v) > 0 {
-			return strings.TrimSpace(string(v))
-		}
-	}
-	return ""
-}
-
 func credsFromDir(dir string) (qumulo.Credentials, []byte, error) {
-	read := func(name string) (string, bool, error) {
-		b, err := os.ReadFile(filepath.Join(dir, name))
+	c, ca, _, err := credsFromDirWithPolicy(dir, false)
+	return c, ca, err
+}
+
+func credsFromDirWithPolicy(dir string, allowOverlap bool) (qumulo.Credentials, []byte, bool, error) {
+	lookup := func(name string) (string, bool, error) {
+		full := filepath.Join(dir, name)
+		b, err := os.ReadFile(full)
 		if os.IsNotExist(err) {
 			return "", false, nil
 		}
 		if err != nil {
-			return "", true, fmt.Errorf("read %q: %w", filepath.Join(dir, name), err)
+			return "", true, fmt.Errorf("read %q: %w", full, err)
 		}
 		value := strings.TrimSpace(string(b))
 		if value == "" {
-			return "", true, fmt.Errorf("credential file %q is present but empty", filepath.Join(dir, name))
+			return "", true, fmt.Errorf("credential file %q is present but empty", full)
 		}
 		return value, true, nil
 	}
-	token, tokenPresent, err := read("token")
-	if err != nil {
-		return qumulo.Credentials{}, nil, err
-	}
-	accessToken, accessTokenPresent, err := read("accessToken")
-	if err != nil {
-		return qumulo.Credentials{}, nil, err
-	}
-	username, usernamePresent, err := read("username")
-	if err != nil {
-		return qumulo.Credentials{}, nil, err
-	}
-	password, passwordPresent, err := read("password")
-	if err != nil {
-		return qumulo.Credentials{}, nil, err
-	}
-	if usernamePresent != passwordPresent {
-		return qumulo.Credentials{}, nil, fmt.Errorf("mounted username and password must either both be present or both be absent")
-	}
-	if (tokenPresent || accessTokenPresent) && (usernamePresent || passwordPresent) {
-		// A secret carrying both is common (operators add a token beside an
-		// existing username/password). The token wins deterministically;
-		// failing here would wedge every RPC — including the delete/revoke
-		// cleanup of already-provisioned resources — over a benign overlap.
-		slog.Warn("mounted credentials contain both a token and username/password; using the token and ignoring username/password")
-		username = ""
-		password = ""
-	}
-	c := qumulo.Credentials{
-		Token:    first(token, accessToken),
-		Username: username,
-		Password: password,
-	}
-	credentialMaterial := tokenPresent || accessTokenPresent || usernamePresent || passwordPresent
-	if credentialMaterial && !c.HasToken() && !c.HasPassword() {
-		return c, nil, fmt.Errorf("mounted credentials are incomplete")
-	}
-	caPath := filepath.Join(dir, "ca.crt")
-	ca, err := os.ReadFile(caPath)
-	if err != nil && !os.IsNotExist(err) {
-		return c, nil, fmt.Errorf("read CA bundle %q: %w", caPath, err)
-	}
-	if err == nil && strings.TrimSpace(string(ca)) == "" {
-		return c, nil, fmt.Errorf("read CA bundle %q: file is empty", caPath)
-	}
-	return c, ca, nil
+	return parseCredentialMaterial(lookup, "mounted credentials", allowOverlap)
 }
 
 func (c Class) DialConfig(creds qumulo.Credentials, ca []byte, log any) qumulo.DialConfig {

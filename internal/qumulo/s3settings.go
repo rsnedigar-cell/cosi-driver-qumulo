@@ -61,7 +61,7 @@ func (c *Connection) RequireS3Enabled(ctx context.Context) (*S3Settings, error) 
 		return nil, err
 	}
 	if !s.Enabled {
-		return s, fmt.Errorf("S3 server is disabled on this Qumulo cluster; enable it with `qq s3_modify_settings --enable` before using the COSI driver")
+		return s, fmt.Errorf("%w; enable it with `qq s3_modify_settings --enable` before using the COSI driver", ErrS3Disabled)
 	}
 	return s, nil
 }

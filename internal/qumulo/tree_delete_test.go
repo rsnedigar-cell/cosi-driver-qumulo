@@ -40,6 +40,9 @@ func TestTreeDeleteWaitsForDurableCompletion(t *testing.T) {
 		case 4:
 			assertTreeDeleteRequest(t, r, http.MethodGet, treeDeleteJobsPath+"42")
 			writeTreeDeleteNotFound(t, w)
+		case 5:
+			assertTreeDeleteRequest(t, r, http.MethodGet, "/v1/files/42/info/attributes")
+			writeTreeDeleteNotFound(t, w)
 		default:
 			t.Errorf("unexpected request %d: %s %s", call, r.Method, r.URL.Path)
 			writeProtocolJSON(t, w, http.StatusInternalServerError, nil)
@@ -49,8 +52,8 @@ func TestTreeDeleteWaitsForDurableCompletion(t *testing.T) {
 	if err := conn.treeDelete(context.Background(), "42", time.Millisecond); err != nil {
 		t.Fatalf("TreeDelete() error = %v", err)
 	}
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("TreeDelete() made %d requests, want 4", got)
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("TreeDelete() made %d requests, want 5 (including the file-ID verification)", got)
 	}
 }
 
@@ -60,14 +63,18 @@ func TestTreeDeleteResumesExistingJob(t *testing.T) {
 	var calls atomic.Int32
 	conn := newProtocolTestConnection(t, func(w http.ResponseWriter, r *http.Request) {
 		call := calls.Add(1)
-		assertTreeDeleteRequest(t, r, http.MethodGet, treeDeleteJobsPath+"existing")
 		switch call {
 		case 1:
+			assertTreeDeleteRequest(t, r, http.MethodGet, treeDeleteJobsPath+"existing")
 			writeProtocolJSON(t, w, http.StatusOK, map[string]any{
 				"id":                 "existing",
 				"last_error_message": nil,
 			})
 		case 2:
+			assertTreeDeleteRequest(t, r, http.MethodGet, treeDeleteJobsPath+"existing")
+			writeTreeDeleteNotFound(t, w)
+		case 3:
+			assertTreeDeleteRequest(t, r, http.MethodGet, "/v1/files/existing/info/attributes")
 			writeTreeDeleteNotFound(t, w)
 		default:
 			t.Errorf("unexpected request %d", call)
@@ -78,8 +85,8 @@ func TestTreeDeleteResumesExistingJob(t *testing.T) {
 	if err := conn.treeDelete(context.Background(), "existing", time.Millisecond); err != nil {
 		t.Fatalf("TreeDelete() error = %v", err)
 	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("TreeDelete() made %d requests, want 2", got)
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("TreeDelete() made %d requests, want 3", got)
 	}
 }
 
@@ -108,6 +115,9 @@ func TestTreeDeleteWaitsAfterConcurrentSubmission(t *testing.T) {
 		case 4:
 			assertTreeDeleteRequest(t, r, http.MethodGet, treeDeleteJobsPath+"concurrent")
 			writeTreeDeleteNotFound(t, w)
+		case 5:
+			assertTreeDeleteRequest(t, r, http.MethodGet, "/v1/files/concurrent/info/attributes")
+			writeTreeDeleteNotFound(t, w)
 		default:
 			t.Errorf("unexpected request %d: %s %s", call, r.Method, r.URL.Path)
 			writeProtocolJSON(t, w, http.StatusInternalServerError, nil)
@@ -117,8 +127,8 @@ func TestTreeDeleteWaitsAfterConcurrentSubmission(t *testing.T) {
 	if err := conn.treeDelete(context.Background(), "concurrent", time.Millisecond); err != nil {
 		t.Fatalf("TreeDelete() error = %v", err)
 	}
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("TreeDelete() made %d requests, want 4", got)
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("TreeDelete() made %d requests, want 5", got)
 	}
 }
 
@@ -218,6 +228,9 @@ func TestTreeDeleteAmbiguousSubmissionPollsObservableJob(t *testing.T) {
 		case 4:
 			assertTreeDeleteRequest(t, r, http.MethodGet, treeDeleteJobsPath+"committed")
 			writeTreeDeleteNotFound(t, w)
+		case 5:
+			assertTreeDeleteRequest(t, r, http.MethodGet, "/v1/files/committed/info/attributes")
+			writeTreeDeleteNotFound(t, w)
 		default:
 			t.Errorf("unexpected request %d: %s %s", call, r.Method, r.URL.Path)
 			writeProtocolJSON(t, w, http.StatusInternalServerError, nil)
@@ -227,8 +240,42 @@ func TestTreeDeleteAmbiguousSubmissionPollsObservableJob(t *testing.T) {
 	if err := conn.treeDelete(context.Background(), "committed", time.Millisecond); err != nil {
 		t.Fatalf("TreeDelete() error = %v", err)
 	}
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("TreeDelete() made %d requests, want 4", got)
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("TreeDelete() made %d requests, want 5", got)
+	}
+}
+
+// A job can vanish early (Core restart, manual cancel). A 404 on the job is
+// accepted as completion only after the original file ID is proven gone;
+// the check addresses the ID, never the path, so a replacement is untouched.
+func TestTreeDeleteVanishedJobWithSurvivingFileIsNotSuccess(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	conn := newProtocolTestConnection(t, func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		switch call {
+		case 1:
+			assertTreeDeleteRequest(t, r, http.MethodGet, treeDeleteJobsPath+"early")
+			writeProtocolJSON(t, w, http.StatusOK, map[string]any{"id": "early", "last_error_message": nil})
+		case 2:
+			assertTreeDeleteRequest(t, r, http.MethodGet, treeDeleteJobsPath+"early")
+			writeTreeDeleteNotFound(t, w)
+		case 3:
+			assertTreeDeleteRequest(t, r, http.MethodGet, "/v1/files/early/info/attributes")
+			writeProtocolJSON(t, w, http.StatusOK, map[string]any{"id": "early", "type": "FS_FILE_TYPE_DIRECTORY"})
+		default:
+			t.Errorf("unexpected request %d: %s %s", call, r.Method, r.URL.Path)
+			writeProtocolJSON(t, w, http.StatusInternalServerError, nil)
+		}
+	})
+
+	err := conn.treeDelete(context.Background(), "early", time.Millisecond)
+	if !errors.Is(err, ErrDeletionUnverified) {
+		t.Fatalf("TreeDelete() error = %v, want ErrDeletionUnverified", err)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("TreeDelete() made %d requests, want 3", got)
 	}
 }
 

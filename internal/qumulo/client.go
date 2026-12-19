@@ -62,6 +62,12 @@ type DialConfig struct {
 	UserAgent   string
 	Timeout     time.Duration
 	Logger      *slog.Logger
+	// AllowUnconditionalPolicyWrites permits bucket-policy mutations when Core
+	// supplies no ETag or ignores If-Match. It is safe only when this process
+	// is the single coordinated writer of driver-managed bucket policies (one
+	// leader-elected replica and no external policy editors). Leave false to
+	// fail closed.
+	AllowUnconditionalPolicyWrites bool
 }
 
 // Connection is a concurrent-safe Qumulo REST client.
@@ -77,9 +83,13 @@ type Connection struct {
 	loginFlight *loginCall
 	version     string
 	s3settings  *S3Settings
-	// aclMu serializes filesystem-ACL read-modify-write cycles so
-	// concurrent grants/revokes cannot drop each other's ACEs.
-	aclMu sync.Mutex
+
+	// allowUnconditionalPolicyWrites mirrors DialConfig; see there.
+	allowUnconditionalPolicyWrites bool
+	// policyValidatorsIneffective is set once Core is observed accepting a
+	// conditional policy write without changing the ETag, i.e. If-Match cannot
+	// detect concurrent writers. Later mutations then require the opt-in.
+	policyValidatorsIneffective bool
 }
 
 type loginCall struct {
@@ -175,12 +185,13 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 		log = slog.Default()
 	}
 	c := &Connection{
-		baseURL: u,
-		http:    &http.Client{Transport: transport, Timeout: timeout},
-		creds:   cfg.Credentials,
-		ua:      ua,
-		log:     log,
-		timeout: timeout,
+		baseURL:                        u,
+		http:                           &http.Client{Transport: transport, Timeout: timeout},
+		creds:                          cfg.Credentials,
+		ua:                             ua,
+		log:                            log,
+		timeout:                        timeout,
+		allowUnconditionalPolicyWrites: cfg.AllowUnconditionalPolicyWrites,
 	}
 	if cfg.Credentials.HasToken() {
 		c.bearer = strings.TrimSpace(cfg.Credentials.Token)
