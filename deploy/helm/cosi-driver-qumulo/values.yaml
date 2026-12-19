@@ -115,6 +115,12 @@ csi:
     nodeName: ""
     annotations: {}
 
+  snapshots:
+    # Requires the VolumeSnapshot CRDs and snapshot-controller on the cluster.
+    # Default off so a CSI install does not crashloop without those CRDs.
+    enabled: false
+    image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.1@sha256:5f4bb469fec51147ce157329dab598c758da1b018bad6dad26f0ff469326d769
+
   controller:
     replicaCount: 2
     # Sidecar pins are digest-pinned and must stay identical in

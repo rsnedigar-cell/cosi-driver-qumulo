@@ -85,6 +85,13 @@
   `BucketInfo` key (the COSI v0.2.2 sidecar key; `"s3"` is only the
   driver's credentials-map key), waiting for the grant and that key to
   appear before asserting the Secret.
+- **CSI volume snapshots** for `file.qumulo.com`: CreateSnapshot, DeleteSnapshot,
+  and restore into a new volume from a snapshot dataSource. Qumulo directory
+  snapshots are instantaneous; restore is a server-side tree copy. The
+  snapshotter sidecar is off by default (Helm `csi.snapshots.enabled`,
+  Kustomize overlay `deploy/csi/snapshots`) so clusters without snapshot CRDs
+  keep a working CSI install. Unit-tested against the fake Qumulo server;
+  live verification is pending.
 
 ## 0.2.0 - 2026-08-17
 

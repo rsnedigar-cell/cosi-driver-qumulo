@@ -110,7 +110,7 @@ func TestDirectoryRejectsInvalidRequests(t *testing.T) {
 	s := New()
 	defer s.Close()
 	for _, body := range []string{
-		`{}`, `{"name":"x"}`, `{"name":"x","action":"CREATE_FILE"}`,
+		`{}`, `{"name":"x"}`, `{"name":"x","action":"CREATE_SYMLINK"}`,
 		`{"name":"","action":"CREATE_DIRECTORY"}`, `{"name":".","action":"CREATE_DIRECTORY"}`,
 		`{"name":"..","action":"CREATE_DIRECTORY"}`, `{"name":"a/b","action":"CREATE_DIRECTORY"}`,
 		`{"name":"a\\b","action":"CREATE_DIRECTORY"}`, `{`,

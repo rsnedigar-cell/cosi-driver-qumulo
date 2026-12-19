@@ -228,7 +228,8 @@
         "serviceAccount",
         "controller",
         "node",
-        "storageClasses"
+        "storageClasses",
+        "snapshots"
       ],
       "properties": {
         "enabled": {
@@ -275,6 +276,14 @@
         },
         "insecureSkipTLSVerify": {
           "type": "boolean"
+        },
+        "snapshots": {
+          "type": "object",
+          "required": ["enabled", "image"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "image": { "type": "string", "minLength": 1 }
+          }
         },
         "rbac": {
           "type": "object",
