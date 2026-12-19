@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func wireClient(t *testing.T, handler http.HandlerFunc) *Connection {
@@ -87,6 +88,9 @@ func TestSnapshotListDefensivePaging(t *testing.T) {
 
 func TestDirectoryPagingAfter(t *testing.T) {
 	c := wireClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("limit") != "1000" {
+			t.Errorf("missing listing limit: %q", r.URL.RawQuery)
+		}
 		if r.URL.Query().Get("after") == "" {
 			fmt.Fprint(w, `{"id":"1","child_count":2,"files":[{"name":"a"}],"paging":{"after":"next"}}`)
 			return
@@ -125,5 +129,39 @@ func TestDirectoryCursorLoopAndCopyIdentity(t *testing.T) {
 				t.Fatal("accepted invalid continuation")
 			}
 		})
+	}
+}
+
+func TestFileReferenceRejectsRelativePaths(t *testing.T) {
+	called := false
+	c := wireClient(t, func(w http.ResponseWriter, r *http.Request) { called = true; fmt.Fprint(w, `{"id":"file-9"}`) })
+	for _, ref := range []string{"dir/file", "../foo", "file%2Fother", `file\other`, " id "} {
+		if _, err := c.FileAttributes(context.Background(), ref); err == nil {
+			t.Errorf("accepted %q", ref)
+		}
+	}
+	if called {
+		t.Fatal("invalid references reached server")
+	}
+	for _, ref := range []string{"/dir/file", "file-9", "123"} {
+		if _, err := c.FileAttributes(context.Background(), ref); err != nil {
+			t.Errorf("valid %q: %v", ref, err)
+		}
+	}
+}
+
+func TestSnapshotDeleteDefaultWaitIsBounded(t *testing.T) {
+	c := wireClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		fmt.Fprint(w, `{"id":1,"in_delete":true}`)
+	})
+	started := time.Now()
+	err := c.DeleteSnapshot(context.Background(), "1")
+	elapsed := time.Since(started)
+	if !errors.Is(err, ErrSnapshotDeletionInProgress) || errors.Is(err, context.DeadlineExceeded) || elapsed > 8*time.Second {
+		t.Fatalf("delete elapsed %s, error %v", elapsed, err)
 	}
 }

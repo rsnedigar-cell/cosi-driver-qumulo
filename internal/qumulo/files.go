@@ -37,20 +37,27 @@ func encodeFSPath(p string) string {
 	return strings.ReplaceAll(url.PathEscape(p), "/", "%2F")
 }
 
-func filePath(fsPath, suffix string) string {
-	return "/v1/files/" + fileRef(fsPath) + suffix
+func filePath(fsPath, suffix string) (string, error) {
+	ref, err := fileRef(fsPath)
+	if err != nil {
+		return "", err
+	}
+	return "/v1/files/" + ref + suffix, nil
 }
 
-// fileRef encodes a filesystem path (`/k8s/...`) or a raw numeric file id.
-func fileRef(ref string) string {
-	ref = strings.TrimSpace(ref)
+// fileRef encodes an absolute filesystem path or an opaque file ID token.
+// A single relative component is indistinguishable from an opaque ID.
+func fileRef(ref string) (string, error) {
 	if ref == "" {
-		return encodeFSPath("/")
+		return encodeFSPath("/"), nil
 	}
 	if strings.HasPrefix(ref, "/") {
-		return encodeFSPath(ref)
+		return encodeFSPath(ref), nil
 	}
-	return url.PathEscape(ref)
+	if _, err := fileIDRef(ref); err != nil {
+		return "", fmt.Errorf("invalid filesystem reference %q: expected an absolute path or file ID", ref)
+	}
+	return url.PathEscape(ref), nil
 }
 
 func (c *Connection) FileAttributes(ctx context.Context, fsPath string) (*FileAttributes, error) {
@@ -82,7 +89,11 @@ func (c *Connection) fileAttributes(ctx context.Context, ref, snapshotID string)
 	if len(query) > 0 {
 		q = query
 	}
-	_, err := c.DoJSON(ctx, http.MethodGet, filePath(ref, "/info/attributes"), q, nil, nil, &out)
+	requestPath, err := filePath(ref, "/info/attributes")
+	if err != nil {
+		return nil, err
+	}
+	_, err = c.DoJSON(ctx, http.MethodGet, requestPath, q, nil, nil, &out)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +151,8 @@ func (c *Connection) ListDirectoryEntries(ctx context.Context, ref, snapshotID s
 // treating an incomplete snapshot as a complete restore.
 func (c *Connection) ListDirectory(ctx context.Context, ref, snapshotID string) (*DirectoryListing, error) {
 	out := &DirectoryListing{}
-	query := url.Values{}
+	// Match the production restore engine's bounded listing request.
+	query := url.Values{"limit": {"1000"}}
 	if snapshotID != "" {
 		query.Set("snapshot", snapshotID)
 	}
@@ -148,7 +160,11 @@ func (c *Connection) ListDirectory(ctx context.Context, ref, snapshotID string) 
 	names := map[string]struct{}{}
 	for n := 0; n < 10000; n++ {
 		var page directoryEntriesResponse
-		if _, err := c.DoJSON(ctx, http.MethodGet, filePath(ref, "/entries/"), query, nil, nil, &page); err != nil {
+		requestPath, err := filePath(ref, "/entries/")
+		if err != nil {
+			return nil, err
+		}
+		if _, err = c.DoJSON(ctx, http.MethodGet, requestPath, query, nil, nil, &page); err != nil {
 			return nil, err
 		}
 		if page.ChildCount == nil || *page.ChildCount < 0 {
@@ -219,6 +235,9 @@ func (c *Connection) copyFileFromSnapshot(ctx context.Context, destRef, sourcePa
 	if strings.TrimSpace(destRef) == "" || strings.TrimSpace(sourcePath) == "" {
 		return fmt.Errorf("copy source and destination are required")
 	}
+	if _, err := fileRef(sourcePath); err != nil {
+		return err
+	}
 	if err := validateSnapshotID(snapshotID); err != nil {
 		return err
 	}
@@ -246,7 +265,11 @@ func (c *Connection) copyFileFromSnapshot(ctx context.Context, destRef, sourcePa
 	var offset uint64
 	for n := 0; n < 100000; n++ {
 		var out copyChunkRequest
-		if _, err := c.DoJSON(ctx, http.MethodPost, filePath(destRef, "/copy-chunk"), nil, nil, req, &out); err != nil {
+		requestPath, err := filePath(destRef, "/copy-chunk")
+		if err != nil {
+			return err
+		}
+		if _, err = c.DoJSON(ctx, http.MethodPost, requestPath, nil, nil, req, &out); err != nil {
 			return err
 		}
 		if (out.SourceID != "" && out.SourceID != req.SourceID) || (out.SourcePath != "" && out.SourcePath != req.SourcePath) || (out.SourceSnapshot != 0 && out.SourceSnapshot != req.SourceSnapshot) {
@@ -294,7 +317,11 @@ func (c *Connection) copyFileFromSnapshot(ctx context.Context, destRef, sourcePa
 
 // PatchFileMode sets the POSIX mode (e.g. "0777") on a directory.
 func (c *Connection) PatchFileMode(ctx context.Context, fsPath, mode string) error {
-	_, err := c.DoJSON(ctx, http.MethodPatch, filePath(fsPath, "/info/attributes"), nil, nil, map[string]string{"mode": mode}, nil)
+	requestPath, err := filePath(fsPath, "/info/attributes")
+	if err != nil {
+		return err
+	}
+	_, err = c.DoJSON(ctx, http.MethodPatch, requestPath, nil, nil, map[string]string{"mode": mode}, nil)
 	return err
 }
 
@@ -337,7 +364,11 @@ var (
 
 func (c *Connection) GetACL(ctx context.Context, fsPath string) (*ACL, error) {
 	var raw json.RawMessage
-	headers, err := c.DoJSON(ctx, http.MethodGet, filePath(fsPath, "/info/acl"), nil, nil, nil, &raw)
+	requestPath, err := filePath(fsPath, "/info/acl")
+	if err != nil {
+		return nil, err
+	}
+	headers, err := c.DoJSON(ctx, http.MethodGet, requestPath, nil, nil, nil, &raw)
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +456,11 @@ func (c *Connection) PutACL(ctx context.Context, fsPath string, acl *ACL) error 
 	if acl.PosixSpecialPermissions == nil {
 		acl.PosixSpecialPermissions = []any{}
 	}
-	_, err := c.DoJSON(ctx, http.MethodPut, filePath(fsPath, "/info/acl"), nil, ifMatchHeader(acl.ETag), acl, nil)
+	requestPath, err := filePath(fsPath, "/info/acl")
+	if err != nil {
+		return err
+	}
+	_, err = c.DoJSON(ctx, http.MethodPut, requestPath, nil, ifMatchHeader(acl.ETag), acl, nil)
 	return err
 }
 

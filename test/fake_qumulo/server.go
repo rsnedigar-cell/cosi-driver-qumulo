@@ -538,7 +538,7 @@ func (s *Server) groups(w http.ResponseWriter, r *http.Request) {
 
 func parseFileRef(r *http.Request) (path, suffix string) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/files/")
-	for _, suf := range []string{"/info/attributes", "/info/acl", "/copy-chunk", "/entries/", "/entries"} {
+	for _, suf := range []string{"/info/attributes", "/info/acl", "/copy-chunk", "/aggregates/", "/entries/", "/entries"} {
 		if i := strings.Index(rest, suf); i >= 0 {
 			raw := rest[:i]
 			if dec, err := url.PathUnescape(raw); err == nil {
@@ -556,9 +556,6 @@ func (s *Server) lookupFile(p string) (string, bool) {
 	}
 	for path, fid := range s.Files {
 		if strings.Trim(path, "/") == strings.Trim(p, "/") {
-			return fid, true
-		}
-		if fid == strings.Trim(p, "/") || fid == p {
 			return fid, true
 		}
 	}
@@ -633,6 +630,9 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 	switch suffix {
 	case "/entries/", "/entries":
 		s.fileEntries(w, r, p, id)
+		return
+	case "/aggregates/":
+		s.fileAggregates(w, r, p, id)
 		return
 	case "/copy-chunk":
 		s.copyChunk(w, r, p)
@@ -736,6 +736,76 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p})
 	}
+}
+
+// fileAggregates uses logical byte counts as a deterministic approximation of
+// Core's physical capacity usage; real metadata and allocation remain a live gate.
+func (s *Server) fileAggregates(w http.ResponseWriter, r *http.Request, root, id string) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	max := 1000
+	if value := r.URL.Query().Get("max-entries"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 {
+			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid max-entries")
+			return
+		}
+		max = n
+	}
+	nodes := s.liveNodes()
+	if value := r.URL.Query().Get("snapshot"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n <= 0 {
+			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid snapshot")
+			return
+		}
+		var ok bool
+		nodes, ok = s.SnapshotTrees[n]
+		if !ok {
+			writeErr(w, 404, qumulo.ErrClassRESTNotFound, "snapshot missing")
+			return
+		}
+	}
+	type totals struct{ bytes, files, directories, symlinks, other int }
+	aggregate := func(base string) totals {
+		var v totals
+		for p, node := range nodes {
+			if p != base && !strings.HasPrefix(p, strings.TrimRight(base, "/")+"/") {
+				continue
+			}
+			switch node.Type {
+			case qumulo.FileTypeFile:
+				v.files++
+				v.bytes += len(node.Body)
+			case qumulo.FileTypeDirectory:
+				v.directories++
+			case qumulo.FileTypeSymlink:
+				v.symlinks++
+			default:
+				v.other++
+			}
+		}
+		return v
+	}
+	var children []string
+	for p := range nodes {
+		if p != root && pathParent(p) == root {
+			children = append(children, p)
+		}
+	}
+	sort.Strings(children)
+	if len(children) > max {
+		children = children[:max]
+	}
+	files := make([]map[string]any, 0, len(children))
+	for _, p := range children {
+		node, v := nodes[p], aggregate(p)
+		files = append(files, map[string]any{"name": node.Name, "id": node.ID, "type": node.Type, "capacity_usage": strconv.Itoa(v.bytes), "data_usage": strconv.Itoa(v.bytes), "meta_usage": "0", "num_files": strconv.Itoa(v.files), "num_directories": strconv.Itoa(v.directories), "num_symlinks": strconv.Itoa(v.symlinks), "num_other_objects": strconv.Itoa(v.other)})
+	}
+	v := aggregate(root)
+	writeJSON(w, 200, map[string]any{"path": root, "id": id, "files": files, "total_capacity": strconv.Itoa(v.bytes), "total_data": strconv.Itoa(v.bytes), "total_meta": "0", "total_files": strconv.Itoa(v.files), "total_directories": strconv.Itoa(v.directories), "total_symlinks": strconv.Itoa(v.symlinks), "total_other_objects": strconv.Itoa(v.other), "total_named_stream_data": "0", "total_named_streams": "0"})
 }
 
 func (s *Server) fileEntries(w http.ResponseWriter, r *http.Request, parent, parentID string) {
@@ -911,6 +981,9 @@ func (s *Server) copyChunk(w http.ResponseWriter, r *http.Request, dest string) 
 		writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid range")
 		return
 	}
+	// The 7.11 schema permits replaying the response as the remaining
+	// request. This fake echoes and requires these validators on subsequent
+	// chunks; whether Core echoes them still requires live qualification.
 	if from > 0 && (in.SourceStreamID != "default" || in.SourceETag != "frozen") {
 		writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "missing continuation validators")
 		return
@@ -1081,7 +1154,8 @@ func (s *Server) SeedFile(path, typ string, body []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Files[path] == "" {
-		s.Files[path] = "fid-" + strings.Trim(path, "/")
+		s.fileSeq++
+		s.Files[path] = "fake-dir-" + strconv.FormatUint(s.fileSeq, 10)
 	}
 	s.FileTypes[path] = typ
 	if typ == qumulo.FileTypeFile {

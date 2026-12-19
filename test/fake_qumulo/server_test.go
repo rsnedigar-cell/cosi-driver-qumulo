@@ -352,3 +352,93 @@ func TestNFSV2PreservesRequireTLS(t *testing.T) {
 		t.Fatalf("TLS restriction lost: %#v", restriction)
 	}
 }
+
+func TestSnapshotAggregatesAndCopyContinuation(t *testing.T) {
+	s := New711()
+	defer s.Close()
+	s.CopyChunkSize = 3
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: s.URL, Credentials: qumulo.Credentials{Token: s.Token}, TLS: qumulo.TLSConfig{InsecureSkipVerify: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	root, err := conn.EnsureDirectory(ctx, "/aggregate-source", "0755")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := conn.CreateDirectory(ctx, root.Path, "nested")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := conn.CreateFile(ctx, sub.Path, "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SeedFile(src.Path, qumulo.FileTypeFile, []byte("frozen bytes"))
+	s.SeedFile(sub.Path+"/link", qumulo.FileTypeSymlink, nil)
+	s.SeedFile(sub.Path+"/pipe", "FS_FILE_TYPE_UNIX_PIPE", nil)
+	snap, err := conn.CreateSnapshot(ctx, root.ID, "csi-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SeedFile(src.Path, qumulo.FileTypeFile, []byte("changed"))
+	var aggregate struct {
+		Files     []json.RawMessage `json:"files"`
+		Capacity  string            `json:"total_capacity"`
+		Data      string            `json:"total_data"`
+		FileCount string            `json:"total_files"`
+		DirCount  string            `json:"total_directories"`
+		Symlinks  string            `json:"total_symlinks"`
+		Other     string            `json:"total_other_objects"`
+	}
+	q := url.Values{"snapshot": {snap.IDString()}, "max-entries": {"0"}}
+	if _, err := conn.DoJSON(ctx, http.MethodGet, "/v1/files/"+root.ID+"/aggregates/", q, nil, nil, &aggregate); err != nil {
+		t.Fatal(err)
+	}
+	if len(aggregate.Files) != 0 || aggregate.Capacity != "12" || aggregate.Data != "12" || aggregate.FileCount != "1" || aggregate.DirCount != "2" || aggregate.Symlinks != "1" || aggregate.Other != "1" {
+		t.Fatalf("snapshot aggregates: %+v", aggregate)
+	}
+	q.Set("max-entries", "1")
+	if _, err := conn.DoJSON(ctx, http.MethodGet, "/v1/files/"+root.ID+"/aggregates/", q, nil, nil, &aggregate); err != nil || len(aggregate.Files) != 1 {
+		t.Fatalf("limited aggregate: %+v: %v", aggregate, err)
+	}
+	q.Del("snapshot")
+	q.Set("max-entries", "0")
+	if _, err := conn.DoJSON(ctx, http.MethodGet, "/v1/files/"+root.ID+"/aggregates/", q, nil, nil, &aggregate); err != nil || aggregate.Capacity != "7" {
+		t.Fatalf("live aggregate: %+v: %v", aggregate, err)
+	}
+	q.Set("snapshot", "999999")
+	if _, err := conn.DoJSON(ctx, http.MethodGet, "/v1/files/"+root.ID+"/aggregates/", q, nil, nil, nil); err == nil {
+		t.Fatal("missing snapshot accepted")
+	}
+	dst, err := conn.CreateFile(ctx, root.Path, "destination")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.CopyFileFromSnapshot(ctx, dst.ID, src.ID, snap.IDString()); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(s.FileBodies[dst.Path]); got != "frozen bytes" {
+		t.Fatalf("copy got %q", got)
+	}
+}
+
+func TestPathMatchingFileIDDoesNotResolveFile(t *testing.T) {
+	s := New()
+	defer s.Close()
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: s.URL, Credentials: qumulo.Credentials{Token: s.Token}, TLS: qumulo.TLSConfig{InsecureSkipVerify: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := conn.EnsureDirectory(context.Background(), "/actual", "0755")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.FileAttributes(context.Background(), "/"+a.ID); err == nil {
+		t.Fatal("path resolved to unrelated ID")
+	}
+	b, err := conn.FileAttributesByID(context.Background(), a.ID)
+	if err != nil || b.Path != a.Path {
+		t.Fatalf("ID lookup: %+v %v", b, err)
+	}
+}
