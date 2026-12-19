@@ -53,10 +53,12 @@ spec:
             - --leader-election-namespace=$(POD_NAMESPACE)
             - --extra-create-metadata=true
             - --feature-gates=VolumeAttributesClass=false
-            # Default provisioner RPC timeout. Snapshot restores copy
-            # synchronously and can exceed 120s: the snapshots overlay
-            # raises this to 600s (snapshots/controller-patch.yaml) and
-            # Helm exposes csi.controller.provisionerTimeout. Tune there.
+            # Provisioner RPC timeout. Snapshot restore copies run as a
+            # detached background job bounded by QUMULO_CSI_RESTORE_TIMEOUT
+            # (default 2h; snapshots/controller-patch.yaml, Helm
+            # csi.snapshots.restoreTimeout) that retries join, so this
+            # bounds only the RPC wait. Helm exposes
+            # csi.controller.provisionerTimeout (same 120s default).
             - --timeout=120s
             - --worker-threads=10
           env:

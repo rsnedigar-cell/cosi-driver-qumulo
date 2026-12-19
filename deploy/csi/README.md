@@ -21,7 +21,12 @@ objects) and `deploy/csi/snapshots` adds only the snapshotter RBAC
 render creates a `VolumeSnapshotClass` — apply
 `example-snapshots.yaml` explicitly. A retained snapshot keeps its source
 directory alive: deleting the source PVC/PV stays pending until the
-VolumeSnapshot is deleted first (procedure in `docs/csi.md`). Live
+VolumeSnapshot is deleted first (procedure in `docs/csi.md`), and
+snapshots must be deleted before disabling snapshots. Restores run as a
+detached background job bounded by `QUMULO_CSI_RESTORE_TIMEOUT` (`"2h"`
+in the overlay; edit `snapshots/controller-patch.yaml` to tune) that
+provisioner retries join — the provisioner `--timeout` stays `120s` in
+both packages and bounds only the RPC wait. Live
 qualification is pending. See `docs/csi.md`.
 
 Before applying it:

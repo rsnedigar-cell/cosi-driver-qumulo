@@ -179,8 +179,26 @@ grep -q 'name: csi-snapshotter' "$TMP/csi-snapshots.yaml" \
   || fail "snapshots overlay missing csi-snapshotter sidecar"
 grep -A1 'QUMULO_CSI_SNAPSHOTS_ENABLED' "$TMP/csi-snapshots.yaml" | grep -q '"true"' \
   || fail "snapshots overlay must set QUMULO_CSI_SNAPSHOTS_ENABLED=true"
-grep -q -- '--timeout=600s' "$TMP/csi-snapshots.yaml" \
-  || fail "snapshots overlay must raise provisioner timeout to 600s"
+# Restore copy bound wired in both packages when snapshots are enabled
+# (default 2h, matching the driver), absent otherwise.
+grep -A1 'QUMULO_CSI_RESTORE_TIMEOUT' "$TMP/csi-snapshots.yaml" | grep -qE 'value: "?2h"?$' \
+  || fail "snapshots overlay must set QUMULO_CSI_RESTORE_TIMEOUT=2h"
+if grep -q 'QUMULO_CSI_RESTORE_TIMEOUT' "$TMP/csi.yaml"; then
+  fail "default CSI render must not set QUMULO_CSI_RESTORE_TIMEOUT"
+fi
+grep -A1 'QUMULO_CSI_RESTORE_TIMEOUT' "$TMP/helm-snapshots.yaml" | grep -q '"2h"' \
+  || fail "helm snapshots render must set QUMULO_CSI_RESTORE_TIMEOUT=2h"
+if grep -q 'QUMULO_CSI_RESTORE_TIMEOUT' "$TMP/helm.yaml"; then
+  fail "helm snapshots-off render must not set QUMULO_CSI_RESTORE_TIMEOUT"
+fi
+# Provisioner timeout aligned at 120s in both packages: the restore copy
+# is a detached job bounded by the restore timeout, so only the RPC wait
+# is bounded here (no 600s overlay divergence).
+if grep -q -- '--timeout=600s' "$TMP/csi-snapshots.yaml"; then
+  fail "snapshots overlay provisioner timeout must stay aligned at 120s (no 600s)"
+fi
+grep -q -- '--timeout=120s' "$TMP/helm-snapshots.yaml" \
+  || fail "helm snapshots render must keep provisioner timeout 120s"
 grep -q 'resources: \["volumesnapshots"\]' "$TMP/helm-snapshots.yaml" \
   || fail "helm snapshots render missing volumesnapshots RBAC"
 grep -A1 'QUMULO_CSI_SNAPSHOTS_ENABLED' "$TMP/helm-snapshots.yaml" | grep -q '"true"' \
@@ -209,6 +227,66 @@ if helm template ci deploy/helm/cosi-driver-qumulo \
     --set csi.enabled=true --set qumulo.endpoint=qumulo.example.com \
     --set csi.controller.provisionerTimeout=banana >/dev/null 2>&1; then
   fail "helm schema must reject malformed csi.controller.provisionerTimeout"
+fi
+# Duration schema accepts compound positive Go durations (1h30m) and
+# rejects zero durations (0s) for every timeout knob.
+helm template ci deploy/helm/cosi-driver-qumulo \
+  --set csi.enabled=true --set csi.snapshots.enabled=true \
+  --set qumulo.endpoint=qumulo.example.com \
+  --set csi.controller.provisionerTimeout=1h30m \
+  --set csi.snapshots.restoreTimeout=1h30m \
+  --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
+  --set csi.storageClasses.smb.credentialsSecret=x \
+  > "$TMP/helm-duration.yaml"
+grep -q -- '--timeout=1h30m' "$TMP/helm-duration.yaml" \
+  || fail "helm schema must accept compound provisionerTimeout 1h30m"
+grep -A1 'QUMULO_CSI_RESTORE_TIMEOUT' "$TMP/helm-duration.yaml" | grep -q '"1h30m"' \
+  || fail "helm restoreTimeout 1h30m not wired to QUMULO_CSI_RESTORE_TIMEOUT"
+for dur_set in \
+    'csi.controller.provisionerTimeout=0s' \
+    'csi.controller.snapshotterTimeout=0s' \
+    'csi.snapshots.restoreTimeout=0s' \
+    'csi.snapshots.restoreTimeout=banana'; do
+  if helm template ci deploy/helm/cosi-driver-qumulo \
+      --set csi.enabled=true --set csi.snapshots.enabled=true \
+      --set qumulo.endpoint=qumulo.example.com \
+      --set "$dur_set" \
+      --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
+      --set csi.storageClasses.smb.credentialsSecret=x \
+      >/dev/null 2>&1; then
+    fail "helm schema must reject invalid duration $dur_set"
+  fi
+done
+# snapshots.enabled without csi.enabled must fail loudly, not render empty.
+if helm template ci deploy/helm/cosi-driver-qumulo \
+    --set csi.snapshots.enabled=true \
+    --set qumulo.endpoint=qumulo.example.com \
+    >"$TMP/helm-snap-guard.yaml" 2>"$TMP/helm-snap-guard.err"; then
+  fail "helm render must FAIL for csi.snapshots.enabled=true with csi.enabled=false"
+fi
+grep -q 'csi.snapshots.enabled=true requires csi.enabled=true' "$TMP/helm-snap-guard.err" \
+  || fail "helm snapshots guard error must explain the csi.enabled=true requirement"
+# Docs must not regress to the contradicted claims (synchronous copy,
+# ListSnapshots unsupported, expiration:"").
+grep -q 'QUMULO_CSI_RESTORE_TIMEOUT' docs/csi.md \
+  || fail "docs/csi.md must document QUMULO_CSI_RESTORE_TIMEOUT"
+grep -q 'restore=pending' docs/csi.md \
+  || fail "docs/csi.md must document restore=pending manual cleanup"
+grep -q 'qs2:' docs/csi.md \
+  || fail "docs/csi.md must document the qs2 snapshot ID format"
+grep -qi 'delete snapshots before disabling' docs/csi.md \
+  || fail "docs/csi.md must document deleting snapshots before disabling"
+if grep -q 'Cloning, ListSnapshots' docs/csi.md; then
+  fail "docs/csi.md must not list ListSnapshots as unsupported"
+fi
+if grep -q 'expiration:""' docs/status.md; then
+  fail "docs/status.md must send expiration: null, not expiration:\"\""
+fi
+if grep -q 'copies synchronously' docs/csi.md docs/status.md CHANGELOG.md \
+    deploy/helm/cosi-driver-qumulo/values.yaml \
+    deploy/helm/cosi-driver-qumulo/README.md \
+    deploy/csi/base/controller.yaml deploy/csi/snapshots/controller-patch.yaml; then
+  fail "docs/manifests must not describe restore as a synchronous copy"
 fi
 # Bounded RBAC names: a 63-char fullnameOverride with snapshots enabled
 # must still render every metadata.name at <=63 chars (the snapshotter

@@ -299,7 +299,7 @@ from asking the driver to delete the volume at all.
 ## Snapshots
 
 The CSI driver can create Qumulo directory snapshots and restore them into
-**new** volumes. Create, delete, and restore are implemented; they are
+**new** volumes. Create, delete, list, and restore are implemented; they are
 unit-tested against a fake Qumulo server and **not yet live-verified**.
 Qumulo snapshots are copy-on-write and instantaneous. Restore walks the
 snapshot and copies files server-side, so restore time grows with data size.
@@ -368,18 +368,78 @@ Neither packaging path creates a `VolumeSnapshotClass`. Worked example
 Restore PVCs may use either the NFS or SMB StorageClass; directory data is
 protocol-agnostic.
 
-Restore timeouts: a restore copies the whole tree synchronously inside
-`CreateVolume`, so it runs under the **provisioner** `--timeout`, not the
-snapshotter's. Defaults are 120s (provisioner) / 300s (snapshotter). Helm:
-`csi.controller.provisionerTimeout` / `csi.controller.snapshotterTimeout`.
-Kustomize: the snapshots overlay raises the provisioner to `600s`
-(`deploy/csi/snapshots/controller-patch.yaml` — edit that args list to
-tune). There is no restartable restore worker yet, so raising the timeout
-only bounds how long a single synchronous copy may run; large restores
-can still abort and retry. Live qualification (multi-page listings,
-multi-chunk copies, hash comparison after source mutation, interrupted
-restore retry) is pending — see the council §7 checklist item 5 in
-`docs/status.md`.
+Restore timeouts: a restore is **not** a synchronous copy bounded by the
+provisioner. `CreateVolume` starts a detached background copy job and waits
+for it only until the RPC context ends; the job keeps running (bounded by
+the restore timeout below) and the provisioner's retry joins the same job
+instead of restarting the copy. The provisioner `--timeout` therefore
+bounds how long one `CreateVolume` RPC waits before the provisioner
+retries and joins — it does not bound the copy. Both packages use the same
+provisioner default, `120s` (Helm `csi.controller.provisionerTimeout`;
+Kustomize `deploy/csi/base/controller.yaml` — the snapshots overlay keeps
+that value; edit the provisioner args list there to tune). The snapshotter
+default (`300s`; Helm `csi.controller.snapshotterTimeout`) bounds
+snapshot create/delete/list RPCs, not the restore copy.
+
+The copy itself is bounded by `QUMULO_CSI_RESTORE_TIMEOUT`, a Go duration
+such as `2h` or `1h30m` (the driver refuses values under one minute at
+startup). The driver's built-in default is `2h`. Helm exposes it as
+`csi.snapshots.restoreTimeout` (default `"2h"`, rendered as
+`QUMULO_CSI_RESTORE_TIMEOUT` only when snapshots are enabled); the
+Kustomize snapshots overlay sets the same env var (`"2h"`) on the driver
+container in `deploy/csi/snapshots/controller-patch.yaml` — edit that
+value to tune. Raise it for trees that plausibly need longer than 2 hours
+to copy. Progress is not checkpointed durably: a controller restart, or a
+job that exceeds the restore timeout, recopies from the beginning on the
+next attempt (entries already staged by the same request are reused and
+re-verified, never trusted blindly).
+
+### Restore fidelity and failure limits
+
+A restore copies regular-file contents and directories and verifies each
+file's size. It applies each file's mode — and owner/group when Core
+reports them — after its content, deepest directories first. Everything
+else is **not preserved** and is dropped silently: Qumulo ACLs (including
+POSIX special permissions beyond the mode bits), extended attributes,
+named streams, timestamps, and hard-link identity (linked files become
+independent copies). Do not rely on a restored volume keeping the source's
+ACL-based access or timestamps; if a file needs a richer ACL than its
+mode, set permissions on the restored volume explicitly after provisioning.
+
+Symlinks and special files (devices, FIFOs, sockets) are not copied: any
+such entry fails the whole restore explicitly (`FailedPrecondition`) and
+the destination is never published as a usable volume. Names the REST
+client cannot create fail the same way. Check for symlinks/special files
+in a source tree before promising a restore from it.
+
+If a restore then fails permanently (for example an unsupported entry) on
+a volume whose StorageClass sets `deleteData: "false"`, the driver keeps
+the unpublished staging claim — marked `restore=pending` in the
+export/share description — and logs `remove it manually` with the path,
+because deleting user data was opted out of. The claim is never returned
+as a usable volume, but it blocks reusing the name until it is removed.
+Manual cleanup, in order:
+
+1. Delete the restore PVC so the provisioner stops retrying (the staging
+   was never published and no workload can be using it).
+2. Verify the staging path is `<basePath>/<protocol>/<resource-name>` for
+   that PVC and that it resolves to the same directory ID the claim
+   carries; refuse to proceed if the path now names a different object.
+3. Remove its NFS export or SMB share, then tree-delete the staging
+   directory by that verified ID. Never delete by path alone when the ID
+   does not match, and never touch the source directory or snapshot.
+4. Retry the provision with a corrected source (a snapshot containing a
+   symlink or special file can never restore successfully).
+
+Snapshot IDs are compact `qs2:` handles:
+`qs2:<snapshot id>.<source directory id>.<32-hex name digest>.<mac>`.
+The MAC (a truncated HMAC-SHA256 over the endpoint and REST port as well
+as the body) binds the ID to this cluster's endpoint without carrying it
+in clear; the worst case is 101 bytes, inside the CSI 128-byte limit.
+Legacy `qs1:` signed-JSON IDs from earlier lab builds still decode for
+delete/restore but are never emitted. Like volume IDs, `qs2:` IDs are
+authenticated with `qumulo-csi-handle-key`: back that Secret up and do
+not rotate it while any snapshot or PV created with it exists.
 
 ### Retained-snapshot dependency (read before deleting a source PV)
 
@@ -404,10 +464,41 @@ Do not force-delete the PV or remove its finalizer to bypass the guard:
 that strands the Qumulo directory and, with `deleteData: true`, risks
 losing the only copy a retained snapshot restores from.
 
+### Delete snapshots before disabling snapshots
+
+Snapshots taken while the feature was enabled must be deleted **before**
+you disable it (`csi.snapshots.enabled=false`, or applying `deploy/csi`
+instead of `deploy/csi/snapshots`). While snapshots are enabled, the
+guard above blocks `DeleteVolume` (`deleteData: true`) until every
+driver-created snapshot of the source is gone, so the dependency is
+enforced. Once disabled, the driver stops advertising snapshots, stops
+creating them, and no longer calls the snapshot APIs before deleting a
+live directory — ordinary deletion proceeds — but the retained snapshots
+still exist on Qumulo with no way to restore from them and no guard
+keeping their source directory alive: deleting the source PV then
+tree-deletes the very directory those snapshots restore from.
+
+So, in order: delete every `VolumeSnapshot` (and any restored PVCs you
+no longer need), wait until the snapshots have actually vanished on
+Qumulo (`in_delete` drained), and only then disable the feature.
+`DeleteSnapshot` stays available while disabled, so snapshots missed
+beforehand can still be removed afterwards; to restore from a retained
+snapshot you must re-enable the feature first. Do not disable snapshots
+as a shortcut around the retained-snapshot guard.
+
 Users will see a `.snapshot/` directory inside NFS/SMB mounts. Restores skip
 that directory and never recurse into it.
 
-Cloning, ListSnapshots, group snapshots, snapshot expiry/scheduling, raw
+ListSnapshots **is** implemented and advertised when snapshots are
+enabled (`CreateSnapshot`, `DeleteSnapshot`, `ListSnapshots`, and restore
+as a `CreateVolume` content source); with snapshots disabled the driver
+advertises no snapshot capability, `CreateSnapshot`/`ListSnapshots`
+return `Unimplemented`, and `DeleteSnapshot` alone stays available to
+clean up snapshots taken earlier. Each listed entry carries the
+`source_volume_id` of its source volume, and listing can be filtered by
+snapshot ID and/or source volume ID.
+
+Cloning, group snapshots, snapshot expiry/scheduling, raw
 block volumes, Windows node mounting, tenant-aware preview APIs, and volume
 shrinking are not supported in this release.
 

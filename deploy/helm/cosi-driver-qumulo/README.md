@@ -61,13 +61,18 @@ adds the `csi-snapshotter` sidecar, the snapshotter ClusterRole/Binding
 (including the provisioner-required `volumesnapshots`
 `get`/`list`/`watch`/`update` on the shared controller ServiceAccount), and
 sets `QUMULO_CSI_SNAPSHOTS_ENABLED=true` on the driver (rendered `"false"`
-when disabled). Prerequisites: the snapshot CRDs + snapshot-controller
+when disabled) and `QUMULO_CSI_RESTORE_TIMEOUT` from
+`csi.snapshots.restoreTimeout` (default `2h`). Prerequisites: the snapshot CRDs + snapshot-controller
 installed first, controller privileges `PRIVILEGE_SNAPSHOT_READ` /
 `PRIVILEGE_SNAPSHOT_WRITE`, and a `VolumeSnapshotClass` you create yourself
 (the chart renders none; see `deploy/csi/example-snapshots.yaml`). Restore
-copies synchronously under the provisioner timeout — tune with
-`csi.controller.provisionerTimeout` (default `120s`). A retained snapshot
-keeps its source PV pending deletion; delete the VolumeSnapshot first.
+runs as a detached background job bounded by
+`csi.snapshots.restoreTimeout` (`QUMULO_CSI_RESTORE_TIMEOUT`, default
+`2h`) that provisioner retries join; the provisioner timeout
+(`csi.controller.provisionerTimeout`, default `120s`) bounds only how
+long one `CreateVolume` RPC waits. A retained snapshot
+keeps its source PV pending deletion; delete the VolumeSnapshot first
+(and delete snapshots before disabling snapshots — see `docs/csi.md`).
 Live qualification is pending — see `docs/csi.md`.
 
 Before enabling the bundled SMB StorageClass, create its separate data-plane
