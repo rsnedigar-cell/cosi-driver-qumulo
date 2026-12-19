@@ -53,7 +53,22 @@ with `csi.existingSecret`), separate from the COSI Secret. Set
 
 CSI sidecar images (`csi.controller.provisionerImage`, `csi-resizer`,
 livenessprobe, `csi-node.registrarImage`) are digest-pinned and must match
-`deploy/csi/*.yaml`; they are qualified against Kubernetes 1.37/1.38.
+`deploy/csi/base/*.yaml` (plus `deploy/csi/snapshots/controller-patch.yaml`
+for the snapshotter); they are qualified against Kubernetes 1.37/1.38.
+
+Snapshots are off by default (`csi.snapshots.enabled=false`). Enabling them
+adds the `csi-snapshotter` sidecar, the snapshotter ClusterRole/Binding
+(including the provisioner-required `volumesnapshots`
+`get`/`list`/`watch`/`update` on the shared controller ServiceAccount), and
+sets `QUMULO_CSI_SNAPSHOTS_ENABLED=true` on the driver (rendered `"false"`
+when disabled). Prerequisites: the snapshot CRDs + snapshot-controller
+installed first, controller privileges `PRIVILEGE_SNAPSHOT_READ` /
+`PRIVILEGE_SNAPSHOT_WRITE`, and a `VolumeSnapshotClass` you create yourself
+(the chart renders none; see `deploy/csi/example-snapshots.yaml`). Restore
+copies synchronously under the provisioner timeout — tune with
+`csi.controller.provisionerTimeout` (default `120s`). A retained snapshot
+keeps its source PV pending deletion; delete the VolumeSnapshot first.
+Live qualification is pending — see `docs/csi.md`.
 
 Before enabling the bundled SMB StorageClass, create its separate data-plane
 login with `qq auth_add_user --name k8s-smb --password` (interactive prompt),

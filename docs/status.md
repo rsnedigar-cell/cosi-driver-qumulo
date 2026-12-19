@@ -81,8 +81,23 @@ Live-proven on Core **7.9.2.2** (2026-08-17):
   shares, and backing directories (`deleteData: "true"`).
 
 CSI volume snapshots (create/delete/restore-copy) are **unit-tested against
-the fake server only**. They are not live-verified. Assumed REST shapes
-pending a live lock:
+the fake server only**. They are not live-verified, and live qualification
+is a separate gate (council §7 checklist item 5: multi-page tree,
+multi-chunk file, hash comparison after changing the live source,
+interrupted-restore retry preserving existing destination data, deletion
+polled to completion). Packaging is fixed: `deploy/csi/base/` owns the
+shared resources and image tag, `deploy/csi` wraps it (13 objects) and
+`deploy/csi/snapshots` adds the snapshotter RBAC (15 objects), including
+the provisioner-required `volumesnapshots` `get`/`list`/`watch`/`update`
+on the shared controller ServiceAccount. Helm likewise gates the sidecar,
+that RBAC, and `QUMULO_CSI_SNAPSHOTS_ENABLED` on `csi.snapshots.enabled`
+(default false), bounds snapshotter RBAC names to 63 chars, and exposes
+`csi.controller.provisionerTimeout` (restore copies synchronously and can
+outlast the 120s default; no restartable worker exists yet). A retained
+snapshot keeps its source PV pending deletion because restore still
+requires the live source directory — delete VolumeSnapshots first and
+wait for them to vanish (procedure in `docs/csi.md`); keep that protection
+until independent restore is proven. Assumed REST shapes pending a live lock:
 
 | Surface | Assumed shape |
 |---|---|

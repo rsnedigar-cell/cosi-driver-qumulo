@@ -1,47 +1,11 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: qumulo-cosi
-# Namespace ownership lives in deploy/namespace.yaml (separate bootstrap):
-# deleting this overlay must not erase COSI or the handle-signing Secret.
+# Default CSI overlay: thin wrapper over ../base. The shared resources, the
+# release image tag (newTag) and the ConfigMap replacements live in
+# base/kustomization.yaml — the release-tag check in
+# .github/workflows/ci.yaml reads that file. Snapshots are OFF here; use
+# deploy/csi/snapshots (../base + snapshot RBAC + sidecar patch) instead.
+# Namespace ownership stays with deploy/namespace.yaml (separate bootstrap),
+# so deleting this overlay cannot erase COSI or the handle-signing Secret.
 resources:
-  - configmap.yaml
-  - rbac.yaml
-  - csidriver.yaml
-  - controller.yaml
-  - controller-pdb.yaml
-  - node.yaml
-  - storageclasses.yaml
-images:
-  - name: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
-    newTag: "0.2.0-csi"
-replacements:
-  - source:
-      kind: ConfigMap
-      name: qumulo-csi-config
-      fieldPath: data.QUMULO_CSI_ALLOWED_NETWORKS
-    targets:
-      - select:
-          kind: StorageClass
-          name: qumulo-nfs
-        fieldPaths:
-          - parameters.allowedNetworks
-      - select:
-          kind: StorageClass
-          name: qumulo-smb
-        fieldPaths:
-          - parameters.allowedNetworks
-  - source:
-      kind: ConfigMap
-      name: qumulo-csi-config
-      fieldPath: data.QUMULO_CSI_BASE_PATH
-    targets:
-      - select:
-          kind: StorageClass
-          name: qumulo-nfs
-        fieldPaths:
-          - parameters.basePath
-      - select:
-          kind: StorageClass
-          name: qumulo-smb
-        fieldPaths:
-          - parameters.basePath
+  - base

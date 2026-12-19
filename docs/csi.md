@@ -128,23 +128,25 @@ filesystem setup in [qumulo-setup.md](qumulo-setup.md): create
 and inheritable access below it. The least-privilege role cannot create this
 top-level root from `/` by itself.
 
-1. Edit [`deploy/csi/configmap.yaml`](../deploy/csi/configmap.yaml) and set:
+1. Edit [`deploy/csi/base/configmap.yaml`](../deploy/csi/base/configmap.yaml) and set:
    `QUMULO_ENDPOINT`, `QUMULO_DATA_SERVER`, and a restricted
    `QUMULO_CSI_ALLOWED_NETWORKS` value.
-2. Edit [`deploy/csi/storageclasses.yaml`](../deploy/csi/storageclasses.yaml).
+2. Edit [`deploy/csi/base/storageclasses.yaml`](../deploy/csi/base/storageclasses.yaml).
    Replace the example networks, and configure an SMB trustee or explicitly
    enable `allowAllSMBUsers`.
 3. If the release image is not pullable from GHCR, point the standalone
    Kustomization at the registry you published in the main install guide:
 
    ```bash
-   cd deploy/csi
+   cd deploy/csi/base
    kustomize edit set image \
      ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0-csi"
-   cd ../..
+   cd ../../..
    ```
 
-   You can edit `deploy/csi/kustomization.yaml` directly instead.
+   You can edit `deploy/csi/base/kustomization.yaml` directly instead.
+   That file owns the CSI `newTag` (the `deploy/csi/kustomization.yaml`
+   wrapper only points at `base`); the CI release-tag check reads it there.
 4. Create the three Secrets described above. If only NFS is enabled, the SMB
    Secret is not needed.
 5. Confirm `/var/lib/kubelet` is the kubelet root on every node. If it is not,
@@ -317,6 +319,14 @@ kubectl apply -k "https://github.com/kubernetes-csi/external-snapshotter/client/
 kubectl apply -k "https://github.com/kubernetes-csi/external-snapshotter/deploy/kubernetes/snapshot-controller?ref=v8.2.1"
 ```
 
+The Qumulo identity also needs `PRIVILEGE_SNAPSHOT_READ` and
+`PRIVILEGE_SNAPSHOT_WRITE` (see [qumulo-setup.md](qumulo-setup.md)); without
+them snapshot create/delete/list fails and — because the driver lists
+snapshots before deleting a live directory — ordinary volume deletion can
+block too. The role helper grants them only on request:
+`QUMULO_SNAPSHOT_PRIVILEGES=1 ALLOW_DESTRUCTIVE=1 hack/create-driver-role.sh csi ...`.
+Sufficiency of these two privileges alone is not yet live-verified.
+
 ### Enable the sidecar
 
 Helm (default `csi.snapshots.enabled=false`):
@@ -337,18 +347,62 @@ safe. After the CRDs exist:
 kubectl apply -k deploy/csi/snapshots
 ```
 
-Worked examples: `deploy/csi/example-snapshots.yaml` (not part of the
-default Kustomize render). Restore PVCs may use either the NFS or SMB
-StorageClass; directory data is protocol-agnostic.
+Kustomize layout: `deploy/csi/base/` holds the shared resources and owns
+the CSI image tag (`newTag`); `deploy/csi/kustomization.yaml` is a thin
+wrapper over `base` (13 objects) and `deploy/csi/snapshots` points at
+`../base` plus the snapshotter RBAC (15 objects — the extra two are the
+snapshotter ClusterRole and ClusterRoleBinding; the sidecar itself is a
+Deployment patch, not a new object). The snapshots overlay also sets
+`QUMULO_CSI_SNAPSHOTS_ENABLED=true` on the driver container; the default
+render (and Helm `csi.snapshots.enabled=false`) sets it to `"false"` and
+renders no snapshotter sidecar or `volumesnapshots` RBAC. The provisioner
+and snapshotter share the controller ServiceAccount, so that RBAC grants
+the provisioner the `volumesnapshots` `get`/`list`/`watch`/`update` it
+needs to bind a restore PVC (external-provisioner v6.3.0), retaining the
+existing VolumeSnapshotContent reads. Verify authorization as the rendered
+ServiceAccount before relying on restores.
 
-Large restores can exceed the default CSI provisioner timeout (`120s` in
-this chart). Increase `--timeout` on the provisioner if restore jobs abort.
+Neither packaging path creates a `VolumeSnapshotClass`. Worked example
+(class + snapshot + restore PVC): `deploy/csi/example-snapshots.yaml`
+(not part of any Kustomize render — kubeconform has no CRD schema for it).
+Restore PVCs may use either the NFS or SMB StorageClass; directory data is
+protocol-agnostic.
 
-### DeleteVolume guard
+Restore timeouts: a restore copies the whole tree synchronously inside
+`CreateVolume`, so it runs under the **provisioner** `--timeout`, not the
+snapshotter's. Defaults are 120s (provisioner) / 300s (snapshotter). Helm:
+`csi.controller.provisionerTimeout` / `csi.controller.snapshotterTimeout`.
+Kustomize: the snapshots overlay raises the provisioner to `600s`
+(`deploy/csi/snapshots/controller-patch.yaml` — edit that args list to
+tune). There is no restartable restore worker yet, so raising the timeout
+only bounds how long a single synchronous copy may run; large restores
+can still abort and retry. Live qualification (multi-page listings,
+multi-chunk copies, hash comparison after source mutation, interrupted
+restore retry) is pending — see the council §7 checklist item 5 in
+`docs/status.md`.
 
-`DeleteVolume` with `deleteData: true` fails `FAILED_PRECONDITION` while any
-driver-created snapshot (`csi-` name suffix) still exists for that
-directory. Delete the VolumeSnapshot objects first.
+### Retained-snapshot dependency (read before deleting a source PV)
+
+Restore still copies from the **live source directory**, so a retained
+driver-created snapshot (`csi-` name suffix) keeps that directory — and
+therefore the source PV — alive. `DeleteVolume` with `deleteData: true`
+fails `FAILED_PRECONDITION` while any such snapshot exists for the
+directory, and the PV/PVC stays pending deletion. This protection is
+deliberate and stays in place until restore by snapshot identity alone
+(no live source) is proven live.
+
+Release procedure, in order:
+
+1. Delete the `VolumeSnapshot` objects for the source (and any PVCs
+   restored from them that you no longer need).
+2. Wait until the snapshots are actually gone on Qumulo (`in_delete`
+   drained) and the VolumeSnapshot objects have disappeared — a delete
+   request returning 202 does not mean the snapshot has vanished.
+3. Only then delete the source PVC/PV; `DeleteVolume` now proceeds.
+
+Do not force-delete the PV or remove its finalizer to bypass the guard:
+that strands the Qumulo directory and, with `deleteData: true`, risks
+losing the only copy a retained snapshot restores from.
 
 Users will see a `.snapshot/` directory inside NFS/SMB mounts. Restores skip
 that directory and never recurse into it.

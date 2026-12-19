@@ -4,8 +4,9 @@
 # Default mode (--preflight, also the no-arg CI mode) verifies the rendered
 # contract without a cluster: mounted-CA wiring, TLS verification defaults,
 # Helm opt-in env wiring (including the single-replica render guard), CSI
-# image tag, CSI-only Helm render, the dedicated hack/e2e manifests, and the
-# test/e2e unit contract tests.
+# image tag, CSI-only Helm render, CSI snapshots packaging (overlay counts,
+# volumesnapshots RBAC gating, bounded RBAC names, tunable timeouts), the
+# dedicated hack/e2e manifests, and the test/e2e unit contract tests.
 #
 # Cluster mode (--cluster) exercises the real lifecycle against a kind
 # cluster and a reachable Qumulo endpoint:
@@ -68,6 +69,7 @@ command -v go >/dev/null || fail "go not found"
 echo "== preflight: renders =="
 kubectl kustomize deploy/kustomize > "$TMP/cosi.yaml"
 kubectl kustomize deploy/csi > "$TMP/csi.yaml"
+kubectl kustomize deploy/csi/snapshots > "$TMP/csi-snapshots.yaml"
 kubectl kustomize hack/e2e > "$TMP/e2e.yaml"
 helm template ci deploy/helm/cosi-driver-qumulo \
   --set qumulo.endpoint=qumulo.example.com \
@@ -85,6 +87,12 @@ helm template ci deploy/helm/cosi-driver-qumulo \
   --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
   --set csi.storageClasses.smb.credentialsSecret=x \
   > "$TMP/helm-csi-only.yaml"
+helm template ci deploy/helm/cosi-driver-qumulo \
+  --set csi.enabled=true --set csi.snapshots.enabled=true \
+  --set qumulo.endpoint=qumulo.example.com \
+  --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
+  --set csi.storageClasses.smb.credentialsSecret=x \
+  > "$TMP/helm-snapshots.yaml"
 helm template ci deploy/helm/cosi-driver-qumulo \
   --namespace qumulo-cosi \
   --set qumulo.endpoint=qumulo.example.com \
@@ -150,6 +158,73 @@ if grep -q 'name: objectstorage-provisioner-sidecar' "$TMP/helm-csi-only.yaml"; 
   fail "cosi.enabled=false render still contains the COSI sidecar"
 fi
 grep -q 'qumulo-csi-controller' "$TMP/helm-csi-only.yaml" || fail "CSI-only render missing CSI controller"
+
+echo "== preflight: CSI snapshots packaging =="
+# Object counts: default base render 13; snapshots overlay adds the
+# snapshotter ClusterRole+Binding only (sidecar is a Deployment patch) = 15.
+# (Council's 14/16 test export included the Namespace; namespace ownership
+# now lives in deploy/namespace.yaml, so both numbers drop by one.)
+csi_count=$(grep -c '^kind:' "$TMP/csi.yaml")
+snap_count=$(grep -c '^kind:' "$TMP/csi-snapshots.yaml")
+[ "${csi_count}" = "13" ] || fail "deploy/csi render must have 13 objects, got ${csi_count}"
+[ "${snap_count}" = "15" ] || fail "deploy/csi/snapshots render must have 15 objects, got ${snap_count}"
+# volumesnapshots RBAC (provisioner get is essential for restore PVCs)
+# only when snapshots are enabled, in both packaging paths.
+grep -q -- '- volumesnapshots' "$TMP/csi-snapshots.yaml" \
+  || fail "snapshots overlay missing volumesnapshots RBAC"
+if grep -q 'volumesnapshots' "$TMP/csi.yaml"; then
+  fail "default CSI render must not grant volumesnapshots"
+fi
+grep -q 'name: csi-snapshotter' "$TMP/csi-snapshots.yaml" \
+  || fail "snapshots overlay missing csi-snapshotter sidecar"
+grep -A1 'QUMULO_CSI_SNAPSHOTS_ENABLED' "$TMP/csi-snapshots.yaml" | grep -q '"true"' \
+  || fail "snapshots overlay must set QUMULO_CSI_SNAPSHOTS_ENABLED=true"
+grep -q -- '--timeout=600s' "$TMP/csi-snapshots.yaml" \
+  || fail "snapshots overlay must raise provisioner timeout to 600s"
+grep -q 'resources: \["volumesnapshots"\]' "$TMP/helm-snapshots.yaml" \
+  || fail "helm snapshots render missing volumesnapshots RBAC"
+grep -A1 'QUMULO_CSI_SNAPSHOTS_ENABLED' "$TMP/helm-snapshots.yaml" | grep -q '"true"' \
+  || fail "helm snapshots render must set QUMULO_CSI_SNAPSHOTS_ENABLED=true"
+grep -A1 'QUMULO_CSI_SNAPSHOTS_ENABLED' "$TMP/helm.yaml" | grep -q '"false"' \
+  || fail "helm default render must set QUMULO_CSI_SNAPSHOTS_ENABLED=false"
+if grep -q 'volumesnapshots' "$TMP/helm.yaml"; then
+  fail "helm default render must not grant volumesnapshots"
+fi
+# Tunable provisioner timeout reaches the render.
+helm template ci deploy/helm/cosi-driver-qumulo \
+  --set csi.enabled=true --set qumulo.endpoint=qumulo.example.com \
+  --set csi.controller.provisionerTimeout=901s \
+  --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
+  --set csi.storageClasses.smb.credentialsSecret=x \
+  > "$TMP/helm-timeout.yaml"
+grep -q -- '--timeout=901s' "$TMP/helm-timeout.yaml" \
+  || fail "helm provisionerTimeout value not wired to --timeout"
+# Schema rejects a non-boolean snapshots.enabled and a bad timeout.
+if helm template ci deploy/helm/cosi-driver-qumulo \
+    --set csi.enabled=true --set qumulo.endpoint=qumulo.example.com \
+    --set csi.snapshots.enabled=banana >/dev/null 2>&1; then
+  fail "helm schema must reject non-boolean csi.snapshots.enabled"
+fi
+if helm template ci deploy/helm/cosi-driver-qumulo \
+    --set csi.enabled=true --set qumulo.endpoint=qumulo.example.com \
+    --set csi.controller.provisionerTimeout=banana >/dev/null 2>&1; then
+  fail "helm schema must reject malformed csi.controller.provisionerTimeout"
+fi
+# Bounded RBAC names: a 63-char fullnameOverride with snapshots enabled
+# must still render every metadata.name at <=63 chars (the snapshotter
+# role uses its own bounded helper, never provisionerName+"-snapshotter").
+long_name=""; i=0; while [ $i -lt 63 ]; do long_name="${long_name}a"; i=$((i+1)); done
+helm template long-name deploy/helm/cosi-driver-qumulo \
+  --set fullnameOverride="${long_name}" \
+  --set csi.enabled=true --set csi.snapshots.enabled=true \
+  --set qumulo.endpoint=qumulo.example.com \
+  --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
+  --set csi.storageClasses.smb.credentialsSecret=x \
+  > "$TMP/helm-long-name.yaml"
+awk '/^  name: / { if (length($2) > 63) { print "overlong metadata.name: " $2 > "/dev/stderr"; bad=1 } } END { exit bad }' \
+  "$TMP/helm-long-name.yaml" || fail "63-char override rendered an overlong metadata.name"
+grep -Eq '^  name: [a-z0-9-]+-snapshotter$' "$TMP/helm-long-name.yaml" \
+  || fail "long-name render missing bounded snapshotter RBAC name"
 
 echo "== preflight: e2e manifests match harness names =="
 grep -q 'name: e2e-claim' "$TMP/e2e.yaml" || fail "e2e render missing e2e-claim"
