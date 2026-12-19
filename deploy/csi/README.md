@@ -13,17 +13,19 @@ cannot create the top-level root from `/` by itself.
 Before applying it:
 
 ```bash
-kubectl apply -f deploy/csi/namespace.yaml
+kubectl apply -f deploy/namespace.yaml
 ```
 
 1. Replace the endpoint, data server, and allowed client networks in
    `configmap.yaml`. Do not use an unrestricted network unless that exposure
    is intentional.
-2. Create `qumulo-cosi-creds` in `qumulo-cosi` with the Qumulo REST token used
-   by the controller.
+2. Create the dedicated CSI Secret `qumulo-csi-creds` in `qumulo-cosi` with
+   the Qumulo REST token used by the controller. Do not reuse the COSI
+   `qumulo-cosi-creds` Secret: use exactly one authentication method per
+   Secret (token OR username/password).
 
    ```bash
-   kubectl create secret generic qumulo-cosi-creds \
+   kubectl create secret generic qumulo-csi-creds \
      -n qumulo-cosi \
      --from-literal=token='...' \
      --from-file=ca.crt=./qumulo-ca.crt
@@ -75,7 +77,7 @@ kubectl apply -f deploy/csi/namespace.yaml
    ```bash
    cd deploy/csi
    kustomize edit set image \
-     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0"
+     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0-csi"
    cd ../..
    ```
 

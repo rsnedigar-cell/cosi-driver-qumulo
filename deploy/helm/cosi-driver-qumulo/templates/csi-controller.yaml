@@ -203,6 +203,12 @@ spec:
             - name: handle-key
               mountPath: /etc/qumulo/handle-key
               readOnly: true
+            {{- if .Values.csi.caFile }}
+            - name: qumulo-ca
+              mountPath: {{ .Values.csi.caFile }}
+              subPath: ca.crt
+              readOnly: true
+            {{- end }}
       volumes:
         - name: socket
           emptyDir: {}
@@ -214,6 +220,14 @@ spec:
           secret:
             secretName: {{ .Values.csi.handleKeySecret }}
             defaultMode: 0440
+        {{- if .Values.csi.caFile }}
+        - name: qumulo-ca
+          secret:
+            secretName: {{ include "cosi-driver-qumulo.csiCredentialsSecret" . }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
         - name: kube-api-access
           projected:
             defaultMode: 0444

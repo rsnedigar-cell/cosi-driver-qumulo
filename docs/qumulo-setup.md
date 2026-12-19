@@ -41,6 +41,10 @@ version is incompatible. Do not skip a missing privilege.
 to mint the driver's token; do not add that privilege to the driver role.
 
 Helper script: [hack/create-driver-role.sh](../hack/create-driver-role.sh).
+It takes split least-privilege profiles — `cosi` (S3 only), `csi` (file/NFS/SMB,
+includes cluster-wide tree deletion and requires `ALLOW_DESTRUCTIVE=1`), or
+`full` (union). Prefer the split profiles; use separate users/roles and
+separate Kubernetes Secrets (`qumulo-cosi-creds`, `qumulo-csi-creds`).
 
 A cluster-admin identity works for a lab. It is **not** the intended
 production identity; the least-privilege role above is.

@@ -1,3 +1,4 @@
+{{- if .Values.cosi.enabled }}
 {{- if .Values.serviceAccount.create }}
 apiVersion: v1
 kind: ServiceAccount
@@ -57,9 +58,11 @@ rules:
   - apiGroups: ["objectstorage.k8s.io"]
     resources: ["buckets/status", "bucketaccesses/status", "bucketclaims/status"]
     verbs: ["get", "update", "patch"]
+  # Least privilege for BucketInfo Secrets: the tagged v0.2.2 sidecar needs
+  # get/create/update/delete only. No list/watch/patch cluster-wide.
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "create", "update", "delete"]
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch", "update"]
@@ -78,4 +81,6 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "cosi-driver-qumulo.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
+
 {{- end }}

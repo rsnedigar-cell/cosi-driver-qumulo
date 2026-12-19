@@ -17,6 +17,8 @@ spec:
     spec:
       serviceAccountName: qumulo-cosi-driver
       automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
       securityContext:
         fsGroup: 65532
         fsGroupChangePolicy: OnRootMismatch
@@ -65,6 +67,20 @@ spec:
               value: "qumulo.example.internal"
             - name: QUMULO_REST_PORT
               value: "8000"
+            - name: QUMULO_S3_PORT
+              value: "9000"
+            - name: QUMULO_REGION
+              value: "us-east-1"
+            - name: QUMULO_BASE_PATH
+              value: "/k8s-buckets"
+            # Mounted ca.crt from qumulo-cosi-creds. The Secret must contain
+            # ca.crt (see docs/install.md step 6); remove these two env vars
+            # only for a publicly trusted certificate. Verification stays on
+            # by default; "true" is for disposable labs only.
+            - name: QUMULO_CA_FILE
+              value: "/etc/qumulo/credentials/ca.crt"
+            - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
+              value: "false"
           ports:
             - name: metrics
               containerPort: 8081

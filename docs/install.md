@@ -93,16 +93,23 @@ token. Full privilege list: [qumulo-setup.md](qumulo-setup.md). Helper:
 
 ```bash
 # from a host that can run qq against the cluster
-./hack/create-driver-role.sh cosi-driver cosi-driver-role
+./hack/create-driver-role.sh cosi cosi-driver cosi-driver-role   # COSI S3 profile
+# CSI/file profile (includes cluster-wide tree deletion — see script header):
+# ALLOW_DESTRUCTIVE=1 ./hack/create-driver-role.sh csi csi-driver csi-driver-role
 qq auth_create_access_token local:cosi-driver
 ```
 
 Keep the token. You will put it in a Kubernetes Secret in step 6.
 
-A self-signed management certificate is the factory default. For a first
-bring-up you can set `insecureSkipTLSVerify: "true"` on the `BucketClass`.
-For production, install a real certificate (or mount `ca.crt` in the
-credentials Secret) and leave TLS verification on.
+A self-signed management certificate is the factory default. Mount `ca.crt`
+in the credentials Secret (step 6) so the driver verifies it on every RPC —
+including BucketAccess revoke and bucket delete after a restart, which carry
+no BucketClass parameters. Helm wires this with `qumulo.caFile` (e.g.
+`--set qumulo.caFile=/etc/qumulo/credentials/ca.crt`); the Kustomize
+Deployment sets `QUMULO_CA_FILE=/etc/qumulo/credentials/ca.crt` directly.
+Keep `QUMULO_INSECURE_SKIP_TLS_VERIFY` / `qumulo.insecureSkipTLSVerify`
+`false`; a BucketClass `insecureSkipTLSVerify: "true"` override is a
+disposable-lab convenience only and cannot cover revoke/delete.
 
 ## 4. Get the image
 
@@ -127,8 +134,10 @@ aws ecr describe-repositories --repository-names cosi-driver-qumulo --region "$A
 aws ecr get-login-password --region "$AWS_REGION" \
   | docker login --username AWS --password-stdin "${ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
-docker build --platform linux/amd64 --build-arg VERSION=0.2.0 -t "${REPO}:0.2.0" .
+docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=0.2.0 -t "${REPO}:0.2.0" .
 docker push "${REPO}:0.2.0"
+docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=0.2.0 -t "${REPO}:0.2.0-csi" .
+docker push "${REPO}:0.2.0-csi"
 ```
 
 Same-account EKS node roles can pull this image with the usual
@@ -199,6 +208,7 @@ kustomize edit set image \
   ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0"
 cd ../..
 
+kubectl apply -f deploy/namespace.yaml   # shared bootstrap; neither overlay owns it
 kubectl apply -k deploy/kustomize
 kubectl -n qumulo-cosi rollout status deploy/qumulo-cosi-driver --timeout=180s
 ```
@@ -249,7 +259,9 @@ Minimum fields that must be correct:
 | `parameters.restPort` | `8000` unless you front REST on another port |
 | `parameters.credentialsSecretName` | Omit with the standard manifests; the driver reads the mounted `qumulo-cosi-creds` Secret |
 | `parameters.credentialsSecretNamespace` | Omit with the standard manifests |
-| `parameters.insecureSkipTLSVerify` | `"true"` only for a lab / self-signed cert |
+| `parameters.s3Port` | `9000` (fixed Qumulo S3 listener) |
+| `parameters.region` | `us-east-1` (must match the driver process default) |
+| `parameters.insecureSkipTLSVerify` | `"false"`; `"true"` is a disposable-lab override only — production mounts `ca.crt` and keeps verification on |
 | `authenticationType` (access class) | `Key` |
 
 Leave `versioning` unset until you need it. All parameters:
@@ -356,7 +368,7 @@ Configure path-style addressing for the profile
 | `ImagePullBackOff` | GHCR/ECR image is private, the tag is wrong, or a locally built image does not match the node architecture |
 | `CreateContainerConfigError` / missing volume | Secret `qumulo-cosi-creds` was not created in `qumulo-cosi` |
 | `BucketClaim` never Ready; driver logs show dial/timeout | Security group or routing: pods cannot reach Qumulo **:8000** |
-| `x509: certificate signed by unknown authority` | Set `insecureSkipTLSVerify: "true"` for a lab cert, or add `ca.crt` to the Secret |
+| `x509: certificate signed by unknown authority` | Add `ca.crt` to `qumulo-cosi-creds` and set `QUMULO_CA_FILE=/etc/qumulo/credentials/ca.crt` (Helm: `qumulo.caFile`); `insecureSkipTLSVerify: "true"` is a disposable-lab override only and does not cover revoke/delete |
 | `UNAUTHENTICATED` / 401 | Token is wrong, expired, or the user lacks privileges |
 | `BucketAccess` never granted | Same as above; also check that S3 is enabled and `/k8s-buckets` exists |
 | App: `QumuloUnsupportedTrailerChecksumFormat` | SDK checksum trailers; set `when_required` / `WHEN_REQUIRED` |
@@ -386,6 +398,7 @@ kubectl delete -k deploy/kustomize --ignore-not-found
 # helm uninstall qumulo-cosi -n qumulo-cosi
 # COSI-only installation only (never while CSI PVs exist):
 kubectl delete secret qumulo-cosi-creds -n qumulo-cosi --ignore-not-found
+kubectl delete secret qumulo-csi-creds -n qumulo-cosi --ignore-not-found
 kubectl delete namespace qumulo-cosi --ignore-not-found
 # optional: remove COSI itself
 # kubectl delete -k github.com/kubernetes-sigs/container-object-storage-interface?ref=v0.2.2
@@ -398,7 +411,9 @@ of pushing to ECR, and set `parameters.endpoint` to an address the **kind
 node** can reach (not `localhost` on the host):
 
 ```bash
-docker build --platform linux/amd64 --build-arg VERSION=0.2.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0 .
+docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=0.2.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0 .
+docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=0.2.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0-csi .
 kind load docker-image ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0 --name cosi
+kind load docker-image ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0-csi --name cosi
 # then steps 5–10
 ```
