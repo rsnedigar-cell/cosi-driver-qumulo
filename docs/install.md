@@ -102,14 +102,19 @@ qq auth_create_access_token local:cosi-driver
 Keep the token. You will put it in a Kubernetes Secret in step 6.
 
 A self-signed management certificate is the factory default. Mount `ca.crt`
-in the credentials Secret (step 6) so the driver verifies it on every RPC —
-including BucketAccess revoke and bucket delete after a restart, which carry
-no BucketClass parameters. Helm wires this with `qumulo.caFile` (e.g.
-`--set qumulo.caFile=/etc/qumulo/credentials/ca.crt`); the Kustomize
-Deployment sets `QUMULO_CA_FILE=/etc/qumulo/credentials/ca.crt` directly.
-Keep `QUMULO_INSECURE_SKIP_TLS_VERIFY` / `qumulo.insecureSkipTLSVerify`
-`false`; a BucketClass `insecureSkipTLSVerify: "true"` override is a
-disposable-lab convenience only and cannot cover revoke/delete.
+in the credentials Secret (step 6): a mounted `ca.crt` is **auto-detected**
+by both the Helm and Kustomize packages, so no `QUMULO_CA_FILE` is needed —
+and the stock Kustomize Deployment deliberately does not hard-code one, so
+a token-only Secret (no `ca.crt`) also starts when the certificate is
+publicly trusted. Set `QUMULO_CA_FILE` (Helm `qumulo.caFile`) only when the
+CA bundle lives outside the credentials Secret; if both are present they
+must be identical. Verification then applies on every RPC — including
+BucketAccess revoke and bucket delete after a restart, which carry no
+BucketClass parameters. Keep `QUMULO_INSECURE_SKIP_TLS_VERIFY` /
+`qumulo.insecureSkipTLSVerify` `false`. A BucketClass
+`insecureSkipTLSVerify: "true"` that differs from the driver-level setting
+is **rejected** (it cannot cover revoke/delete); for a disposable lab set
+the driver-level value instead and keep the class value matching or unset.
 
 ## 4. Get the image
 
@@ -182,7 +187,9 @@ kubectl create secret generic qumulo-cosi-creds \
   --from-file=ca.crt=./qumulo-ca.crt
 ```
 
-If the Qumulo REST certificate is already trusted by the image, omit the CA:
+If the Qumulo REST certificate is already trusted by the image, omit the CA
+(the stock manifests set no `QUMULO_CA_FILE`, and a mounted `ca.crt` is
+auto-detected when present):
 
 ```bash
 kubectl create secret generic qumulo-cosi-creds \
@@ -191,7 +198,12 @@ kubectl create secret generic qumulo-cosi-creds \
 ```
 
 Username and password are accepted as a fallback (`username` + `password`
-keys). Prefer a token.
+keys). Prefer a token. **Upgrading:** a Secret combining a token with
+username/password is now rejected by default (both drivers) instead of
+warn-and-prefer-token — rotate it to one method, or set Helm
+`qumulo.allowTokenPasswordOverlap=true` during the transition. See
+[parameters.md](parameters.md#driver-credentials-secret) and the
+[CHANGELOG](../CHANGELOG.md) upgrade notes.
 
 ## 7. Install the driver
 
@@ -261,7 +273,7 @@ Minimum fields that must be correct:
 | `parameters.credentialsSecretNamespace` | Omit with the standard manifests |
 | `parameters.s3Port` | `9000` (fixed Qumulo S3 listener) |
 | `parameters.region` | `us-east-1` (must match the driver process default) |
-| `parameters.insecureSkipTLSVerify` | `"false"`; `"true"` is a disposable-lab override only — production mounts `ca.crt` and keeps verification on |
+| `parameters.insecureSkipTLSVerify` | Omit, or match the driver level exactly (`"false"` with stock manifests). A differing class value is rejected; lab bypasses belong on the driver (`qumulo.insecureSkipTLSVerify=true`), never class-only |
 | `authenticationType` (access class) | `Key` |
 
 Leave `versioning` unset until you need it. All parameters:
@@ -368,7 +380,7 @@ Configure path-style addressing for the profile
 | `ImagePullBackOff` | GHCR/ECR image is private, the tag is wrong, or a locally built image does not match the node architecture |
 | `CreateContainerConfigError` / missing volume | Secret `qumulo-cosi-creds` was not created in `qumulo-cosi` |
 | `BucketClaim` never Ready; driver logs show dial/timeout | Security group or routing: pods cannot reach Qumulo **:8000** |
-| `x509: certificate signed by unknown authority` | Add `ca.crt` to `qumulo-cosi-creds` and set `QUMULO_CA_FILE=/etc/qumulo/credentials/ca.crt` (Helm: `qumulo.caFile`); `insecureSkipTLSVerify: "true"` is a disposable-lab override only and does not cover revoke/delete |
+| `x509: certificate signed by unknown authority` | Add `ca.crt` to `qumulo-cosi-creds` — a mounted `ca.crt` is auto-detected, no `QUMULO_CA_FILE` needed (set it, Helm `qumulo.caFile`, only for a CA mounted outside the Secret). A class-only `insecureSkipTLSVerify: "true"` is rejected unless the driver level matches, and never covers revoke/delete |
 | `UNAUTHENTICATED` / 401 | Token is wrong, expired, or the user lacks privileges |
 | `BucketAccess` never granted | Same as above; also check that S3 is enabled and `/k8s-buckets` exists |
 | App: `QumuloUnsupportedTrailerChecksumFormat` | SDK checksum trailers; set `when_required` / `WHEN_REQUIRED` |

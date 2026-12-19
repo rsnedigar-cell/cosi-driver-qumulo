@@ -192,9 +192,10 @@ release override is intentional.
 The chart uses `qumulo.existingSecret` for the COSI controller credential,
 `csi.existingSecret` (default `qumulo-csi-creds`) for the CSI controller
 credential, and `csi.handleKeySecret` for the handle key. The COSI and CSI
-Secrets are separate by design: CSI rejects a Secret combining a token with
-username/password, while COSI warns and prefers the token, so sharing one
-Secret makes rotation unpredictable. Rotate each Secret atomically with
+Secrets are separate by design: both drivers reject a Secret combining a
+token with username/password by default (COSI has a transition-only
+`qumulo.allowTokenPasswordOverlap` switch; CSI has no equivalent and always
+rejects), so sharing one Secret makes rotation unpredictable. Rotate each Secret atomically with
 exactly one authentication method. Existing releases that pointed CSI at
 `qumulo-cosi-creds` keep working by setting `csi.existingSecret=qumulo-cosi-creds`
 until the dedicated Secret is created. See the chart

@@ -1,5 +1,64 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade notes (read before upgrading)
+
+- **CSI credentials Secret rename:** the CSI controller now requires its
+  own Secret, `qumulo-csi-creds` (separate from COSI's
+  `qumulo-cosi-creds`). The Kustomize/Helm CSI controller will not start
+  until the renamed Secret exists; create it (one auth method + optional
+  `ca.crt`) before upgrading the CSI stack. Helm installs that kept
+  pointing CSI at `qumulo-cosi-creds` via `csi.existingSecret` keep working
+  until the dedicated Secret is created.
+- **Token + password Secrets are now rejected by default.** A credential
+  source combining a token with username/password previously logged a
+  warning and used the token; every RPC now fails closed (COSI also fails
+  its startup preflight) until the Secret carries exactly one auth method.
+  Transition switch (COSI only): `QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP=true`
+  / Helm `qumulo.allowTokenPasswordOverlap=true`. CSI has no equivalent.
+- **Class TLS overrides are rejected.** A BucketClass/BucketAccessClass
+  `insecureSkipTLSVerify` value that differs from the driver-level
+  `QUMULO_INSECURE_SKIP_TLS_VERIFY` fails validation (it could never cover
+  IDs-only revoke/delete). Remove class-only `"true"` values or set the
+  driver level (`qumulo.insecureSkipTLSVerify=true`) for labs.
+- **CSI mount-option allowlist:** `NodePublishVolume` now rejects mount
+  options outside a reviewed allowlist. Existing PVs whose StorageClasses
+  pass options such as `nconnect`, `nolock`, or other unlisted flags will
+  fail to publish after upgrade until the class options are removed.
+- **Role script:** the two-argument `hack/create-driver-role.sh` form now
+  requires `ALLOW_DESTRUCTIVE=1` to confirm the destructive grant.
+- **Kustomize CA wiring:** the hard-coded
+  `QUMULO_CA_FILE=/etc/qumulo/credentials/ca.crt` was removed from
+  `deploy/kustomize/deployment.yaml`. A mounted `ca.crt` is auto-detected,
+  so token-only Secrets (no `ca.crt`) now start under the stock overlay;
+  set `QUMULO_CA_FILE` explicitly only for a CA outside the Secret.
+
+### Added
+
+- **Helm COSI opt-ins** (previously env-only and unreachable from the
+  packages): `qumulo.allowUnconditionalPolicyWrites`
+  (`QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES`; the render fails when true
+  with `replicaCount != 1` — single coordinated writer only),
+  `qumulo.allowTokenPasswordOverlap` (above), and
+  `qumulo.credentialsSecretName` / `qumulo.credentialsSecretNamespace`
+  (driver-level credentials Secret for every RPC including revoke/delete;
+  requires a custom deployment mounting a ServiceAccount token into the
+  driver container). Commented-out equivalents ship in the Kustomize
+  Deployment. The CSI controller reads none of these and keeps using its
+  mounted Secret.
+- **kind e2e harness** (`hack/kind-e2e.sh --cluster`, `hack/e2e/`):
+  installs the COSI v0.2.2 CRDs/controller, patches endpoint/TLS from the
+  environment, asserts claim/access/Secret/Bucket objects exist before
+  deletion, and verifies real revoke/delete teardown (never
+  force-finalizes). `--preflight` now also asserts the Helm opt-in wiring,
+  the single-replica render guard, and the e2e manifest names.
+
+### Changed
+
+- Credential key aliases (`bearer`, `ca.pem`, `user`, `accessToken`) now
+  apply identically to mounted files and API-read Secrets.
+
 ## 0.2.0 - 2026-08-17
 
 First public release. Adds the `file.qumulo.com` NFS/SMB CSI driver beside

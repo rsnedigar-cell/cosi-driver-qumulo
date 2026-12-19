@@ -1,0 +1,23 @@
+# kind-e2e claim/access. Names and namespace MUST match hack/kind-e2e.sh
+# (e2e-claim / e2e-access / e2e-s3-creds in e2e-app); the harness asserts
+# these objects exist before it deletes them.
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClaim
+metadata:
+  name: e2e-claim
+  namespace: e2e-app
+spec:
+  bucketClassName: qumulo-e2e
+  protocols:
+    - s3
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccess
+metadata:
+  name: e2e-access
+  namespace: e2e-app
+spec:
+  bucketClaimName: e2e-claim
+  bucketAccessClassName: qumulo-e2e-rw
+  credentialsSecretName: e2e-s3-creds
+  protocol: s3

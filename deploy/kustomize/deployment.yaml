@@ -73,14 +73,23 @@ spec:
               value: "us-east-1"
             - name: QUMULO_BASE_PATH
               value: "/k8s-buckets"
-            # Mounted ca.crt from qumulo-cosi-creds. The Secret must contain
-            # ca.crt (see docs/install.md step 6); remove these two env vars
-            # only for a publicly trusted certificate. Verification stays on
-            # by default; "true" is for disposable labs only.
-            - name: QUMULO_CA_FILE
-              value: "/etc/qumulo/credentials/ca.crt"
+            # A mounted ca.crt in qumulo-cosi-creds is auto-detected; do NOT
+            # hard-code QUMULO_CA_FILE here (a token-only Secret without
+            # ca.crt must still work — see docs/install.md step 6). Add
+            # QUMULO_CA_FILE only when the CA bundle lives outside the
+            # credentials Secret, and keep it empty otherwise. Verification
+            # stays on by default; "true" is for disposable labs only.
             - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
               value: "false"
+            # COSI opt-ins (Helm: qumulo.*). Uncomment as needed:
+            # - name: QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES
+            #   value: "true"  # single replica only; policy writes without ETag
+            # - name: QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP
+            #   value: "true"  # transition only: token+password Secret, token wins
+            # - name: QUMULO_CREDENTIALS_SECRET_NAME
+            #   value: "qumulo-cosi-creds"  # requires driver SA-token mount (custom deployment)
+            # - name: QUMULO_CREDENTIALS_SECRET_NAMESPACE
+            #   value: "qumulo-cosi"
           ports:
             - name: metrics
               containerPort: 8081

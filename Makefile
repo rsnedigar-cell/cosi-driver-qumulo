@@ -42,10 +42,13 @@ integration:
 	$(GO) test -tags=integration ./test/integration
 
 # Deployment-contract e2e. Default: render preflights (mounted CA, TLS
-# defaults, CSI tag, CSI-only render) + test/e2e unit tests. Cluster flow
-# (real revoke/delete teardown, no force-finalize):
-#   KIND_E2E=1 QUMULO_ENDPOINT=https://HOST QUMULO_TOKEN=... \
+# defaults, Helm opt-ins + single-replica guard, CSI tag, CSI-only render,
+# hack/e2e manifests) + test/e2e unit tests. Cluster flow (installs COSI
+# v0.2.2, real grant/revoke/delete teardown with assert-existed checks,
+# no force-finalize):
+#   KIND_E2E=1 QUMULO_ENDPOINT=HOST QUMULO_TOKEN=... \
 #   QUMULO_CA_FILE_HOST=./ca.crt make kind-e2e-cluster
+# (QUMULO_CA_FILE_HOST optional when the REST cert is publicly trusted.)
 kind-e2e:
 	./hack/kind-e2e.sh --preflight
 

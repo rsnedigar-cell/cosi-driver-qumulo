@@ -51,6 +51,26 @@ qumulo:
   # Keep false outside a disposable lab. True disables REST TLS verification
   # for the driver process only; it is never inherited from a BucketClass.
   insecureSkipTLSVerify: false
+  # Opt in to bucket-policy writes without a usable ETag
+  # (QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES). Only safe with a single
+  # coordinated writer: the render FAILS when this is true and
+  # replicaCount != 1. Leave false unless Core returns no usable policy
+  # ETag and you accept the lost-update risk.
+  allowUnconditionalPolicyWrites: false
+  # Transition switch (QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP): allow a
+  # credential source that combines a token with username/password. Both
+  # drivers reject such a Secret by default; with this on, COSI uses the
+  # token (with a warning). Rotate to exactly one method per Secret.
+  allowTokenPasswordOverlap: false
+  # Optional driver-level credentials Secret read by EVERY COSI RPC,
+  # including IDs-only revoke/delete (QUMULO_CREDENTIALS_SECRET_NAME /
+  # _NAMESPACE). Empty uses the mounted existingSecret below. Requires a
+  # custom deployment that mounts a ServiceAccount token into the driver
+  # container (the stock chart deliberately does not); a BucketClass may
+  # only repeat this same reference. No CSI equivalent exists: the CSI
+  # controller always reads its mounted csi.existingSecret.
+  credentialsSecretName: ""
+  credentialsSecretNamespace: ""
   # Create this Secret before installing. The chart does not mint credentials.
   #   kubectl create secret generic qumulo-cosi-creds -n qumulo-cosi --from-literal=token='...'
   existingSecret: qumulo-cosi-creds
@@ -81,7 +101,8 @@ csi:
   # Dedicated CSI credentials Secret. Defaults to qumulo-csi-creds and is
   # deliberately separate from the COSI Secret: rotate atomically with
   # exactly one authentication method per Secret (token OR username/password).
-  # CSI rejects a Secret combining both; COSI warns and prefers the token.
+  # Both drivers reject a Secret combining both by default; the COSI
+  # transition switch qumulo.allowTokenPasswordOverlap has no CSI equivalent.
   existingSecret: ""
   handleKeySecret: qumulo-csi-handle-key
   caFile: ""

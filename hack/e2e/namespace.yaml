@@ -1,0 +1,8 @@
+# kind-e2e application namespace. hack/kind-e2e.sh --cluster creates this
+# before applying the e2e claim/access objects below.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e-app
+  labels:
+    app.kubernetes.io/name: cosi-driver-qumulo-e2e

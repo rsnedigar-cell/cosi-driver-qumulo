@@ -124,7 +124,11 @@
         "versionFloor",
         "existingSecret",
         "caFile",
-        "insecureSkipTLSVerify"
+        "insecureSkipTLSVerify",
+        "allowUnconditionalPolicyWrites",
+        "allowTokenPasswordOverlap",
+        "credentialsSecretName",
+        "credentialsSecretNamespace"
       ],
       "properties": {
         "endpoint": {
@@ -160,6 +164,18 @@
         },
         "insecureSkipTLSVerify": {
           "type": "boolean"
+        },
+        "allowUnconditionalPolicyWrites": {
+          "type": "boolean"
+        },
+        "allowTokenPasswordOverlap": {
+          "type": "boolean"
+        },
+        "credentialsSecretName": {
+          "type": "string"
+        },
+        "credentialsSecretNamespace": {
+          "type": "string"
         }
       },
       "additionalProperties": false

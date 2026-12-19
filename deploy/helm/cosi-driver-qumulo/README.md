@@ -29,12 +29,23 @@ helm install qumulo-cosi . \
 ```
 
 REST TLS verification is enabled by default. Include the CA that issued the
-Qumulo certificate as `ca.crt` in the credentials Secret and wire it with
-`--set qumulo.caFile=/etc/qumulo/credentials/ca.crt` (COSI) or
-`--set csi.caFile=/etc/qumulo/ca.crt` (CSI, mounted from the CSI Secret), or
-use a publicly trusted certificate. The lab-only escape hatch is
-`--set qumulo.insecureSkipTLSVerify=true` / `--set csi.insecureSkipTLSVerify=true`;
-never use it outside a disposable lab.
+Qumulo certificate as `ca.crt` in the credentials Secret — a mounted
+`ca.crt` is auto-detected for COSI, so no `qumulo.caFile` is needed (set it
+only for a CA mounted outside the Secret); for CSI use
+`--set csi.caFile=/etc/qumulo/ca.crt` (mounted from the CSI Secret), or use
+a publicly trusted certificate. The lab-only escape hatch is
+`--set qumulo.insecureSkipTLSVerify=true` / `--set csi.insecureSkipTLSVerify=true`
+(driver level only — a BucketClass `insecureSkipTLSVerify` that differs
+from it is rejected); never use it outside a disposable lab.
+
+COSI driver opt-ins (all default off/unset): `qumulo.allowUnconditionalPolicyWrites`
+(policy writes without an ETag; render fails unless `replicaCount=1`),
+`qumulo.allowTokenPasswordOverlap` (transition-only tolerance for a
+token+password Secret — both drivers reject that combination by default),
+and `qumulo.credentialsSecretName`/`qumulo.credentialsSecretNamespace`
+(driver-level credentials Secret for every RPC; requires a custom
+deployment mounting a ServiceAccount token into the driver container). CSI
+has no equivalents for these three.
 
 CSI uses its own credentials Secret (`qumulo-csi-creds` by default, override
 with `csi.existingSecret`), separate from the COSI Secret. Set
