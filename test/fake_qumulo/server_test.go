@@ -5,10 +5,133 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
+
+func TestDirectoryLifecycle(t *testing.T) {
+	s := New711()
+	defer s.Close()
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: s.URL, Credentials: qumulo.Credentials{Token: s.Token}, TLS: qumulo.TLSConfig{InsecureSkipVerify: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	base, err := conn.EnsureDirectory(ctx, "/k8s-buckets", "0750")
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := conn.EnsureDirectory(ctx, "/k8s-buckets", "0750")
+	if err != nil || again.ID != base.ID || again.Mode != "0750" {
+		t.Fatalf("ensure existing base: %#v %v", again, err)
+	}
+	intents, err := conn.CreateDirectory(ctx, base.Path, ".qumulo-cosi-create-intents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := conn.CreateDirectory(ctx, intents.Path, "claim.intent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intent.ID == "" || intent.ID == base.ID || intent.ID == intents.ID || intent.Path != intents.Path+"/claim.intent" || intent.Name != "claim.intent" || intent.Type != "FS_FILE_TYPE_DIRECTORY" {
+		t.Fatalf("invalid intent attributes: %#v", intent)
+	}
+	byPath, err := conn.FileAttributes(ctx, intent.Path)
+	if err != nil || byPath.ID != intent.ID || byPath.Name != intent.Name || byPath.Type != intent.Type {
+		t.Fatalf("read by path: %#v %v", byPath, err)
+	}
+	var byID qumulo.FileAttributes
+	if _, err := conn.DoJSON(ctx, http.MethodGet, "/v1/files/"+url.PathEscape(intent.ID)+"/info/attributes", nil, nil, nil, &byID); err != nil || byID.ID != intent.ID || byID.Path != intent.Path || byID.Name != intent.Name || byID.Type != intent.Type {
+		t.Fatalf("read by ID: %#v %v", byID, err)
+	}
+	if err := conn.DeleteEmptyDirectory(ctx, base.ID); err == nil {
+		t.Fatal("deleted non-empty base")
+	} else if api, ok := qumulo.AsAPIError(err); !ok || !api.IsNotEmpty() {
+		t.Fatalf("non-empty error: %v", err)
+	}
+	if _, err := conn.CreateDirectory(ctx, intents.Path, intent.Name); err == nil {
+		t.Fatal("duplicate directory accepted")
+	} else if api, ok := qumulo.AsAPIError(err); !ok || !api.IsAlreadyExists() || api.ErrorClass != qumulo.ErrClassFSEntryExists {
+		t.Fatalf("duplicate error: %v", err)
+	}
+	if _, err := conn.CreateDirectory(ctx, "/missing", "child"); err == nil {
+		t.Fatal("missing parent accepted")
+	} else if api, ok := qumulo.AsAPIError(err); !ok || !api.IsNotFound() {
+		t.Fatalf("missing parent error: %v", err)
+	}
+	if err := conn.DeleteEmptyDirectory(ctx, intent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.FileAttributes(ctx, intent.Path); err == nil {
+		t.Fatal("deleted intent still exists")
+	}
+	if err := conn.DeleteEmptyDirectory(ctx, intent.ID); err == nil {
+		t.Fatal("missing ID deleted")
+	} else if api, ok := qumulo.AsAPIError(err); !ok || !api.IsNotFound() {
+		t.Fatalf("missing ID error: %v", err)
+	}
+	recreated, err := conn.CreateDirectory(ctx, intents.Path, intent.Name)
+	if err != nil || recreated.ID == intent.ID {
+		t.Fatalf("recreated ID was reused: %#v %v", recreated, err)
+	}
+	// Delete by encoded path and prove that a prefix sibling survives.
+	sibling, err := conn.CreateDirectory(ctx, intents.Path, "claim.intent-sibling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.DoJSON(ctx, http.MethodDelete, "/v1/files/"+strings.ReplaceAll(url.PathEscape(recreated.Path), "/", "%2F"), nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.FileAttributes(ctx, sibling.Path); err != nil {
+		t.Fatalf("sibling deleted: %v", err)
+	}
+	if _, err := conn.DoJSON(ctx, http.MethodDelete, "/v1/files/%2F", nil, nil, nil, nil); err == nil {
+		t.Fatal("root deleted")
+	}
+	// A deleted ID must not resolve to an unrelated path named after it.
+	collision, err := conn.CreateDirectory(ctx, "/", intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.DeleteEmptyDirectory(ctx, intent.ID); err == nil {
+		t.Fatal("missing ID resolved to an unrelated path")
+	} else if api, ok := qumulo.AsAPIError(err); !ok || !api.IsNotFound() {
+		t.Fatalf("missing ID error: %v", err)
+	}
+	if got, err := conn.FileAttributes(ctx, collision.Path); err != nil || got.ID != collision.ID {
+		t.Fatalf("path lookup after missing ID: %#v %v", got, err)
+	}
+}
+
+func TestDirectoryRejectsInvalidRequests(t *testing.T) {
+	s := New()
+	defer s.Close()
+	for _, body := range []string{
+		`{}`, `{"name":"x"}`, `{"name":"x","action":"CREATE_FILE"}`,
+		`{"name":"","action":"CREATE_DIRECTORY"}`, `{"name":".","action":"CREATE_DIRECTORY"}`,
+		`{"name":"..","action":"CREATE_DIRECTORY"}`, `{"name":"a/b","action":"CREATE_DIRECTORY"}`,
+		`{"name":"a\\b","action":"CREATE_DIRECTORY"}`, `{`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, s.URL+"/v1/files/%2F/entries/", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+s.Token)
+			resp, err := s.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+		})
+	}
+}
 
 func TestPolicyValidatorModes(t *testing.T) {
 	for _, tc := range []struct {

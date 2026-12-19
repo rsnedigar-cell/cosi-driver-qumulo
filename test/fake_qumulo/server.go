@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,7 @@ type Server struct {
 	Exports         map[string]*fileProtocolResource
 	Shares          map[string]*fileProtocolResource
 	fileProtocolSeq int64
+	fileSeq         uint64
 	TreeJobs        []string // submitted job history
 
 	// TreeDeletePolls controls how many RUNNING responses a newly submitted
@@ -523,6 +525,9 @@ func (s *Server) lookupFile(p string) (string, bool) {
 			return fid, true
 		}
 	}
+	if p == "/" {
+		return "fake-root", true
+	}
 	return "", false
 }
 
@@ -530,6 +535,28 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 	p, suffix := parseFileRef(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A leading slash in the decoded ref denotes a path. Bare refs denote
+	// IDs, so a missing ID cannot resolve to a similarly named path.
+	rawRef := strings.TrimPrefix(r.URL.Path, "/v1/files/")
+	if !strings.HasPrefix(rawRef, "/") && !strings.Contains(strings.TrimPrefix(p, "/"), "/") {
+		found := false
+		if p == "/fake-root" {
+			p = "/"
+			found = true
+		} else {
+			for filePath, fid := range s.Files {
+				if fid == strings.TrimPrefix(p, "/") {
+					p = filePath
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "no file")
+			return
+		}
+	}
 	id, ok := s.lookupFile(p)
 	if !ok {
 		writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "no file")
@@ -543,7 +570,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			if mode == "" {
 				mode = "0755"
 			}
-			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p, Mode: mode})
+			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: "FS_FILE_TYPE_DIRECTORY", Mode: mode})
 		case http.MethodPatch:
 			var in struct {
 				Mode string `json:"mode"`
@@ -604,6 +631,60 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 		default:
 			w.WriteHeader(405)
 		}
+	case "/entries/", "/entries":
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var in struct {
+			Name   string `json:"name"`
+			Action string `json:"action"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Action != "CREATE_DIRECTORY" || in.Name == "" || in.Name == "." || in.Name == ".." || strings.ContainsAny(in.Name, "/\\\x00\r\n") {
+			writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "invalid directory request")
+			return
+		}
+		child := path.Join(p, in.Name)
+		if _, exists := s.lookupFile(child); exists {
+			writeErr(w, http.StatusConflict, qumulo.ErrClassFSEntryExists, "entry exists")
+			return
+		}
+		var childID string
+		for {
+			s.fileSeq++
+			childID = "fake-dir-" + strconv.FormatUint(s.fileSeq, 10)
+			unique := true
+			for _, existing := range s.Files {
+				if existing == childID {
+					unique = false
+					break
+				}
+			}
+			if unique {
+				break
+			}
+		}
+		s.Files[child] = childID
+		writeJSON(w, http.StatusOK, qumulo.FileAttributes{ID: childID, Path: child, Name: in.Name, Type: "FS_FILE_TYPE_DIRECTORY"})
+	case "":
+		if r.Method != http.MethodDelete {
+			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p})
+			return
+		}
+		if p == "/" {
+			writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "cannot delete root")
+			return
+		}
+		for filePath := range s.Files {
+			if strings.HasPrefix(filePath, strings.TrimRight(p, "/")+"/") {
+				writeErr(w, http.StatusConflict, qumulo.ErrClassFSDirNotEmpty, "directory not empty")
+				return
+			}
+		}
+		delete(s.Files, p)
+		delete(s.Modes, p)
+		delete(s.ACLs, p)
+		w.WriteHeader(http.StatusOK)
 	default:
 		writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p})
 	}
