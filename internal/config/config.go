@@ -12,6 +12,8 @@ import (
 	"strings"
 	"unicode"
 
+	"k8s.io/apimachinery/pkg/util/validation"
+
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/naming"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/policy"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
@@ -54,7 +56,20 @@ var (
 	ErrCredentials = errors.New("qumulo credentials unavailable")
 	// ErrTrust marks a missing, unreadable, or conflicting CA bundle.
 	ErrTrust = errors.New("qumulo TLS trust configuration invalid")
+	// ErrInvalidDriverConfig marks a malformed process-level setting (an
+	// environment variable or flag), reported at startup.
+	ErrInvalidDriverConfig = errors.New("invalid driver configuration")
 )
+
+// strictBoolEnvs are the boolean switches LoadFromEnv validates. FromEnv
+// reads an unparsable value as false; LoadFromEnv rejects it, so a typo in
+// an opt-in (or opt-out) is never silently ignored.
+var strictBoolEnvs = []string{
+	EnvInsecureTLS,
+	EnvAllowUnconditionalPolicyWrites,
+	EnvAllowTokenPasswordOverlap,
+	EnvEnableGRPCReflection,
+}
 
 // Credential key aliases accepted identically from a Secret and from a
 // mounted credentials directory.
@@ -160,6 +175,57 @@ func FromEnv() Driver {
 func envBool(key string) bool {
 	v, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv(key)))
 	return v
+}
+
+// LoadFromEnv is FromEnv plus validation: a boolean switch that is set but
+// not a valid boolean, or a malformed driver-level credentials Secret
+// reference, is an error instead of silently falling back to the default.
+// The returned Driver is fully populated even when err is non-nil.
+func LoadFromEnv() (Driver, error) {
+	d := FromEnv()
+	var errs []error
+	for _, key := range strictBoolEnvs {
+		raw, set := os.LookupEnv(key)
+		raw = strings.TrimSpace(raw)
+		if !set || raw == "" {
+			continue
+		}
+		if _, err := strconv.ParseBool(raw); err != nil {
+			errs = append(errs, fmt.Errorf("%w: %s=%q is not a boolean (use true or false)", ErrInvalidDriverConfig, key, raw))
+		}
+	}
+	if err := d.Validate(); err != nil {
+		errs = append(errs, err)
+	}
+	return d, errors.Join(errs...)
+}
+
+// Validate checks process-level settings that FromEnv or command-line flags
+// populate. It is called again after flags are parsed.
+func (d Driver) Validate() error {
+	var errs []error
+	name := strings.TrimSpace(d.CredentialsSecretName)
+	if name != "" {
+		if msgs := validation.IsDNS1123Subdomain(name); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("%w: %s %q is not a valid Secret name: %s", ErrInvalidDriverConfig, EnvCredentialsSecretName, name, strings.Join(msgs, "; ")))
+		}
+	}
+	if ns := strings.TrimSpace(d.CredentialsSecretNamespace); ns != "" {
+		if msgs := validation.IsDNS1123Label(ns); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("%w: %s %q is not a valid namespace: %s", ErrInvalidDriverConfig, EnvCredentialsSecretNamespace, ns, strings.Join(msgs, "; ")))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Warnings lists settings that are valid but probably not what the operator
+// intended. The caller logs them at startup.
+func (d Driver) Warnings() []string {
+	var out []string
+	if strings.TrimSpace(d.CredentialsSecretNamespace) != "" && strings.TrimSpace(d.CredentialsSecretName) == "" {
+		out = append(out, fmt.Sprintf("%s is set but %s is not; the namespace is ignored and the mounted credentials directory or environment is used", EnvCredentialsSecretNamespace, EnvCredentialsSecretName))
+	}
+	return out
 }
 
 // Class is the resolved per-RPC class parameters.
@@ -555,6 +621,12 @@ func resolveTrust(credentialCA []byte, caFile string) ([]byte, error) {
 
 func namespaceAllowed(ns string, d Driver) bool {
 	if ns == "" || ns == d.DriverNamespace {
+		return true
+	}
+	// The operator named this namespace explicitly for the driver-level
+	// Secret (QUMULO_CREDENTIALS_SECRET_NAMESPACE). Class parameters can only
+	// repeat it (EnforceDriverBinding), so allowing it widens nothing.
+	if strings.TrimSpace(d.CredentialsSecretName) != "" && ns == strings.TrimSpace(d.CredentialsSecretNamespace) {
 		return true
 	}
 	for _, extra := range d.SecretNamespaces {

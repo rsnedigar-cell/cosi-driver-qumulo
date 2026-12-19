@@ -122,3 +122,23 @@ func TestPartitionReplayKeys(t *testing.T) {
 		t.Fatalf("unparseable times must fall back to listing order: %v", keep)
 	}
 }
+
+func TestCreateIntentPathIsBoundToNameSpecAndBasePath(t *testing.T) {
+	spec := newBucketSpec("bc-a", "/k8s-buckets/bc-a", config.Class{QuotaLimit: 1})
+	got := createIntentPath(spec)
+	want := "/k8s-buckets/" + createIntentDirName + "/bc-a." + spec.Fingerprint()
+	if got != want {
+		t.Fatalf("createIntentPath = %q, want %q", got, want)
+	}
+	if other := createIntentPath(newBucketSpec("bc-a", "/k8s-buckets/bc-a", config.Class{QuotaLimit: 2})); other == got {
+		t.Fatal("a different spec must not share the durable intent")
+	}
+	if root := createIntentPath(newBucketSpec("bc-a", "/bc-a", config.Class{})); root != "/"+createIntentDirName+"/bc-a."+newBucketSpec("bc-a", "/bc-a", config.Class{}).Fingerprint() {
+		t.Fatalf("base path / intent = %q", root)
+	}
+	// Bucket names cannot begin with '.', so the intent directory can never
+	// be a bucket root.
+	if !strings.HasPrefix(createIntentDirName, ".") {
+		t.Fatal("intent directory must not be a valid bucket name")
+	}
+}
