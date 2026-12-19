@@ -20,9 +20,10 @@
 #
 # CSI reads BOTH the NFS export and SMB share inventories, so the csi/full
 # profiles include both READ privileges. Snapshot privileges
-# (PRIVILEGE_SNAPSHOT_READ/WRITE) are intentionally not granted: the
-# snapshot feature is not in this release; test sufficiency separately
-# before adding them.
+# (PRIVILEGE_SNAPSHOT_READ/WRITE) are required only when CSI snapshots are
+# enabled (Helm csi.snapshots.enabled=true / deploy/csi/snapshots); they
+# are added to the csi/full profiles only when QUMULO_SNAPSHOT_PRIVILEGES=1.
+# Their sufficiency alone is not yet live-verified (see docs/csi.md).
 set -eu
 
 PROFILE=full
@@ -68,6 +69,20 @@ case "$PROFILE" in
   csi)  PRIVS=$CSI_PRIVS ;;
   full) PRIVS="$COSI_PRIVS$CSI_PRIVS" ;;
 esac
+if [ "${QUMULO_SNAPSHOT_PRIVILEGES:-}" = "1" ]; then
+  case "$PROFILE" in
+    csi|full)
+      PRIVS="$PRIVS
+PRIVILEGE_SNAPSHOT_READ
+PRIVILEGE_SNAPSHOT_WRITE
+"
+      echo "Including snapshot privileges (QUMULO_SNAPSHOT_PRIVILEGES=1)." >&2
+      ;;
+    *)
+      echo "QUMULO_SNAPSHOT_PRIVILEGES=1 applies to csi/full profiles only; ignoring for $PROFILE." >&2
+      ;;
+  esac
+fi
 
 case " $PRIVS " in
   *PRIVILEGE_FS_DELETE_TREE_WRITE*)

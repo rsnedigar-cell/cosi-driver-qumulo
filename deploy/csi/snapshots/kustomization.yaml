@@ -1,8 +1,16 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: qumulo-cosi
+# Snapshots overlay: ../base (13 objects) + rbac.yaml (snapshotter
+# ClusterRole + ClusterRoleBinding bound to the shared controller
+# ServiceAccount) = 15 objects. The controller-patch adds the snapshotter
+# sidecar (no new object) and raises the provisioner timeout, so the count
+# delta vs deploy/csi is exactly +2. No VolumeSnapshotClass is rendered:
+# apply deploy/csi/example-snapshots.yaml (or your own class) explicitly.
+# Prerequisites first: snapshot CRDs + snapshot-controller, and the
+# PRIVILEGE_SNAPSHOT_READ/WRITE Qumulo privileges (see docs/csi.md).
 resources:
-  - ../
+  - ../base
   - rbac.yaml
 patches:
   - path: controller-patch.yaml

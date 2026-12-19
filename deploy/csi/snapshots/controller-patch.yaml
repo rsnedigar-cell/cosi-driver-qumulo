@@ -7,6 +7,29 @@ spec:
   template:
     spec:
       containers:
+        # A snapshot restore copies the whole tree synchronously inside
+        # CreateVolume and can outlast the provisioner's default 120s
+        # --timeout (long restores then abort and retry). This overlay
+        # raises it to 600s; tune by editing this args list (full list
+        # required: kustomize replaces container args wholesale) or with
+        # Helm csi.controller.provisionerTimeout. A restartable restore
+        # worker is not implemented yet — see docs/csi.md.
+        - name: csi-provisioner
+          args:
+            - --v=2
+            - --csi-address=/csi/csi.sock
+            - --leader-election=true
+            - --leader-election-namespace=$(POD_NAMESPACE)
+            - --extra-create-metadata=true
+            - --feature-gates=VolumeAttributesClass=false
+            - --timeout=600s
+            - --worker-threads=10
+        # Gate the driver's snapshot capability to match the sidecar:
+        # snapshots advertised only when this overlay is applied.
+        - name: qumulo-csi-controller
+          env:
+            - name: QUMULO_CSI_SNAPSHOTS_ENABLED
+              value: "true"
         - name: csi-snapshotter
           image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.1@sha256:5f4bb469fec51147ce157329dab598c758da1b018bad6dad26f0ff469326d769
           args:

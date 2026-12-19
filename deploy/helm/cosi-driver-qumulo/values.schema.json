@@ -280,6 +280,7 @@
         "snapshots": {
           "type": "object",
           "required": ["enabled", "image"],
+          "additionalProperties": false,
           "properties": {
             "enabled": { "type": "boolean" },
             "image": { "type": "string", "minLength": 1 }
@@ -325,6 +326,8 @@
           "type": "object",
           "required": [
             "replicaCount",
+            "provisionerTimeout",
+            "snapshotterTimeout",
             "provisionerImage",
             "resizerImage",
             "livenessImage",
@@ -335,6 +338,14 @@
             "replicaCount": {
               "type": "integer",
               "minimum": 1
+            },
+            "provisionerTimeout": {
+              "type": "string",
+              "pattern": "^[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)$"
+            },
+            "snapshotterTimeout": {
+              "type": "string",
+              "pattern": "^[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)$"
             },
             "provisionerImage": {
               "type": "string",

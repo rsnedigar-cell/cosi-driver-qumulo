@@ -57,7 +57,7 @@ spec:
             - --leader-election-namespace=$(POD_NAMESPACE)
             - --extra-create-metadata=true
             - --feature-gates=VolumeAttributesClass=false
-            - --timeout=120s
+            - {{ printf "--timeout=%s" .Values.csi.controller.provisionerTimeout }}
             - --worker-threads=10
           env:
             - name: POD_NAMESPACE
@@ -88,7 +88,7 @@ spec:
             - --csi-address=/csi/csi.sock
             - --leader-election=true
             - --leader-election-namespace=$(POD_NAMESPACE)
-            - --timeout=300s
+            - {{ printf "--timeout=%s" .Values.csi.controller.snapshotterTimeout }}
           env:
             - name: POD_NAMESPACE
               valueFrom:
@@ -188,6 +188,11 @@ spec:
               value: {{ .Values.csi.caFile | quote }}
             - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
               value: {{ .Values.csi.insecureSkipTLSVerify | quote }}
+            # Gate driver snapshot capability to match the sidecar:
+            # rendered always ("false" by default) so disabling the
+            # snapshotter also stops advertising/creating snapshots.
+            - name: QUMULO_CSI_SNAPSHOTS_ENABLED
+              value: {{ ternary "true" "false" .Values.csi.snapshots.enabled | quote }}
           livenessProbe:
             exec:
               command:

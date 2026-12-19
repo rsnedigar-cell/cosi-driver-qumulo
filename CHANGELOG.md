@@ -93,6 +93,34 @@
   keep a working CSI install. Unit-tested against the fake Qumulo server;
   live verification is pending.
 
+### Fixed
+
+- **CSI Kustomize snapshots overlay repaired.** `deploy/csi/snapshots`
+  loaded its ancestor `../` and kustomize rejected the cycle. The shared
+  resources and the CSI image tag now live in `deploy/csi/base/`:
+  `deploy/csi` is a thin wrapper (13 objects; the Namespace stays a
+  separate bootstrap in `deploy/namespace.yaml`) and the snapshots
+  overlay points at `../base` (15 objects — only the snapshotter
+  ClusterRole/Binding are added; the sidecar is a patch). Run
+  `kustomize edit set image` in `deploy/csi/base`; the CI release-tag
+  check reads `newTag` there.
+- **Snapshot RBAC grants `volumesnapshots`.** The provisioner and
+  snapshotter share the controller ServiceAccount, but no rule granted
+  `volumesnapshots`, so a restore PVC could not bind (403). The
+  snapshots overlay and Helm `csi.snapshots.enabled=true` now grant
+  `get`/`list`/`watch`/`update` (external-provisioner v6.3.0), retaining
+  VolumeSnapshotContent reads; nothing is granted while snapshots are
+  disabled. Helm also wires `QUMULO_CSI_SNAPSHOTS_ENABLED` from
+  `csi.snapshots.enabled` (Kustomize overlay sets `"true"`).
+- **Helm snapshotter RBAC names bounded to 63 chars.** Appending
+  `-snapshotter` to the 63-char provisioner helper rendered 75-char
+  names at a 63-char override; a dedicated bounded helper now caps the
+  prefix, locked by a long-name render check in CI and preflight.
+- **Provisioner timeout tunable.** Restore copies synchronously and can
+  outlast the 120s default: Helm gains `csi.controller.provisionerTimeout`
+  (and `snapshotterTimeout`); the Kustomize snapshots overlay raises the
+  provisioner to 600s. No restartable restore worker exists yet.
+
 ## 0.2.0 - 2026-08-17
 
 First public release. Adds the `file.qumulo.com` NFS/SMB CSI driver beside

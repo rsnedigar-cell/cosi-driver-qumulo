@@ -10,9 +10,19 @@ First complete the Qumulo setup in
 effective and inheritable access below that path. The least-privilege role
 cannot create the top-level root from `/` by itself.
 
-Volume snapshots are optional. Install the Kubernetes snapshot CRDs first,
-then apply `deploy/csi/snapshots` or set Helm `csi.snapshots.enabled=true`.
-See `docs/csi.md`.
+Volume snapshots are optional and off by default. Install the Kubernetes
+snapshot CRDs and snapshot-controller first, grant the controller identity
+`PRIVILEGE_SNAPSHOT_READ` and `PRIVILEGE_SNAPSHOT_WRITE` (see
+`docs/qumulo-setup.md`), then apply `deploy/csi/snapshots` or set Helm
+`csi.snapshots.enabled=true`. Layout: `deploy/csi/base/` holds the shared
+resources and owns the image tag; `deploy/csi` is a thin wrapper (13
+objects) and `deploy/csi/snapshots` adds only the snapshotter RBAC
+(ClusterRole + Binding, 15 objects; the sidecar is a patch). Neither
+render creates a `VolumeSnapshotClass` — apply
+`example-snapshots.yaml` explicitly. A retained snapshot keeps its source
+directory alive: deleting the source PVC/PV stays pending until the
+VolumeSnapshot is deleted first (procedure in `docs/csi.md`). Live
+qualification is pending. See `docs/csi.md`.
 
 Before applying it:
 
@@ -21,7 +31,7 @@ kubectl apply -f deploy/namespace.yaml
 ```
 
 1. Replace the endpoint, data server, and allowed client networks in
-   `configmap.yaml`. Do not use an unrestricted network unless that exposure
+   `base/configmap.yaml`. Do not use an unrestricted network unless that exposure
    is intentional.
 2. Create the dedicated CSI Secret `qumulo-csi-creds` in `qumulo-cosi` with
    the Qumulo REST token used by the controller. Do not reuse the COSI
@@ -76,13 +86,14 @@ kubectl apply -f deploy/namespace.yaml
    the host paths and registrar path together when a distribution uses a
    different root.
 6. If the release image is not pullable from GHCR, rewrite the image to the
-   registry where you published it (or edit `kustomization.yaml` directly):
+   registry where you published it (or edit `base/kustomization.yaml`
+   directly — that file owns the `newTag`):
 
    ```bash
-   cd deploy/csi
+   cd deploy/csi/base
    kustomize edit set image \
      ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0-csi"
-   cd ../..
+   cd ../../..
    ```
 
 Then render and apply:
