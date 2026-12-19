@@ -21,6 +21,15 @@ import (
 
 type fakeConnector struct{ backend *fakeBackend }
 
+func secureTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func (f fakeConnector) Connect(context.Context, string, string, map[string]string) (storageBackend, error) {
 	return f.backend, nil
 }
@@ -47,23 +56,28 @@ type fakeBackend struct {
 	directory      string
 	directoryModes []string
 	spec           string
+	claimedID      string
 }
 
 func (f *fakeBackend) EnsureVersion(context.Context, string) (string, error) { return "7.9.2", nil }
-func (f *fakeBackend) CheckVolume(_ context.Context, opts volumeOptions) error {
+func (f *fakeBackend) CheckVolume(_ context.Context, opts *volumeOptions) error {
 	if f.checkErr != nil {
 		return f.checkErr
 	}
 	if f.spec == "" {
 		return nil
 	}
-	fingerprint, err := volumeSpecFingerprint(opts)
+	fingerprint, err := volumeSpecFingerprint(*opts)
 	if err != nil {
 		return err
 	}
 	if fingerprint != f.spec {
 		return fmt.Errorf("%w: immutable specification differs", errVolumeConflict)
 	}
+	if f.attrs == nil || f.claimedID == "" || f.attrs.ID != f.claimedID {
+		return fmt.Errorf("%w: directory identity changed", errVolumeConflict)
+	}
+	opts.OriginalDirectoryID = f.claimedID
 	if opts.QuotaEnabled && f.quota > 0 {
 		if f.quota < opts.RequestedCapacity || opts.CapacityLimit > 0 && f.quota > opts.CapacityLimit {
 			return fmt.Errorf("%w: existing capacity is outside the requested range", errVolumeConflict)
@@ -79,6 +93,12 @@ func (f *fakeBackend) EnsureDirectory(_ context.Context, path, mode string) (*qu
 	}
 	return f.attrs, nil
 }
+func (f *fakeBackend) EnsureOwnedDirectory(ctx context.Context, path, expectedID string) (*qumulo.FileAttributes, error) {
+	return f.EnsureDirectory(ctx, path, "")
+}
+func (f *fakeBackend) SetDirectoryMode(ctx context.Context, path, id, mode string) (*qumulo.FileAttributes, error) {
+	return f.EnsureDirectory(ctx, path, mode)
+}
 func (f *fakeBackend) EnsureQuota(_ context.Context, _ string, limit int64) (int64, error) {
 	if f.quota > limit {
 		return f.quota, nil
@@ -92,6 +112,7 @@ func (f *fakeBackend) EnsureNFS(_ context.Context, opts volumeOptions) (storageR
 	}
 	f.protocol = protocolNFS
 	f.spec, _ = volumeSpecFingerprint(opts)
+	f.claimedID = opts.OriginalDirectoryID
 	if f.resource.Name == "" {
 		f.resource = storageResource{ID: "nfs-1", Name: "/k8s/claim", Path: f.directory}
 	}
@@ -103,6 +124,7 @@ func (f *fakeBackend) EnsureSMB(_ context.Context, opts volumeOptions) (storageR
 	}
 	f.protocol = protocolSMB
 	f.spec, _ = volumeSpecFingerprint(opts)
+	f.claimedID = opts.OriginalDirectoryID
 	if f.resource.Name == "" {
 		f.resource = storageResource{ID: "smb-1", Name: "claim", Path: f.directory}
 	}
@@ -141,7 +163,7 @@ type deletionRaceBackend struct {
 	prepareOnce    sync.Once
 }
 
-func (b *deletionRaceBackend) CheckVolume(ctx context.Context, opts volumeOptions) error {
+func (b *deletionRaceBackend) CheckVolume(ctx context.Context, opts *volumeOptions) error {
 	b.mu.Lock()
 	deleting := b.deleting
 	b.mu.Unlock()
@@ -635,7 +657,7 @@ func (m *blockingMounter) Unmount(context.Context, string) error {
 }
 
 func TestNodePublishSMBUsesEphemeralCredentialFile(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{
 		Name: DefaultDriverName, Version: "test", Mode: "node", NodeID: "node-a",
 		Endpoint: "q.example", DataServer: "q-data.example", RESTPort: "8000",
@@ -677,7 +699,7 @@ func TestNodePublishSMBUsesEphemeralCredentialFile(t *testing.T) {
 }
 
 func TestNodePublishRejectsDifferentExistingSource(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
 	volumeID, _ := h.encode(cfg.HandleKey)
@@ -690,7 +712,7 @@ func TestNodePublishRejectsDifferentExistingSource(t *testing.T) {
 }
 
 func TestNodePublishRejectsReadonlyRetryAgainstReadWriteMount(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
 	volumeID, _ := h.encode(cfg.HandleKey)
@@ -713,7 +735,7 @@ func TestNodePublishRejectsReadonlyRetryAgainstReadWriteMount(t *testing.T) {
 }
 
 func TestNodePublishRequiresReadonlyForReaderOnlyAccessMode(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
 	volumeID, _ := h.encode(cfg.HandleKey)
@@ -744,7 +766,7 @@ func TestNodePublishRequiresReadonlyForReaderOnlyAccessMode(t *testing.T) {
 }
 
 func TestNodePublishRejectsRetryThatOmitsOriginallyRequestedFlag(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
 	volumeID, _ := h.encode(cfg.HandleKey)
@@ -769,7 +791,7 @@ func TestNodePublishRejectsRetryThatOmitsOriginallyRequestedFlag(t *testing.T) {
 }
 
 func TestNodePublishDurableFingerprintSurvivesRestartAndUnpublish(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
 	volumeID, err := h.encode(cfg.HandleKey)
@@ -808,7 +830,7 @@ func TestNodePublishDurableFingerprintSurvivesRestartAndUnpublish(t *testing.T) 
 }
 
 func TestNodePublishFailsClosedWhenMountedStateMarkerIsMissing(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
 	volumeID, err := h.encode(cfg.HandleKey)
@@ -831,7 +853,7 @@ func TestNodePublishFailsClosedWhenMountedStateMarkerIsMissing(t *testing.T) {
 }
 
 func TestNodePublishSerializesConcurrentOperationsForTarget(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
 	volumeID, _ := h.encode(cfg.HandleKey)
@@ -880,7 +902,7 @@ func TestNodePublishSerializesConcurrentOperationsForTarget(t *testing.T) {
 }
 
 func TestNodeUnpublishRefusesDifferentMountedSource(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
 	volumeID, _ := h.encode(cfg.HandleKey)
@@ -899,7 +921,7 @@ func TestNodeUnpublishRefusesDifferentMountedSource(t *testing.T) {
 }
 
 func TestNodeUnpublishUnmountsExpectedSource(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{Name: DefaultDriverName, Mode: "node", NodeID: "node", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", KubeletRoot: root, StateDir: root, HandleKey: testHandleKey}
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
 	volumeID, _ := h.encode(cfg.HandleKey)
@@ -920,5 +942,84 @@ func mountCapability(mode csi.VolumeCapability_AccessMode_Mode) *csi.VolumeCapab
 	return &csi.VolumeCapability{
 		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
 		AccessMode: &csi.VolumeCapability_AccessMode{Mode: mode},
+	}
+}
+
+func TestControllerDistinguishesAbsentAndInvalidVolumeIDs(t *testing.T) {
+	cfg := Config{Name: DefaultDriverName, Mode: "controller", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", HandleKey: testHandleKey}
+	backend := &fakeBackend{validateErr: errVolumeNotFound, attrs: nil}
+	d := New(cfg, nil)
+	d.connector = fakeConnector{backend: backend}
+	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/vol/a", DirectoryID: "d", ResourceID: "r", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, QuotaEnabled: true, NFSVersion: "4.1"}
+	id, err := h.encode(cfg.HandleKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, id string
+		want     codes.Code
+	}{
+		{"absent", id, codes.NotFound}, {"malformed", "not-a-volume-id", codes.InvalidArgument}, {"tampered", id + "x", codes.InvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := d.ValidateVolumeCapabilities(context.Background(), &csi.ValidateVolumeCapabilitiesRequest{VolumeId: tc.id, VolumeCapabilities: []*csi.VolumeCapability{mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)}})
+			if status.Code(err) != tc.want {
+				t.Fatalf("ValidateVolumeCapabilities code=%v, want %v", status.Code(err), tc.want)
+			}
+			_, err = d.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{VolumeId: tc.id, CapacityRange: &csi.CapacityRange{RequiredBytes: 1 << 30}})
+			if status.Code(err) != tc.want {
+				t.Fatalf("ControllerExpandVolume code=%v, want %v", status.Code(err), tc.want)
+			}
+		})
+	}
+	// With data retention, an already-absent backend resource is an
+	// idempotent delete, but an invalid signature must still be rejected.
+	h.DeleteData = false
+	retainedID, err := h.encode(cfg.HandleKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: retainedID}); err != nil {
+		t.Fatalf("delete absent retained volume: %v", err)
+	}
+	if _, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: retainedID + "x"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("tampered delete code=%v", status.Code(err))
+	}
+}
+
+func TestCreateRetryRejectsRecreatedDirectory(t *testing.T) {
+	cfg := Config{Name: DefaultDriverName, Mode: "controller", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", BasePath: "/volumes", HandleKey: testHandleKey}
+	backend := &fakeBackend{}
+	d := New(cfg, nil)
+	d.connector = fakeConnector{backend: backend}
+	req := &csi.CreateVolumeRequest{Name: "claim", VolumeCapabilities: []*csi.VolumeCapability{mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)}, Parameters: map[string]string{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8"}}
+	if _, err := d.CreateVolume(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	backend.attrs = &qumulo.FileAttributes{ID: "foreign", Path: backend.directory}
+	modesBefore, quotaBefore := len(backend.directoryModes), backend.quota
+	if _, err := d.CreateVolume(context.Background(), req); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("retry accepted foreign directory: %v", err)
+	}
+	if len(backend.directoryModes) != modesBefore || backend.quota != quotaBefore {
+		t.Fatal("retry changed foreign directory")
+	}
+}
+
+func TestDeleteRetryRejectsRecreatedDirectory(t *testing.T) {
+	cfg := Config{Name: DefaultDriverName, Mode: "controller", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", HandleKey: testHandleKey}
+	h := volumeHandle{Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer, FSPath: "/volumes/a", DirectoryID: "original", ResourceID: "export", ResourceName: "/k8s/a", SpecFingerprint: testSpecFingerprint, DeleteData: true, NFSVersion: "4.1"}
+	id, err := h.encode(cfg.HandleKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &fakeBackend{attrs: &qumulo.FileAttributes{ID: "replacement", Path: h.FSPath}}
+	d := New(cfg, nil)
+	d.connector = fakeConnector{backend: backend}
+	if _, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: id}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("delete accepted replacement: %v", err)
+	}
+	if backend.preparedRef != "" || backend.treeDelete != "" || backend.deletedRef != "" {
+		t.Fatalf("delete touched recreated volume: %#v", backend)
 	}
 }

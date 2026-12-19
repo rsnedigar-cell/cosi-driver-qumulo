@@ -215,3 +215,25 @@ func TestVolumeResourceNameDeterministicAndBounded(t *testing.T) {
 		t.Fatalf("distinct CSI names collapsed to backend resource %q", left)
 	}
 }
+
+func TestNodeConfigOmitsControllerSettings(t *testing.T) {
+	t.Setenv("QUMULO_CSI_MODE", "node")
+	t.Setenv("QUMULO_ENDPOINT", "q.example")
+	t.Setenv("NODE_ID", "node-a")
+	t.Setenv("QUMULO_CSI_BASE_PATH", "invalid")
+	t.Setenv("QUMULO_CSI_ALLOWED_NETWORKS", "not-a-network")
+	t.Setenv("QUMULO_CREDENTIALS_DIR", "/controller-only")
+	t.Setenv("QUMULO_CA_FILE", "/controller-ca")
+	t.Setenv("QUMULO_INSECURE_SKIP_TLS_VERIFY", "true")
+	cfg := ConfigFromEnv("test")
+	cfg.HandleKey = testHandleKey
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BasePath != "" || cfg.VersionFloor != "" || cfg.CredentialsDir != "" || cfg.CAFile != "" || cfg.InsecureSkipTLSVerify || len(cfg.DefaultAllowedNetworks) != 0 {
+		t.Fatalf("node retained controller settings: %#v", cfg)
+	}
+	if cfg.Endpoint != "q.example" || cfg.DataServer != "q.example" || cfg.RESTPort != "8000" {
+		t.Fatalf("node lost signed-handle trust boundary: %#v", cfg)
+	}
+}
