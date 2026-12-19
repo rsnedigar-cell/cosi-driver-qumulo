@@ -143,6 +143,13 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	if err := d.mounter.Mount(ctx, source, req.GetTargetPath(), fsType, options); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	record, mounted, err = d.mounter.Lookup(ctx, req.GetTargetPath())
+	if err != nil || !mounted {
+		return nil, status.Errorf(codes.Internal, "verify mounted volume: mounted=%t error=%v", mounted, err)
+	}
+	if err := validateExistingMount(h, record, req.GetReadonly(), flags); err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "mounted volume failed verification: %v", err)
+	}
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
@@ -190,6 +197,9 @@ func (d *Driver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublish
 		}
 		if err := d.mounter.Unmount(ctx, req.GetTargetPath()); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if _, stillMounted, err := d.mounter.Lookup(ctx, req.GetTargetPath()); err != nil || stillMounted {
+			return nil, status.Errorf(codes.Internal, "verify unmount: mounted=%t error=%v", stillMounted, err)
 		}
 	}
 	if err := removePublishState(d.cfg, req.GetTargetPath()); err != nil {

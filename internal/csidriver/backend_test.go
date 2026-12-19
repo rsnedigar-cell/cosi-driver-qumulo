@@ -42,7 +42,7 @@ func TestCheckVolumeRejectsRenamedManagedSMBShare(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = (&qumuloBackend{conn: conn}).CheckVolume(context.Background(), opts)
+	err = (&qumuloBackend{conn: conn}).CheckVolume(context.Background(), &opts)
 	if !errors.Is(err, errVolumeConflict) {
 		t.Fatalf("renamed managed share was not rejected: %v", err)
 	}
@@ -263,8 +263,68 @@ func TestCheckVolumeRejectsDeletionClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = (&qumuloBackend{conn: conn}).CheckVolume(context.Background(), opts)
+	err = (&qumuloBackend{conn: conn}).CheckVolume(context.Background(), &opts)
 	if !errors.Is(err, errVolumeConflict) {
 		t.Fatalf("deletion claim did not block CreateVolume: %v", err)
+	}
+}
+
+func TestCheckVolumeRejectsReplacementDirectory(t *testing.T) {
+	opts := volumeOptions{RequestName: "claim", Protocol: protocolNFS, Endpoint: "q.example", Server: "q.example", RESTPort: "8000", FSPath: "/volumes/claim", ResourceName: "claim", NFSExportPath: "/k8s/claim", NFSVersion: "4.1"}
+	bound := opts
+	bound.OriginalDirectoryID = "original"
+	description, err := managedDescription(bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v2/nfs/exports/":
+			_ = json.NewEncoder(w).Encode([]qumulo.NFSExport{{ID: "1", ExportPath: opts.NFSExportPath, FSPath: opts.FSPath, Description: description}})
+		case r.URL.Path == "/v2/smb/shares/":
+			_ = json.NewEncoder(w).Encode([]qumulo.SMBShare{})
+		case strings.HasSuffix(r.URL.Path, "/info/attributes"):
+			_ = json.NewEncoder(w).Encode(qumulo.FileAttributes{ID: "replacement", Path: opts.FSPath})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: srv.URL, Credentials: qumulo.Credentials{Token: "test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (&qumuloBackend{conn: conn}).CheckVolume(context.Background(), &opts); !errors.Is(err, errVolumeConflict) {
+		t.Fatalf("replacement directory accepted: %v", err)
+	}
+}
+
+func TestEnsureOwnedDirectoryRejectsExistingUnclaimedPath(t *testing.T) {
+	var createCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/entries/") {
+			createCalls++
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error_class":"fs_file_exists","description":"already exists"}`))
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/info/attributes") {
+			_ = json.NewEncoder(w).Encode(qumulo.FileAttributes{ID: "parent", Type: "FS_FILE_TYPE_DIRECTORY"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: srv.URL, Credentials: qumulo.Credentials{Token: "test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&qumuloBackend{conn: conn}).EnsureOwnedDirectory(context.Background(), "/volumes/claim", ""); !errors.Is(err, errVolumeConflict) {
+		t.Fatalf("existing unclaimed directory accepted: %v", err)
+	}
+	if createCalls != 1 {
+		t.Fatalf("expected exclusive create, got %d calls", createCalls)
 	}
 }

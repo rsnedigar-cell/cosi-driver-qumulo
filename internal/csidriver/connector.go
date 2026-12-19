@@ -16,9 +16,10 @@ type backendConnector interface {
 }
 
 type qumuloConnector struct {
-	cfg   Config
-	cache *qumulo.Cache
-	log   *slog.Logger
+	cfg     Config
+	cache   *qumulo.Cache
+	log     *slog.Logger
+	metrics *csiMetrics
 }
 
 func newQumuloConnector(cfg Config, log *slog.Logger) *qumuloConnector {
@@ -54,7 +55,7 @@ func (c *qumuloConnector) Connect(_ context.Context, endpoint, restPort string, 
 	if err != nil {
 		return nil, err
 	}
-	return &qumuloBackend{conn: conn}, nil
+	return &qumuloBackend{conn: conn, metrics: c.metrics}, nil
 }
 
 // controllerAuth chooses request-scoped or configured authentication as one

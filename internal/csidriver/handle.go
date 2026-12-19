@@ -29,6 +29,7 @@ type volumeHandle struct {
 	DeleteData      bool     `json:"deleteData"`
 	NFSVersion      string   `json:"nfsVersion,omitempty"`
 	SMBEncrypted    bool     `json:"smbEncrypted,omitempty"`
+	BoundDirectory  bool     `json:"boundDirectory,omitempty"`
 }
 
 func (h volumeHandle) encode(key []byte) (string, error) {
@@ -56,7 +57,13 @@ func decodeVolumeHandle(raw string, cfg Config) (volumeHandle, error) {
 	}
 	encoded := strings.TrimPrefix(raw, volumeHandlePrefix)
 	payloadPart, signature, ok := strings.Cut(encoded, ".")
-	if !ok || signature == "" || !hmac.Equal([]byte(signature), []byte(signVolumeHandle(payloadPart, cfg.HandleKey))) {
+	verified := false
+	for _, key := range append([][]byte{cfg.HandleKey}, cfg.HandleVerificationKeys...) {
+		if len(key) >= 32 && hmac.Equal([]byte(signature), []byte(signVolumeHandle(payloadPart, key))) {
+			verified = true
+		}
+	}
+	if !ok || signature == "" || !verified {
 		return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(payloadPart)

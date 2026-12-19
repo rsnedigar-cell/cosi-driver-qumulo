@@ -71,6 +71,12 @@ func ensurePublishStateDirectory(cfg Config) (string, error) {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("durable publish state path must be a real directory")
 	}
+	if err := validateStateOwner(info); err != nil {
+		return "", fmt.Errorf("durable publish state directory: %w", err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("durable publish state directory %q is unsafe; set ownership to the driver user and mode 0700", dir)
+	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return "", fmt.Errorf("secure durable publish state directory: %w", err)
 	}
@@ -93,7 +99,10 @@ func validatePublishStateBase(dir string) error {
 		return fmt.Errorf("CSI socket path must be a real directory")
 	}
 	if runtime.GOOS != "windows" && baseInfo.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("CSI socket directory must not be group- or world-writable")
+		return fmt.Errorf("CSI socket directory %q must not be group- or world-writable; correct its ownership and permissions", base)
+	}
+	if err := validateStateOwner(baseInfo); err != nil {
+		return fmt.Errorf("CSI socket directory %q: %w", base, err)
 	}
 	return nil
 }
@@ -108,6 +117,9 @@ func inspectPublishStateFile(path string, allowMissing bool) (os.FileInfo, error
 	}
 	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("durable publish state file must be a regular file")
+	}
+	if err := validateStateOwner(info); err != nil {
+		return nil, fmt.Errorf("durable publish state file: %w", err)
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		return nil, fmt.Errorf("durable publish state file permissions are not 0600")
@@ -186,6 +198,9 @@ func readPublishState(cfg Config, target string) (string, error) {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("durable publish state path must be a real directory")
 	}
+	if err := validateStateOwner(info); err != nil {
+		return "", err
+	}
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		return "", fmt.Errorf("durable publish state directory permissions are not 0700")
 	}
@@ -234,6 +249,9 @@ func removePublishState(cfg Config, target string) error {
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("durable publish state path must be a real directory")
+	}
+	if err := validateStateOwner(info); err != nil {
+		return err
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		return fmt.Errorf("durable publish state directory permissions are not 0700")

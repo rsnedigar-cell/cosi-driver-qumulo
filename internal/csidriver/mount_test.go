@@ -189,7 +189,7 @@ func TestValidateTargetPathRejectsEscapeAndSymlink(t *testing.T) {
 }
 
 func TestWriteSMBCredentialsUsesFileWithoutLoggingValues(t *testing.T) {
-	path, cleanup, err := writeSMBCredentials(t.TempDir(), map[string]string{
+	path, cleanup, err := writeSMBCredentials(secureTempDir(t), map[string]string{
 		"username": "alice", "password": "s3cr3t,with,commas", "domain": "EXAMPLE",
 	})
 	if err != nil {
@@ -206,5 +206,59 @@ func TestWriteSMBCredentialsUsesFileWithoutLoggingValues(t *testing.T) {
 	info, _ := os.Stat(path)
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("credentials mode = %o", info.Mode().Perm())
+	}
+}
+
+func TestProtocolMountAllowlist(t *testing.T) {
+	cases := []struct {
+		proto   protocol
+		flag    string
+		allowed bool
+	}{
+		{protocolNFS, "rsize=1048576", true}, {protocolNFS, "lookupcache=positive", true},
+		{protocolSMB, "cache=strict", true}, {protocolSMB, "uid=1000", true},
+		{protocolNFS, "uid=1000", false}, {protocolSMB, "lookupcache=positive", false},
+		{protocolNFS, "context=system_u:object_r:tmp_t:s0", false},
+		{protocolSMB, "x-systemd.automount", false}, {protocolSMB, "file_mode=9999", false},
+		{protocolNFS, "rsize=-1", false}, {protocolNFS, "unknown=anything", false},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.proto)+"/"+tc.flag, func(t *testing.T) {
+			err := validateProtocolMountFlags(tc.proto, []string{tc.flag})
+			if (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%t err=%v", tc.allowed, err)
+			}
+		})
+	}
+}
+
+func TestValidateTargetPathRejectsSymlinkedRootAndUncleanPath(t *testing.T) {
+	root := secureTempDir(t)
+	link := filepath.Join(root, "kubelet")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateTargetPath(link, filepath.Join(link, "pods", "p")); err == nil {
+		t.Fatal("symlink root accepted")
+	}
+	if err := validateTargetPath(root, root+"/pods/../target"); err == nil {
+		t.Fatal("unclean target accepted")
+	}
+}
+
+func TestPrivateStateDirectoryRejectsUnsafeExistingPath(t *testing.T) {
+	root := secureTempDir(t)
+	state := filepath.Join(root, "state")
+	if err := ensurePrivateStateDirectory(state); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(state); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("new state directory: %v %v", info, err)
+	}
+	if err := os.Chmod(state, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateStateDirectory(state); err == nil {
+		t.Fatal("unsafe state directory accepted")
 	}
 }

@@ -35,6 +35,7 @@ type Driver struct {
 	creates   map[string]*createNameLock
 	targetMu  sync.Mutex
 	targets   map[string]*nodeTargetLock
+	metrics   *csiMetrics
 }
 
 type createNameLock struct {
@@ -52,13 +53,17 @@ func New(cfg Config, log *slog.Logger) *Driver {
 	if log == nil {
 		log = slog.Default()
 	}
+	metrics := newCSIMetrics()
+	connector := newQumuloConnector(cfg, log)
+	connector.metrics = metrics
 	return &Driver{
 		cfg:       cfg,
-		connector: newQumuloConnector(cfg, log),
+		connector: connector,
 		mounter:   newPlatformMounter(),
 		log:       log,
 		creates:   map[string]*createNameLock{},
 		targets:   map[string]*nodeTargetLock{},
+		metrics:   metrics,
 	}
 }
 
@@ -128,7 +133,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if _, err := backend.EnsureVersion(ctx, d.cfg.VersionFloor); err != nil {
 		return nil, toGRPCError(err)
 	}
-	if err := backend.CheckVolume(ctx, opts); err != nil {
+	if err := backend.CheckVolume(ctx, &opts); err != nil {
 		return nil, toGRPCError(err)
 	}
 	// Establish the path without mutating its permissions. The protocol
@@ -136,13 +141,14 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	// CreateVolume specification. Applying the requested mode before winning
 	// that claim would let an incompatible request racing during an HA leader
 	// handoff chmod the eventual winner's directory.
-	attrs, err := backend.EnsureDirectory(ctx, opts.FSPath, "")
+	attrs, err := backend.EnsureOwnedDirectory(ctx, opts.FSPath, opts.OriginalDirectoryID)
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
 	if attrs == nil || attrs.ID == "" {
 		return nil, status.Error(codes.Internal, "Qumulo returned no file ID for the volume directory")
 	}
+	opts.OriginalDirectoryID = attrs.ID
 	var resource storageResource
 	switch opts.Protocol {
 	case protocolNFS:
@@ -156,7 +162,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if resource.ID == "" || resource.Name == "" {
 		return nil, status.Error(codes.Internal, "Qumulo returned an incomplete file share identity")
 	}
-	configuredAttrs, err := backend.EnsureDirectory(ctx, opts.FSPath, opts.DirectoryMode)
+	configuredAttrs, err := backend.SetDirectoryMode(ctx, opts.FSPath, attrs.ID, opts.DirectoryMode)
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -197,6 +203,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		DeleteData:      opts.DeleteData,
 		NFSVersion:      opts.NFSVersion,
 		SMBEncrypted:    opts.SMBRequireEncryption,
+		BoundDirectory:  true,
 	}
 	// Revalidate immediately before returning so a concurrent HA replica that
 	// has durably claimed deletion cannot leave CreateVolume reporting a stale
@@ -463,7 +470,7 @@ func validateVolumeCapabilities(proto protocol, caps []*csi.VolumeCapability) er
 				return err
 			}
 		}
-		if _, err := sanitizedMountFlags(cap.GetMount().GetMountFlags()); err != nil {
+		if err := validateProtocolMountFlags(proto, cap.GetMount().GetMountFlags()); err != nil {
 			return err
 		}
 	}
