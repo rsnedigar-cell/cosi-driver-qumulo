@@ -206,8 +206,12 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 
 	// create_fs_path reuses an existing directory, so a pre-existing root
 	// would silently become this bucket's data (and, on purge, be deleted).
-	// Only a directory this process may itself have created is acceptable.
+	// Only a directory an earlier attempt of this same create made is
+	// acceptable: proven by this process's pending record or, after a
+	// restart, by the durable create intent for the identical spec.
+	rootExisted := false
 	if _, aerr := conn.FileAttributes(ctx, wantPath); aerr == nil {
+		rootExisted = true
 		again, gerr := conn.GetBucket(ctx, name)
 		if gerr == nil && again != nil {
 			return d.reconcileExisting(ctx, conn, class, spec, key, again)
@@ -216,13 +220,23 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 			return nil, toStatus(gerr)
 		}
 		if !d.pending.matches(key, fingerprint) {
-			return nil, status.Errorf(codes.AlreadyExists, "bucket root %q already exists and this driver cannot prove it created it; refusing to adopt it (import it with existingBucketName, or remove it)", wantPath)
+			recorded, ierr := d.createIntentRecorded(ctx, conn, spec)
+			if ierr != nil {
+				return nil, toStatus(fmt.Errorf("check ownership of existing bucket root %q: %w", wantPath, ierr))
+			}
+			if !recorded {
+				return nil, status.Errorf(codes.AlreadyExists, "bucket root %q already exists and this driver cannot prove it created it; refusing to adopt it (import it with existingBucketName, or remove it)", wantPath)
+			}
+			d.log.Info("resuming an interrupted create: durable create intent found for the existing bucket root", "bucket", name, "path", wantPath)
 		}
 	} else if !notFound(aerr) {
 		return nil, toStatus(fmt.Errorf("check bucket root %q before create: %w", wantPath, aerr))
 	}
 
 	d.pending.record(key, fingerprint)
+	// Make the intent durable before the POST, so a restart between the
+	// POST and the ownership marker can still prove this create.
+	d.recordCreateIntent(ctx, conn, spec)
 	created, err := d.postBucket(ctx, conn, name, wantPath, class.ObjectLockEnabled)
 	if err != nil {
 		if alreadyExists(err) {
@@ -232,8 +246,12 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 			}
 			return d.reconcileExisting(ctx, conn, class, spec, key, again)
 		}
-		if definitiveRejection(err) {
+		if definitiveRejection(err) && !rootExisted {
+			// Nothing was committed and no earlier attempt left a root
+			// behind: forget the create entirely. When an earlier attempt's
+			// root still exists, keep the records so a retry can adopt it.
 			d.pending.clear(key)
+			d.clearCreateIntent(ctx, conn, spec)
 		}
 		return nil, toStatus(err)
 	}
@@ -246,7 +264,7 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 	if !pathsMatch(created.Path, wantPath) {
 		return nil, status.Errorf(codes.Internal, "created bucket %q reports root %q, expected %q", name, created.Path, wantPath)
 	}
-	resp, err := d.finishCreate(ctx, conn, class, spec, key, created, nil)
+	resp, err := d.finishCreate(ctx, conn, class, spec, key, created, nil, true)
 	if err == nil {
 		d.log.Info("created bucket", "bucket", name, "path", wantPath, "endpoint", class.Endpoint)
 	}
@@ -313,34 +331,61 @@ func (d *Driver) reconcileExisting(ctx context.Context, conn *qumulo.Connection,
 			return nil, toStatus(fmt.Errorf("%w: bucket %q was created with different parameters; refusing to reconfigure it", errOwnershipUnproven, spec.Name))
 		}
 		d.log.Info("create bucket idempotent hit", "bucket", spec.Name, "path", b.Path)
-		return d.finishCreate(ctx, conn, class, spec, key, b, attrs)
+		return d.finishCreate(ctx, conn, class, spec, key, b, attrs, false)
 	}
 	if pol.HasID() {
 		return nil, toStatus(fmt.Errorf("%w: bucket %q has a policy Id this driver did not write", errOwnershipUnproven, spec.Name))
 	}
+	source := "pending create in this process"
 	if !d.pending.matches(key, fingerprint) {
-		return nil, toStatus(fmt.Errorf("%w: bucket %q exists at %q without this driver's ownership marker; refusing to adopt it (import it with existingBucketName instead)", errOwnershipUnproven, spec.Name, b.Path))
+		// After a restart the in-memory record is gone; the durable create
+		// intent, written before the POST for exactly this name and spec,
+		// is the only acceptable substitute. A foreign or pre-existing
+		// unmarked bucket has none, and a retry with different parameters
+		// does not match it.
+		recorded, ierr := d.createIntentRecorded(ctx, conn, spec)
+		if ierr != nil {
+			return nil, toStatus(fmt.Errorf("check ownership of existing bucket %q: %w", spec.Name, ierr))
+		}
+		if !recorded {
+			return nil, toStatus(fmt.Errorf("%w: bucket %q exists at %q without this driver's ownership marker; refusing to adopt it (import it with existingBucketName instead)", errOwnershipUnproven, spec.Name, b.Path))
+		}
+		source = "durable create intent"
 	}
-	d.log.Info("completing interrupted create", "bucket", spec.Name, "path", b.Path)
-	return d.finishCreate(ctx, conn, class, spec, key, b, attrs)
+	d.log.Info("completing interrupted create", "bucket", spec.Name, "path", b.Path, "proof", source)
+	return d.finishCreate(ctx, conn, class, spec, key, b, attrs, false)
 }
 
 // finishCreate makes ownership durable, asserts deny-by-default, then applies
 // every requested property. Each step is idempotent; any failure fails the
 // create and the sidecar's retry reconciles again.
-func (d *Driver) finishCreate(ctx context.Context, conn *qumulo.Connection, class config.Class, spec bucketSpec, key string, b *qumulo.Bucket, attrs *qumulo.FileAttributes) (*cosi.DriverCreateBucketResponse, error) {
+//
+// createdByThisCall is true only when this very RPC's POST registered the
+// bucket. If the ownership marker then cannot be made durable (for example
+// Core 7.11 returns no usable policy ETag and the single-writer opt-in is
+// off), the create is rolled back completely so no unowned bucket is left
+// registered; see rollbackCreate. A bucket this call did not create is
+// never rolled back.
+func (d *Driver) finishCreate(ctx context.Context, conn *qumulo.Connection, class config.Class, spec bucketSpec, key string, b *qumulo.Bucket, attrs *qumulo.FileAttributes, createdByThisCall bool) (*cosi.DriverCreateBucketResponse, error) {
 	if attrs == nil {
 		var err error
 		attrs, err = conn.FileAttributes(ctx, b.Path)
 		if err != nil {
+			if createdByThisCall {
+				d.rollbackCreate(ctx, conn, spec, key, "")
+			}
 			return nil, toStatus(fmt.Errorf("resolve bucket root identity for durable bucket id: %w", err))
 		}
 	}
 	if attrs.ID == "" {
+		if createdByThisCall {
+			d.rollbackCreate(ctx, conn, spec, key, "")
+		}
 		return nil, status.Errorf(codes.Internal, "bucket %q root %q has an empty file id", spec.Name, b.Path)
 	}
 	marker := newOwnershipMarker(spec, attrs.ID).String()
 	policyWasAbsent := false
+	markerWritten := false
 	err := conn.MutateBucketPolicy(ctx, spec.Name, func(p *qumulo.Policy) error {
 		policyWasAbsent = p.Version == "" && len(p.Statement) == 0 && len(p.Extra) == 0
 		if p.HasID() && p.ID() != marker {
@@ -357,6 +402,7 @@ func (d *Driver) finishCreate(ctx context.Context, conn *qumulo.Connection, clas
 		if p.ID() != marker {
 			p.SetID(marker)
 			changed = true
+			markerWritten = true
 		}
 		if !changed {
 			return qumulo.ErrPolicyUnchanged
@@ -364,11 +410,15 @@ func (d *Driver) finishCreate(ctx context.Context, conn *qumulo.Connection, clas
 		return nil
 	})
 	if err != nil {
-		if policyWasAbsent {
+		switch {
+		case createdByThisCall:
+			d.rollbackCreate(ctx, conn, spec, key, attrs.ID)
+		case policyWasAbsent:
 			// A bucket without any policy is readable and writable by every
 			// S3 user. If deny-by-default cannot be written, unregister it
-			// (the root is kept, and this process's retry re-registers it)
-			// rather than leave it exposed.
+			// (the root is kept, and the pending record or durable create
+			// intent lets a retry re-register it) rather than leave it
+			// exposed.
 			cleanupCtx, cancel := accessKeyCleanupContext(ctx)
 			if uerr := conn.DeleteBucket(cleanupCtx, spec.Name, false); uerr != nil && !notFound(uerr) {
 				d.log.Error("could not unregister unprotected bucket after failed policy write", "bucket", spec.Name, "err", uerr)
@@ -378,6 +428,10 @@ func (d *Driver) finishCreate(ctx context.Context, conn *qumulo.Connection, clas
 			cancel()
 		}
 		return nil, toStatus(fmt.Errorf("record ownership and deny-by-default policy on bucket %q: %w", spec.Name, err))
+	}
+	if markerWritten {
+		// The marker now proves ownership; the create intent is redundant.
+		d.clearCreateIntent(ctx, conn, spec)
 	}
 
 	if spec.Versioning != "" && b.Versioning != spec.Versioning {
@@ -401,6 +455,97 @@ func (d *Driver) finishCreate(ctx context.Context, conn *qumulo.Connection, clas
 	}
 	d.pending.clear(key)
 	return d.createOK(conn, class, spec.Name, b.Path, attrs.ID), nil
+}
+
+// rollbackCreate undoes a bucket that THIS call's POST registered when its
+// ownership marker could not be made durable, so the failed create leaves
+// nothing behind that a later retry — possibly after a restart with
+// different policy-write settings — would have to adopt without proof.
+//
+// It runs on a detached, bounded context and is conservative at every step:
+//   - If the policy now carries any Id (the marker may have landed through an
+//     ambiguous write, or someone else set one) or cannot be read, nothing is
+//     touched; a retry reconciles through the marker or fails closed.
+//   - The bucket is unregistered only while it still points at the root this
+//     call created (same path and, when known, same root file ID).
+//   - The root directory is then removed by its immutable file ID with a
+//     non-recursive delete, so a non-empty root is always kept and a
+//     replacement at the same path is never touched.
+//
+// Only when the bucket and its root are both verifiably gone are the pending
+// record and durable create intent dropped. Otherwise they are kept, so a
+// retry (in this process, or after a restart) can re-adopt the root this
+// create made instead of being refused.
+func (d *Driver) rollbackCreate(ctx context.Context, conn *qumulo.Connection, spec bucketSpec, key, rootID string) {
+	cctx, cancel := accessKeyCleanupContext(ctx)
+	defer cancel()
+	log := d.log.With("bucket", spec.Name, "path", spec.Path, "rootFileID", rootID)
+
+	pol, _, err := conn.GetBucketPolicy(cctx, spec.Name)
+	switch {
+	case err == nil:
+		if pol.HasID() {
+			log.Warn("not rolling back the failed create: the bucket policy carries an Id, so the bucket may already be owned; a retry reconciles it", "policyId", pol.ID())
+			return
+		}
+	case notFound(err):
+		// The bucket is already gone; continue with the root.
+	default:
+		log.Error("not rolling back the failed create: cannot read the bucket policy to confirm it is still unowned; a retry finishes or refuses it", "err", err)
+		return
+	}
+
+	b, err := conn.GetBucket(cctx, spec.Name)
+	switch {
+	case err == nil && b != nil:
+		if !pathsMatch(b.Path, spec.Path) {
+			log.Error("not rolling back the failed create: the bucket now points at a different root", "livePath", b.Path)
+			return
+		}
+		if rootID != "" {
+			attrs, aerr := conn.FileAttributes(cctx, b.Path)
+			if aerr != nil && !notFound(aerr) {
+				log.Error("not rolling back the failed create: cannot verify the bucket root identity", "err", aerr)
+				return
+			}
+			if aerr == nil && attrs.ID != rootID {
+				log.Error("not rolling back the failed create: the bucket root was replaced", "liveRootFileID", attrs.ID)
+				return
+			}
+		}
+		if err := conn.DeleteBucket(cctx, spec.Name, false); err != nil && !notFound(err) {
+			log.Error("could not unregister the bucket after its ownership marker write failed; a retry finishes or rolls it back", "err", err)
+			return
+		}
+		log.Warn("rolled back failed create: unregistered the bucket this call registered because its ownership marker could not be written")
+	case err != nil && !notFound(err):
+		log.Error("not rolling back the failed create: cannot confirm the bucket registration", "err", err)
+		return
+	}
+
+	if rootID == "" {
+		log.Warn("bucket root identity is unknown; kept the root directory so a retry of this create can adopt it")
+		return
+	}
+	if err := conn.DeleteEmptyDirectory(cctx, rootID); err != nil && !notFound(err) {
+		if api, ok := qumulo.AsAPIError(err); ok && api.IsNotEmpty() {
+			log.Warn("kept the bucket root directory because it is not empty; a retry of this create re-adopts it")
+		} else {
+			log.Error("could not remove the bucket root directory; a retry of this create re-adopts it", "err", err)
+		}
+		return
+	}
+	// Confirm by path that the root this call created no longer resolves.
+	if attrs, aerr := conn.FileAttributes(cctx, spec.Path); aerr == nil && attrs.ID == rootID {
+		log.Warn("bucket root directory still exists after the delete; a retry of this create re-adopts it")
+		return
+	} else if aerr != nil && !notFound(aerr) {
+		log.Warn("cannot confirm the bucket root directory was removed; keeping the create records", "err", aerr)
+		return
+	}
+	d.pending.clear(key)
+	d.clearCreateIntent(cctx, conn, spec)
+	log.Info("rolled back failed create: removed the empty bucket root directory by file ID")
 }
 
 // importExistingBucket binds a pre-existing (brownfield) bucket to the claim

@@ -12,9 +12,12 @@ import (
 // Known error_class values. Integration tests against a live cluster should
 // lock these; the unit fake uses the same constants.
 const (
-	ErrClassFSEntryExists       = "fs_entry_exists_error"
-	ErrClassFSNoSuchEntry       = "fs_no_such_entry_error"
-	ErrClassFSNotEmpty          = "fs_not_empty_error"
+	ErrClassFSEntryExists = "fs_entry_exists_error"
+	ErrClassFSNoSuchEntry = "fs_no_such_entry_error"
+	ErrClassFSNotEmpty    = "fs_not_empty_error"
+	// ErrClassFSDirNotEmpty is Core's class for unlinking a directory that
+	// still has entries (DELETE /v1/files/{ref}).
+	ErrClassFSDirNotEmpty       = "fs_directory_not_empty_error"
 	ErrClassFSInvalidName       = "fs_invalid_name_error"
 	ErrClassS3BucketExists      = "s3_bucket_already_exists_error"
 	ErrClassS3BucketNotFound    = "s3_bucket_not_found_error"
@@ -178,7 +181,7 @@ func (e *APIError) IsNotEmpty() bool {
 	if e == nil {
 		return false
 	}
-	if e.ErrorClass == ErrClassFSNotEmpty || e.ErrorClass == ErrClassS3UploadsInProgress {
+	if e.ErrorClass == ErrClassFSNotEmpty || e.ErrorClass == ErrClassFSDirNotEmpty || e.ErrorClass == ErrClassS3UploadsInProgress {
 		return true
 	}
 	d := strings.ToLower(e.Description)

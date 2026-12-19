@@ -1059,16 +1059,26 @@ func TestCreateRejectsRESTPortOutsideProcessBinding(t *testing.T) {
 // must reconcile class properties exactly like the other success exits when
 // this process issued the interrupted create.
 func TestCreate_ConflictFallbackReconciles(t *testing.T) {
-	d, fq, params := harness(t)
+	fq := fakequmulo.New()
+	t.Cleanup(fq.Close)
+	p := newFSProxy(t, fq)
+	d := proxyDriver(t, p, fq, nil)
+	params := proxyParams(p, fq)
 	ctx := context.Background()
 	params["versioning"] = "Enabled"
-	// First attempt: the POST commits, then a later step fails, so the
-	// ownership marker is not yet durable.
+	// First attempt: the POST commits, then the ownership marker write fails
+	// and the rollback cannot unregister the bucket (standing in for an
+	// interrupted create), so it stays registered without a durable marker.
 	fq.FailPolicyPut = true
+	p.failBucketDelete.Store(true)
 	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-conflict", Parameters: params}); err == nil {
 		t.Fatal("expected injected policy failure")
 	}
 	fq.FailPolicyPut = false
+	p.failBucketDelete.Store(false)
+	if _, ok := fq.Buckets["bc-conflict"]; !ok {
+		t.Fatal("setup: the bucket must still be registered")
+	}
 	fq.Buckets["bc-conflict"].Versioning = ""
 	// Hide the bucket from both pre-create lookups so the retry goes
 	// through CreateBucket → 409 → fallback.
@@ -1136,9 +1146,12 @@ func TestCreate_LegacyCoreAssertsDenyPolicy(t *testing.T) {
 	}
 }
 
-// A failed legacy lockdown must leave the registered bucket in place so an
-// idempotent retry can find the exact path and apply the policy. Deleting the
-// registration here would orphan the filesystem path.
+// A failed legacy lockdown on a bucket this call registered is rolled back:
+// the registration is removed (an unowned, possibly unprotected bucket is
+// never left behind) and the root is removed by file ID only if Core confirms
+// it is gone. The shared fake cannot unlink by ID, so the root survives here
+// and the pending record lets the identical retry re-adopt that exact path
+// instead of orphaning it.
 func TestCreate_LegacyLockdownFailureRecoversOnRetry(t *testing.T) {
 	fq := fakequmulo.New()
 	t.Cleanup(fq.Close)
@@ -1151,8 +1164,8 @@ func TestCreate_LegacyLockdownFailureRecoversOnRetry(t *testing.T) {
 	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-legacy-recover", Parameters: params}); err == nil {
 		t.Fatal("expected injected lockdown failure")
 	}
-	if len(fq.Buckets) != 1 {
-		t.Fatalf("failed lockdown should retain one registered bucket for reconciliation, got %d", len(fq.Buckets))
+	if len(fq.Buckets) != 0 {
+		t.Fatalf("failed lockdown must roll back the registration this call made, got %d buckets", len(fq.Buckets))
 	}
 	if len(fq.Files) != 1 {
 		t.Fatalf("failed lockdown lost or duplicated the root path: files=%v", fq.Files)

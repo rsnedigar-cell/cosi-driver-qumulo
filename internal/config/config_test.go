@@ -656,3 +656,148 @@ func TestFromEnv_NewSwitches(t *testing.T) {
 		t.Fatalf("%+v", d)
 	}
 }
+
+func clearSwitchEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range append([]string{EnvCredentialsSecretName, EnvCredentialsSecretNamespace}, strictBoolEnvs...) {
+		t.Setenv(key, "")
+	}
+}
+
+func TestLoadFromEnv_ReadsEveryPackagedSwitch(t *testing.T) {
+	clearSwitchEnv(t)
+	t.Setenv(EnvAllowUnconditionalPolicyWrites, "true")
+	t.Setenv(EnvAllowTokenPasswordOverlap, "TRUE")
+	t.Setenv(EnvCredentialsSecretName, "qumulo-cosi-creds")
+	t.Setenv(EnvCredentialsSecretNamespace, "qumulo-admin")
+	d, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.AllowUnconditionalPolicyWrites || !d.AllowTokenPasswordOverlap || d.CredentialsSecretName != "qumulo-cosi-creds" || d.CredentialsSecretNamespace != "qumulo-admin" {
+		t.Fatalf("switches not applied: %+v", d)
+	}
+	if d.DriverCredentialsSecretNamespace() != "qumulo-admin" {
+		t.Fatalf("driver-level namespace = %q", d.DriverCredentialsSecretNamespace())
+	}
+
+	clearSwitchEnv(t)
+	d, err = LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.AllowUnconditionalPolicyWrites || d.AllowTokenPasswordOverlap || d.CredentialsSecretName != "" {
+		t.Fatalf("defaults must be off: %+v", d)
+	}
+}
+
+func TestLoadFromEnv_RejectsMalformedSwitches(t *testing.T) {
+	for _, key := range strictBoolEnvs {
+		t.Run(key, func(t *testing.T) {
+			clearSwitchEnv(t)
+			t.Setenv(key, "yes")
+			d, err := LoadFromEnv()
+			if !errors.Is(err, ErrInvalidDriverConfig) || !strings.Contains(err.Error(), key) {
+				t.Fatalf("malformed %s must be rejected, got %v", key, err)
+			}
+			if d.AllowUnconditionalPolicyWrites || d.AllowTokenPasswordOverlap || d.InsecureSkipTLS || d.EnableGRPCReflection {
+				t.Fatalf("malformed switch must not turn anything on: %+v", d)
+			}
+		})
+	}
+}
+
+func TestDriverValidate_SecretReference(t *testing.T) {
+	for _, tc := range []struct {
+		name, ns string
+		ok       bool
+	}{
+		{"qumulo-cosi-creds", "", true},
+		{"qumulo.cosi-creds", "qumulo-admin", true},
+		{"", "", true},
+		{"Creds", "", false},
+		{"creds_1", "", false},
+		{"creds", "Bad_NS", false},
+		{"creds", strings.Repeat("a", 64), false},
+	} {
+		err := Driver{CredentialsSecretName: tc.name, CredentialsSecretNamespace: tc.ns}.Validate()
+		if (err == nil) != tc.ok {
+			t.Fatalf("Validate(name=%q ns=%q) = %v, want ok=%t", tc.name, tc.ns, err, tc.ok)
+		}
+		if err != nil && !errors.Is(err, ErrInvalidDriverConfig) {
+			t.Fatalf("validation error not typed: %v", err)
+		}
+	}
+}
+
+func TestDriverWarnings_NamespaceWithoutName(t *testing.T) {
+	if w := (Driver{CredentialsSecretNamespace: "qumulo-admin"}).Warnings(); len(w) != 1 || !strings.Contains(w[0], EnvCredentialsSecretName) {
+		t.Fatalf("want one warning naming %s, got %v", EnvCredentialsSecretName, w)
+	}
+	if w := (Driver{CredentialsSecretName: "c", CredentialsSecretNamespace: "qumulo-admin"}).Warnings(); len(w) != 0 {
+		t.Fatalf("unexpected warnings %v", w)
+	}
+}
+
+// QUMULO_CREDENTIALS_SECRET_NAMESPACE names the namespace explicitly, so the
+// driver-level Secret is readable there without also listing it in
+// QUMULO_SECRET_NAMESPACES; it grants nothing to class parameters.
+func TestResolveCredentials_DriverLevelSecretNamespaceIsAllowed(t *testing.T) {
+	d := bindingDriver()
+	d.CredentialsSecretNamespace = "qumulo-admin"
+	sec := memSecrets{"qumulo-admin/creds": {"token": []byte("tok")}}
+	class, err := BindToDriver(Class{}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := ResolveCredentials(context.Background(), class, d, sec)
+	if err != nil || c.Token != "tok" {
+		t.Fatalf("driver-level Secret in its configured namespace: creds=%+v err=%v", c, err)
+	}
+	if _, err := EnforceDriverBinding(map[string]string{"credentialsSecretNamespace": "other"}, Class{}, d); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("class may not redirect the Secret namespace, got %v", err)
+	}
+	d.CredentialsSecretName = ""
+	if namespaceAllowed("qumulo-admin", d) {
+		t.Fatal("a namespace without a driver-level Secret name must not be allowed")
+	}
+}
+
+// QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP restores the pre-wave behaviour for
+// both credential sources: the token wins and username/password are dropped.
+func TestResolveCredentials_OverlapSwitchPrefersToken(t *testing.T) {
+	both := map[string][]byte{"token": []byte("tok"), "username": []byte("u"), "password": []byte("p")}
+	d := bindingDriver()
+	class, err := BindToDriver(Class{}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := memSecrets{"qumulo-cosi/creds": both}
+	if _, _, err := ResolveCredentials(context.Background(), class, d, sec); !errors.Is(err, ErrCredentials) {
+		t.Fatalf("overlap must be rejected by default, got %v", err)
+	}
+	d.AllowTokenPasswordOverlap = true
+	c, _, err := ResolveCredentials(context.Background(), class, d, sec)
+	if err != nil || c.Token != "tok" || c.Username != "" || c.Password != "" {
+		t.Fatalf("overlap switch must prefer the token: %+v err=%v", c, err)
+	}
+	if err := PreflightCredentials(context.Background(), d, sec); err != nil {
+		t.Fatalf("preflight must honour the overlap switch: %v", err)
+	}
+
+	dir := t.TempDir()
+	for k, v := range both {
+		if err := os.WriteFile(filepath.Join(dir, k), v, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mounted := Driver{CredentialsDir: dir, DriverNamespace: "qumulo-cosi"}
+	if _, _, err := ResolveCredentials(context.Background(), Class{}, mounted, nil); !errors.Is(err, ErrCredentials) {
+		t.Fatalf("mounted overlap must be rejected by default, got %v", err)
+	}
+	mounted.AllowTokenPasswordOverlap = true
+	c, _, err = ResolveCredentials(context.Background(), Class{}, mounted, nil)
+	if err != nil || c.Token != "tok" || c.Username != "" {
+		t.Fatalf("mounted overlap switch must prefer the token: %+v err=%v", c, err)
+	}
+}

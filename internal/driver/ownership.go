@@ -151,8 +151,11 @@ func parseOwnershipMarker(s string) (ownershipMarker, bool) {
 
 // pendingCreates remembers creates this process has issued whose ownership
 // marker is not yet durable. It is what lets a same-process retry adopt a
-// bucket whose POST response was lost; it is deliberately not durable, so
-// after a restart an unmarked bucket is never adopted (fail closed).
+// bucket whose POST response was lost. It is not durable: after a restart
+// only the on-cluster create intent (see createIntentDirName), written
+// before the POST for exactly the same bucket name and spec fingerprint,
+// lets a retry adopt an unmarked bucket. Without either record an unmarked
+// bucket is never adopted (fail closed).
 type pendingCreates struct {
 	mu      sync.Mutex
 	entries map[string]string

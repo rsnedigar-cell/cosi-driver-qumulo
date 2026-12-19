@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 )
@@ -98,11 +99,52 @@ func (c *Connection) EnsureDirectory(ctx context.Context, fsPath, mode string) (
 	return attrs, nil
 }
 
+// fileTypeDirectory is Core's attributes type for a directory.
+const fileTypeDirectory = "FS_FILE_TYPE_DIRECTORY"
+
+// fileIDRef returns the /v1/files/{ref} path for an immutable file ID. A
+// value that could be read as a path reference (a slash, or an escape that
+// decodes to one) is rejected, so a destructive call can never be redirected
+// from an object identity to whatever currently lives at a path.
+func fileIDRef(fileID string) (string, error) {
+	id := strings.TrimSpace(fileID)
+	if id == "" || id != fileID || strings.ContainsAny(id, "/\\%\x00\r\n") {
+		return "", fmt.Errorf("invalid file ID %q", fileID)
+	}
+	return "/v1/files/" + url.PathEscape(id), nil
+}
+
+// DeleteEmptyDirectory removes the directory with the given immutable file
+// ID only if it is empty. It is a single non-recursive unlink addressed by
+// ID, never by path: Core refuses to unlink a directory that still has
+// entries (the returned *APIError then reports IsNotEmpty), and a
+// replacement created at the same path is never touched. The object is
+// re-read by ID first so a non-directory is never unlinked. A missing object
+// is returned as Core's not-found error for the caller to treat as done.
+func (c *Connection) DeleteEmptyDirectory(ctx context.Context, fileID string) error {
+	ref, err := fileIDRef(fileID)
+	if err != nil {
+		return err
+	}
+	var attrs FileAttributes
+	if _, err := c.DoJSON(ctx, http.MethodGet, ref+"/info/attributes", nil, nil, nil, &attrs); err != nil {
+		return err
+	}
+	if attrs.ID != "" && attrs.ID != fileID {
+		return fmt.Errorf("file ID %q resolved to a different object %q; refusing to delete it", fileID, attrs.ID)
+	}
+	if attrs.Type != "" && attrs.Type != fileTypeDirectory {
+		return fmt.Errorf("file ID %q is %s, not a directory; refusing to delete it", fileID, attrs.Type)
+	}
+	_, err = c.DoJSON(ctx, http.MethodDelete, ref, nil, nil, nil, nil)
+	return err
+}
+
 func requireDirectory(attrs *FileAttributes, fsPath string) error {
 	if attrs == nil || attrs.ID == "" {
 		return fmt.Errorf("filesystem path %s returned no stable identity", fsPath)
 	}
-	if attrs.Type != "" && attrs.Type != "FS_FILE_TYPE_DIRECTORY" {
+	if attrs.Type != "" && attrs.Type != fileTypeDirectory {
 		return fmt.Errorf("filesystem path %s is not a directory", fsPath)
 	}
 	return nil
