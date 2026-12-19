@@ -41,6 +41,18 @@ type Driver struct {
 
 	restoreMu sync.Mutex
 	restores  map[string]*restoreJob
+	// restoreToken identifies this process as the owner of restore claims;
+	// restoreSeen and restoreFailures are this process's observations of
+	// foreign owned claims and of recent permanent restore failures.
+	restoreToken    string
+	restoreSeen     map[string]restoreObservation
+	restoreFailures map[string]restoreFailure
+	// restoreLeaseDuration, restoreRenewInterval and restoreWriteWindow
+	// time restore claim ownership (restore_owner.go). They are fields so
+	// tests can shorten them.
+	restoreLeaseDuration time.Duration
+	restoreRenewInterval time.Duration
+	restoreWriteWindow   time.Duration
 	// snapshotDeletePoll and snapshotDeleteWait bound how long DeleteSnapshot
 	// waits for an accepted (202) deletion to finish before asking the CO to
 	// retry. They are fields so tests can shorten them.
@@ -76,6 +88,13 @@ func New(cfg Config, log *slog.Logger) *Driver {
 		targets:   map[string]*nodeTargetLock{},
 		metrics:   metrics,
 		restores:  map[string]*restoreJob{},
+
+		restoreToken:         newRestoreOwnerToken(),
+		restoreSeen:          map[string]restoreObservation{},
+		restoreFailures:      map[string]restoreFailure{},
+		restoreLeaseDuration: defaultRestoreLeaseDuration,
+		restoreRenewInterval: defaultRestoreRenewInterval,
+		restoreWriteWindow:   defaultRestoreWriteWindow,
 
 		snapshotDeletePoll: 500 * time.Millisecond,
 		snapshotDeleteWait: 15 * time.Second,
@@ -157,6 +176,15 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	opts.RequestedCapacity = capacity
 	if req.GetCapacityRange() != nil {
 		opts.CapacityLimit = req.GetCapacityRange().GetLimitBytes()
+	}
+	if sourceSnap != nil {
+		// A restore of this exact specification failed permanently a moment
+		// ago; answer from memory instead of re-staging and re-copying.
+		if fingerprint, err := volumeSpecFingerprint(opts); err == nil {
+			if failed := d.recentRestoreFailure(fingerprint); failed != nil {
+				return nil, toGRPCError(failed)
+			}
+		}
 	}
 
 	backend, err := d.connector.Connect(ctx, opts.Endpoint, opts.RESTPort, req.GetSecrets())
@@ -455,11 +483,11 @@ func (d *Driver) ControllerGetCapabilities(context.Context, *csi.ControllerGetCa
 		controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME),
 		controllerCapability(csi.ControllerServiceCapability_RPC_EXPAND_VOLUME),
 	}
+	// LIST_SNAPSHOTS is deliberately not advertised: a CSI volume ID (the
+	// signed handle) cannot be reconstructed from Core state, so a listing
+	// could not populate the required source_volume_id of every entry.
 	if d.cfg.SnapshotsEnabled {
-		caps = append(caps,
-			controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT),
-			controllerCapability(csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS),
-		)
+		caps = append(caps, controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT))
 	}
 	return &csi.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
 }
@@ -674,7 +702,7 @@ func toGRPCError(err error) error {
 	if errors.Is(err, errRestoreCapacity) {
 		return status.Error(codes.OutOfRange, err.Error())
 	}
-	if errors.Is(err, errRestoreIncomplete) {
+	if errors.Is(err, errRestoreIncomplete) || errors.Is(err, errRestoreOwnershipLost) {
 		return status.Error(codes.Aborted, err.Error())
 	}
 	if api, ok := qumulo.AsAPIError(err); ok {

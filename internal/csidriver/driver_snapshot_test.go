@@ -62,6 +62,7 @@ func createTestSnapshot(t *testing.T, d *Driver, name, volID string) string {
 // next CreateVolume models a different, new volume.
 func resetVolumeClaim(b *fakeBackend) {
 	b.spec, b.claimedID, b.resource, b.restorePending = "", "", storageResource{}, false
+	b.restoreOwner, b.restoreLease, b.restoreDeleting = "", 0, false
 	b.treeDelete, b.deletedRef, b.preparedRef, b.cleanupPrepared = "", "", "", ""
 }
 
@@ -109,13 +110,13 @@ func TestSnapshotCapabilitiesAreGatedConsistently(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, kind := range []csi.ControllerServiceCapability_RPC_Type{
-				csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
-				csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS,
-			} {
-				if hasControllerCapability(resp, kind) != enabled {
-					t.Fatalf("capability %s advertised=%v with snapshots enabled=%v", kind, !enabled, enabled)
-				}
+			if hasControllerCapability(resp, csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT) != enabled {
+				t.Fatalf("CREATE_DELETE_SNAPSHOT advertised=%v with snapshots enabled=%v", !enabled, enabled)
+			}
+			// source_volume_id cannot be reconstructed from Core state, so
+			// ListSnapshots is never advertised (or served).
+			if hasControllerCapability(resp, csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS) {
+				t.Fatal("LIST_SNAPSHOTS advertised")
 			}
 			for _, kind := range []csi.ControllerServiceCapability_RPC_Type{
 				csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
@@ -758,14 +759,21 @@ func TestAbandonRestoreNeverDeletesPublishedOrUnclaimedTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := volumeHandle{Protocol: protocolNFS, ResourceID: backend.resource.ID, DirectoryID: "file-1", FSPath: "/k8s-volumes/nfs/x"}
-	d.abandonRestore(context.Background(), backend, h, volumeOptions{DeleteData: true}, errRestoreUnsupported)
+	// Even with the state the last owner held, a published claim is refused.
+	d.abandonRestore(context.Background(), backend, h, volumeOptions{DeleteData: true}, restoreClaimState{Owner: d.restoreOwnerToken(), Lease: 1}, errRestoreUnsupported)
+	assertNoDestinationDeletion(t, backend)
+
+	// A pending claim owned by another replica is refused too.
+	owned := restoreClaimState{Owner: d.restoreOwnerToken(), Lease: 7}
+	backend.restorePending, backend.restoreOwner, backend.restoreLease = true, "0123456789abcdef", 7
+	d.abandonRestore(context.Background(), backend, h, volumeOptions{DeleteData: true}, owned, errRestoreUnsupported)
 	assertNoDestinationDeletion(t, backend)
 
 	// A tree-delete failure keeps the deletion marker: the resource (and its
 	// marker) is not deleted afterwards.
-	backend.restorePending = true
+	backend.restoreOwner = owned.Owner
 	failing := &treeDeleteFailBackend{fakeBackend: backend}
-	d.abandonRestore(context.Background(), failing, h, volumeOptions{DeleteData: true}, errRestoreUnsupported)
+	d.abandonRestore(context.Background(), failing, h, volumeOptions{DeleteData: true}, owned, errRestoreUnsupported)
 	if backend.cleanupPrepared == "" || backend.deletedRef != "" {
 		t.Fatalf("recovery marker discarded after failed tree delete: resource=%q", backend.deletedRef)
 	}
@@ -826,66 +834,16 @@ func TestPlainCreateRejectsUnfinishedRestoreClaim(t *testing.T) {
 
 // --- ListSnapshots ---
 
-func TestListSnapshots(t *testing.T) {
-	d, backend, _ := snapshotTestDriver(t)
+// The CSI Snapshot message requires source_volume_id, which cannot be
+// reconstructed from Core state for an unfiltered listing. LIST_SNAPSHOTS is
+// therefore not advertised and the RPC is not served.
+func TestListSnapshotsIsNotServed(t *testing.T) {
+	d, _, _ := snapshotTestDriver(t)
 	volID := createTestVolume(t, d)
-	s1 := createTestSnapshot(t, d, "snap-1", volID)
-	s2 := createTestSnapshot(t, d, "snap-2", volID)
-	// Foreign, legacy-format and deleting snapshots are not listed.
-	backend.snapshots = append(backend.snapshots,
-		fakeSnapshot(90, "file-1", "manual-backup"),
-		fakeSnapshot(91, "file-1", "csi-0123456789abcdef"),
-	)
-	deleting := fakeSnapshot(92, "file-1", snapshotNameSuffix("snap-3"))
-	deleting.InDelete = true
-	backend.snapshots = append(backend.snapshots, deleting)
-
-	all, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(all.GetEntries()) != 2 || all.GetEntries()[0].GetSnapshot().GetSnapshotId() != s1 || all.GetEntries()[1].GetSnapshot().GetSnapshotId() != s2 {
-		t.Fatalf("unfiltered list: %v", all.GetEntries())
-	}
-	bySource, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SourceVolumeId: volID})
-	if err != nil || len(bySource.GetEntries()) != 2 || bySource.GetEntries()[0].GetSnapshot().GetSourceVolumeId() != volID {
-		t.Fatalf("by source: %v err=%v", bySource.GetEntries(), err)
-	}
-	byID, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SnapshotId: s2})
-	if err != nil || len(byID.GetEntries()) != 1 || byID.GetEntries()[0].GetSnapshot().GetSnapshotId() != s2 || !byID.GetEntries()[0].GetSnapshot().GetReadyToUse() {
-		t.Fatalf("by id: %v err=%v", byID.GetEntries(), err)
-	}
-	page1, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{MaxEntries: 1})
-	if err != nil || len(page1.GetEntries()) != 1 || page1.GetNextToken() == "" {
-		t.Fatalf("page 1: %v err=%v", page1, err)
-	}
-	page2, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{MaxEntries: 1, StartingToken: page1.GetNextToken()})
-	if err != nil || len(page2.GetEntries()) != 1 || page2.GetEntries()[0].GetSnapshot().GetSnapshotId() != s2 || page2.GetNextToken() != "" {
-		t.Fatalf("page 2: %v err=%v", page2, err)
-	}
-	if _, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{StartingToken: "bogus"}); status.Code(err) != codes.Aborted {
-		t.Fatalf("invalid token: %v", err)
-	}
-	if _, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{MaxEntries: -1}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("negative max entries: %v", err)
-	}
-	for _, req := range []*csi.ListSnapshotsRequest{
-		{SnapshotId: s1[:len(s1)-2] + "zz"},
-		{SourceVolumeId: "qv1:forged.sig"},
-		{SnapshotId: "does-not-exist"},
-	} {
-		resp, err := d.ListSnapshots(context.Background(), req)
-		if err != nil || len(resp.GetEntries()) != 0 {
-			t.Fatalf("unverifiable filter %+v listed %v err=%v", req, resp.GetEntries(), err)
+	createTestSnapshot(t, d, "snap-1", volID)
+	for _, req := range []*csi.ListSnapshotsRequest{{}, {SourceVolumeId: volID}} {
+		if _, err := d.ListSnapshots(context.Background(), req); status.Code(err) != codes.Unimplemented {
+			t.Fatalf("ListSnapshots(%v): %v", req, err)
 		}
-	}
-	backend.snapshots = backend.snapshots[1:]
-	resp, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SnapshotId: s1})
-	if err != nil || len(resp.GetEntries()) != 0 {
-		t.Fatalf("deleted snapshot listed: %v err=%v", resp.GetEntries(), err)
-	}
-	backend.snapshotListErr = &qumulo.APIError{StatusCode: 503}
-	if _, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{}); status.Code(err) != codes.Unavailable {
-		t.Fatalf("failed listing reported as empty: %v", err)
 	}
 }

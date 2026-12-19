@@ -323,6 +323,58 @@ func TestRestoreTreeFailsClosedOnIncompleteOrInconsistentWire(t *testing.T) {
 				return nil
 			}
 		}, errRestoreIncomplete},
+		{"continuation changes source stream", func(m *memRestoreFS) {
+			m.copyHook = func(_ *memNode, body copyChunkBody, resp *copyChunkBody) error {
+				if resp.Length != "" {
+					resp.SourceStreamID, resp.SourceETag = "1", "e"
+					if body.SourceOffset != "0" {
+						resp.SourceStreamID = "2"
+					}
+				}
+				return nil
+			}
+		}, errRestoreIncomplete},
+		{"continuation changes source ETag", func(m *memRestoreFS) {
+			m.copyHook = func(_ *memNode, body copyChunkBody, resp *copyChunkBody) error {
+				if resp.Length != "" {
+					resp.SourceStreamID, resp.SourceETag = "1", "e"
+					if body.SourceOffset != "0" {
+						resp.SourceETag = "e2"
+					}
+				}
+				return nil
+			}
+		}, errRestoreIncomplete},
+		{"continuation drops the bound source ETag", func(m *memRestoreFS) {
+			m.copyHook = func(_ *memNode, body copyChunkBody, resp *copyChunkBody) error {
+				if resp.Length != "" && body.SourceOffset == "0" {
+					resp.SourceETag = "e"
+				}
+				return nil
+			}
+		}, errRestoreIncomplete},
+		{"continuation carries an unusable source ETag", func(m *memRestoreFS) {
+			m.copyHook = func(_ *memNode, _ copyChunkBody, resp *copyChunkBody) error {
+				if resp.Length != "" {
+					resp.SourceETag = "e\n"
+				}
+				return nil
+			}
+		}, errRestoreIncomplete},
+		{"listing without child_count", func(m *memRestoreFS) {
+			m.listHook = func(dirID, _ string, page *restorePage) {
+				if dirID == "dir1" {
+					page.HasChildCount, page.ChildCount = false, 0
+				}
+			}
+		}, errRestoreIncomplete},
+		{"child_count changes between pages", func(m *memRestoreFS) {
+			m.listHook = func(dirID, after string, page *restorePage) {
+				if dirID == "s0" && after != "" {
+					page.ChildCount++
+				}
+			}
+		}, errRestoreIncomplete},
 		{"stalled listing cursor", func(m *memRestoreFS) {
 			m.listHook = func(_, after string, page *restorePage) {
 				if after != "" {
@@ -475,6 +527,73 @@ func TestRestoreTreeResumesIntoOwnedStagingWithoutDeleting(t *testing.T) {
 	}
 }
 
+// Core's continuation may echo source_stream_id and source_etag; the engine
+// binds them from the first continuation and forwards them on every later
+// request (blocker 2: the shared fake requires them on continuations).
+func TestRestoreTreeBindsAndForwardsCopyValidators(t *testing.T) {
+	m := newMemRestoreFS("/vols/r")
+	buildSampleTree(m)
+	forwarded := 0
+	m.copyHook = func(_ *memNode, body copyChunkBody, resp *copyChunkBody) error {
+		if body.SourceOffset == "0" {
+			if body.SourceStreamID != "" || body.SourceETag != "" {
+				return fmt.Errorf("first request sent validators %#v", body)
+			}
+		} else {
+			if body.SourceStreamID != "default" || body.SourceETag != "frozen" {
+				return fmt.Errorf("continuation request did not forward the bound validators: %#v", body)
+			}
+			forwarded++
+		}
+		if resp.Length != "" {
+			resp.SourceStreamID, resp.SourceETag = "default", "frozen"
+		}
+		return nil
+	}
+	if err := restoreSnapshotTree(context.Background(), m, testRestoreRequest(), smallLimits()); err != nil {
+		t.Fatal(err)
+	}
+	if forwarded != 2 {
+		t.Fatalf("validators forwarded on %d continuation requests, want 2", forwarded)
+	}
+}
+
+// A restore job whose ownership gate closes stops writing: no destination
+// write is issued after the gate refuses, and the error is the retryable
+// ownership loss (never a permanent failure that could discard staging).
+func TestRestoreTreeStopsWritingWhenGateCloses(t *testing.T) {
+	for _, allowed := range []int{0, 1, 3, 6} {
+		t.Run(fmt.Sprintf("after %d writes", allowed), func(t *testing.T) {
+			m := newMemRestoreFS("/vols/r")
+			buildSampleTree(m)
+			var mu sync.Mutex
+			passed := 0
+			gate := func() error {
+				mu.Lock()
+				defer mu.Unlock()
+				if passed >= allowed {
+					return fmt.Errorf("%w: test", errRestoreOwnershipLost)
+				}
+				passed++
+				return nil
+			}
+			err := restoreSnapshotTree(context.Background(), fencedRestoreFS{restoreFS: m, gate: gate}, testRestoreRequest(), smallLimits())
+			if !errors.Is(err, errRestoreOwnershipLost) || isPermanentRestoreError(err) {
+				t.Fatalf("err=%v", err)
+			}
+			writes := 0
+			for _, e := range m.events {
+				if !strings.HasPrefix(e, "delete") {
+					writes++
+				}
+			}
+			if writes > allowed {
+				t.Fatalf("%d writes after the gate allowed %d: %v", writes, allowed, m.events)
+			}
+		})
+	}
+}
+
 func TestRestoreTreeStopsOnCancellation(t *testing.T) {
 	m := newMemRestoreFS("/vols/r")
 	buildSampleTree(m)
@@ -512,7 +631,8 @@ func TestIsPermanentRestoreError(t *testing.T) {
 			t.Fatalf("%v should be permanent", err)
 		}
 	}
-	for _, err := range []error{errRestoreIncomplete, context.Canceled, context.DeadlineExceeded, &qumulo.APIError{StatusCode: 500}, errors.New("boom")} {
+	for _, err := range []error{errRestoreIncomplete, errRestoreOwnershipLost, fmt.Errorf("%w: %w", errRestoreOwnershipLost, errRestoreUnsupported),
+		context.Canceled, context.DeadlineExceeded, &qumulo.APIError{StatusCode: 500}, errors.New("boom")} {
 		if isPermanentRestoreError(err) {
 			t.Fatalf("%v must keep the staging for retry", err)
 		}

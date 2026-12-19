@@ -64,15 +64,23 @@ type fakeBackend struct {
 	snapshotFeature error
 	snapshotListErr error
 	snapshotUsage   int64
+	// snapshotSpecials is reported as total_symlinks by SnapshotAggregates.
+	snapshotSpecials int64
 	// deleteSnapshotLeavesInDelete simulates Core accepting a deletion (202)
 	// while the snapshot is still visible with in_delete=true.
 	deleteSnapshotLeavesInDelete bool
 	deletedSnapshots             []string
 
 	// Restore state. restorePending mirrors the "; restore=pending" claim
-	// marker of the export/share description.
+	// marker of the export/share description, restoreOwner/restoreLease its
+	// owner fields, and restoreDeleting the deletion claim that replaces it.
+	// Fields the restore job goroutine writes are guarded by restoreMu.
 	restoreMu       sync.Mutex
 	restorePending  bool
+	restoreOwner    string
+	restoreLease    uint64
+	restoreDeleting bool
+	transitions     []string
 	restoreCalls    int
 	restoreRequests []restoreRequest
 	restoreHook     func(context.Context, restoreRequest) error
@@ -104,7 +112,9 @@ func (f *fakeBackend) CheckVolume(_ context.Context, opts *volumeOptions) error 
 		return fmt.Errorf("%w: directory identity changed", errVolumeConflict)
 	}
 	opts.OriginalDirectoryID = f.claimedID
+	f.restoreMu.Lock()
 	opts.RestorePending = f.restorePending
+	f.restoreMu.Unlock()
 	if opts.QuotaEnabled && f.quota > 0 {
 		if f.quota < opts.RequestedCapacity || opts.CapacityLimit > 0 && f.quota > opts.CapacityLimit {
 			return fmt.Errorf("%w: existing capacity is outside the requested range", errVolumeConflict)
@@ -140,7 +150,12 @@ func (f *fakeBackend) EnsureNFS(_ context.Context, opts volumeOptions) (storageR
 	f.protocol = protocolNFS
 	f.spec, _ = volumeSpecFingerprint(opts)
 	f.claimedID = opts.OriginalDirectoryID
+	f.restoreMu.Lock()
+	if !f.restorePending && opts.RestorePending {
+		f.restoreOwner, f.restoreLease, f.restoreDeleting = "", 0, false
+	}
 	f.restorePending = opts.RestorePending
+	f.restoreMu.Unlock()
 	if f.resource.Name == "" {
 		f.resource = storageResource{ID: "nfs-1", Name: "/k8s/claim", Path: f.directory}
 	}
@@ -153,7 +168,12 @@ func (f *fakeBackend) EnsureSMB(_ context.Context, opts volumeOptions) (storageR
 	f.protocol = protocolSMB
 	f.spec, _ = volumeSpecFingerprint(opts)
 	f.claimedID = opts.OriginalDirectoryID
+	f.restoreMu.Lock()
+	if !f.restorePending && opts.RestorePending {
+		f.restoreOwner, f.restoreLease, f.restoreDeleting = "", 0, false
+	}
 	f.restorePending = opts.RestorePending
+	f.restoreMu.Unlock()
 	if f.resource.Name == "" {
 		f.resource = storageResource{ID: "smb-1", Name: "claim", Path: f.directory}
 	}
@@ -163,7 +183,10 @@ func (f *fakeBackend) ValidateVolume(context.Context, volumeHandle) error {
 	if f.validateErr != nil {
 		return f.validateErr
 	}
-	if f.restorePending {
+	f.restoreMu.Lock()
+	pending := f.restorePending
+	f.restoreMu.Unlock()
+	if pending {
 		return fmt.Errorf("%w: claim is an unpublished restore", errVolumeNotFound)
 	}
 	return nil
@@ -259,8 +282,8 @@ func (f *fakeBackend) HasDriverSnapshots(_ context.Context, directoryID string) 
 	return false, nil
 }
 
-func (f *fakeBackend) SnapshotUsage(context.Context, string, string) (int64, error) {
-	return f.snapshotUsage, nil
+func (f *fakeBackend) SnapshotAggregates(context.Context, string, string) (restoreAggregates, error) {
+	return restoreAggregates{Capacity: f.snapshotUsage, HasCapacity: true, Symlinks: f.snapshotSpecials, HasSymlinks: true}, nil
 }
 
 func (f *fakeBackend) RestoreSnapshot(ctx context.Context, req restoreRequest) error {
@@ -289,29 +312,65 @@ func (f *fakeBackend) restoreCallCount() int {
 	return f.restoreCalls
 }
 
-func (f *fakeBackend) ValidateRestoreStaging(context.Context, volumeHandle) error {
-	if f.validateErr != nil {
-		return f.validateErr
+func (f *fakeBackend) claimStateLocked() (restoreClaimState, error) {
+	if f.restoreDeleting {
+		return restoreClaimState{}, fmt.Errorf("%w: deletion is in progress", errVolumeNotFound)
 	}
 	if !f.restorePending {
-		return fmt.Errorf("%w: claim is not an unpublished restore", errVolumeNotFound)
+		return restoreClaimState{Published: true}, nil
 	}
-	return nil
+	return restoreClaimState{Owner: f.restoreOwner, Lease: f.restoreLease}, nil
 }
 
-func (f *fakeBackend) CompleteRestore(context.Context, volumeHandle) error {
-	if f.completeErr != nil {
+func (f *fakeBackend) RestoreClaim(context.Context, volumeHandle) (restoreClaimState, error) {
+	if f.validateErr != nil {
+		return restoreClaimState{}, f.validateErr
+	}
+	f.restoreMu.Lock()
+	defer f.restoreMu.Unlock()
+	return f.claimStateLocked()
+}
+
+func (f *fakeBackend) TransitionRestoreClaim(_ context.Context, _ volumeHandle, from, to restoreClaimState) error {
+	f.restoreMu.Lock()
+	defer f.restoreMu.Unlock()
+	if to.Published && f.completeErr != nil {
 		return f.completeErr
 	}
-	f.restorePending = false
-	f.completed++
+	current, err := f.claimStateLocked()
+	if err != nil {
+		return fmt.Errorf("%w: %v", errVolumeIdentityChanged, err)
+	}
+	if current == to {
+		return nil
+	}
+	if current != from || from.Published {
+		return fmt.Errorf("%w: claim is %s, not %s", errVolumeIdentityChanged, current, from)
+	}
+	f.transitions = append(f.transitions, from.String()+" -> "+to.String())
+	if to.Published {
+		f.restorePending, f.restoreOwner, f.restoreLease = false, "", 0
+		f.completed++
+		return nil
+	}
+	f.restoreOwner, f.restoreLease = to.Owner, to.Lease
 	return nil
 }
 
-func (f *fakeBackend) PrepareRestoreCleanup(_ context.Context, h volumeHandle) error {
-	if !f.restorePending {
-		return fmt.Errorf("%w: refusing to clean up a published claim", errVolumeIdentityChanged)
+func (f *fakeBackend) restoreClaimSnapshot() (pending bool, owner string, lease uint64, completed int) {
+	f.restoreMu.Lock()
+	defer f.restoreMu.Unlock()
+	return f.restorePending, f.restoreOwner, f.restoreLease, f.completed
+}
+
+func (f *fakeBackend) PrepareRestoreCleanup(_ context.Context, h volumeHandle, from restoreClaimState) error {
+	f.restoreMu.Lock()
+	defer f.restoreMu.Unlock()
+	current, err := f.claimStateLocked()
+	if err != nil || current.Published || current != from {
+		return fmt.Errorf("%w: refusing to clean up claim %s (expected %s)", errVolumeIdentityChanged, current, from)
 	}
+	f.restoreDeleting = true
 	f.cleanupPrepared = h.ResourceID
 	f.preparedRef = h.ResourceID
 	return nil
