@@ -92,8 +92,12 @@ the provisioner-required `volumesnapshots` `get`/`list`/`watch`/`update`
 on the shared controller ServiceAccount. Helm likewise gates the sidecar,
 that RBAC, and `QUMULO_CSI_SNAPSHOTS_ENABLED` on `csi.snapshots.enabled`
 (default false), bounds snapshotter RBAC names to 63 chars, and exposes
-`csi.controller.provisionerTimeout` (restore copies synchronously and can
-outlast the 120s default; no restartable worker exists yet). A retained
+`csi.snapshots.restoreTimeout` (`QUMULO_CSI_RESTORE_TIMEOUT`, default
+`2h`; the restore copy runs as a detached background job bounded by it
+that provisioner retries join, while `csi.controller.provisionerTimeout`
+— `120s` in both packages — bounds only how long one `CreateVolume` RPC
+waits; no durable restore checkpoints exist yet, so a controller restart
+recopies). A retained
 snapshot keeps its source PV pending deletion because restore still
 requires the live source directory — delete VolumeSnapshots first and
 wait for them to vanish (procedure in `docs/csi.md`); keep that protection
@@ -101,7 +105,7 @@ until independent restore is proven. Assumed REST shapes pending a live lock:
 
 | Surface | Assumed shape |
 |---|---|
-| `POST /v3/snapshots/` | `{name_suffix, source_file_id, expiration:""}` → snapshot object; visible name `<id>_<suffix>` |
+| `POST /v3/snapshots/` | `{name_suffix, source_file_id, expiration: null}` → snapshot object; visible name `<id>_<suffix>` |
 | `GET /v3/snapshots/` | Required `filter` query; `{entries, paging}`; `id` is a JSON number |
 | `DELETE /v3/snapshots/{id}` | 202; 404 treated as success |
 | Directory listing | `GET /v1/files/{ref}/entries/?snapshot=<id>` |

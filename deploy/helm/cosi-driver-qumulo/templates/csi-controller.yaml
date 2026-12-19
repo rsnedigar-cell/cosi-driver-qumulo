@@ -1,3 +1,6 @@
+{{- if and .Values.csi.snapshots.enabled (not .Values.csi.enabled) }}
+{{- fail "csi.snapshots.enabled=true requires csi.enabled=true: snapshots render the CSI controller, snapshotter sidecar and volumesnapshots RBAC, none of which exist while CSI is disabled; set csi.enabled=true (with qumulo.endpoint and csi.allowedNetworks) or set csi.snapshots.enabled=false" }}
+{{- end }}
 {{- if .Values.csi.enabled }}
 apiVersion: apps/v1
 kind: Deployment
@@ -193,6 +196,13 @@ spec:
             # snapshotter also stops advertising/creating snapshots.
             - name: QUMULO_CSI_SNAPSHOTS_ENABLED
               value: {{ ternary "true" "false" .Values.csi.snapshots.enabled | quote }}
+            {{- if .Values.csi.snapshots.enabled }}
+            # Bound for the detached background restore copy (provisioner
+            # retries join it). Rendered only with snapshots enabled so
+            # the snapshots-off render is unchanged.
+            - name: QUMULO_CSI_RESTORE_TIMEOUT
+              value: {{ .Values.csi.snapshots.restoreTimeout | quote }}
+            {{- end }}
           livenessProbe:
             exec:
               command:

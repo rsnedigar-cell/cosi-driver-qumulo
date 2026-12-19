@@ -120,20 +120,26 @@ csi:
     # Default off so a CSI install does not crashloop without those CRDs.
     enabled: false
     image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.1@sha256:5f4bb469fec51147ce157329dab598c758da1b018bad6dad26f0ff469326d769
+    # Background restore-copy bound (QUMULO_CSI_RESTORE_TIMEOUT), rendered
+    # only when snapshots are enabled. Go duration (e.g. "2h", "1h30m");
+    # the driver refuses values under 1m at startup. Matches the driver's
+    # built-in default and the Kustomize snapshots overlay ("2h").
+    restoreTimeout: "2h"
 
   controller:
     replicaCount: 2
     # Sidecar pins are digest-pinned and must stay identical in
     # deploy/csi/base/*.yaml. Qualified against the Kubernetes 1.37/1.38 floor;
     # re-verify each pin on upgrade (lag alone is not a vulnerability).
-    # Provisioner RPC timeout (--timeout). A snapshot restore copies the
-    # whole tree synchronously inside CreateVolume and can outlast 120s;
-    # raise this for large restores when snapshots are enabled (the
-    # Kustomize snapshots overlay uses 600s). No restartable restore
-    # worker exists yet, so the timeout bounds the whole copy.
+    # Provisioner RPC timeout (--timeout). A snapshot restore runs as a
+    # detached background job bounded by csi.snapshots.restoreTimeout
+    # (default 2h) that provisioner retries join; this timeout bounds
+    # only how long one CreateVolume RPC waits before the provisioner
+    # retries and joins. Same 120s default as the Kustomize base/overlay.
     provisionerTimeout: "120s"
-    # Snapshotter RPC timeout (--timeout on csi-snapshotter); snapshot
-    # create/delete are fast, restore runs under the provisioner above.
+    # Snapshotter RPC timeout (--timeout on csi-snapshotter); bounds
+    # snapshot create/delete/list RPCs. Restore copies run under
+    # csi.snapshots.restoreTimeout above, not this timeout.
     snapshotterTimeout: "300s"
     provisionerImage: registry.k8s.io/sig-storage/csi-provisioner:v6.3.0@sha256:a4b0b1a37605b7b04a293e136edf7006ec1786a8eb3f4e5a945f81d667dcc371
     resizerImage: registry.k8s.io/sig-storage/csi-resizer:v2.2.1@sha256:ea1d25e23479000c7e8eeb92d827df66258df4e482ca054c5e7ce3fc0f5c41a5

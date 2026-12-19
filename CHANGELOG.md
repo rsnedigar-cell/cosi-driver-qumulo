@@ -86,8 +86,8 @@
   driver's credentials-map key), waiting for the grant and that key to
   appear before asserting the Secret.
 - **CSI volume snapshots** for `file.qumulo.com`: CreateSnapshot, DeleteSnapshot,
-  and restore into a new volume from a snapshot dataSource. Qumulo directory
-  snapshots are instantaneous; restore is a server-side tree copy. The
+  ListSnapshots, and restore into a new volume from a snapshot dataSource.
+  Qumulo directory snapshots are instantaneous; restore is a server-side tree copy. The
   snapshotter sidecar is off by default (Helm `csi.snapshots.enabled`,
   Kustomize overlay `deploy/csi/snapshots`) so clusters without snapshot CRDs
   keep a working CSI install. Unit-tested against the fake Qumulo server;
@@ -116,10 +116,14 @@
   `-snapshotter` to the 63-char provisioner helper rendered 75-char
   names at a 63-char override; a dedicated bounded helper now caps the
   prefix, locked by a long-name render check in CI and preflight.
-- **Provisioner timeout tunable.** Restore copies synchronously and can
-  outlast the 120s default: Helm gains `csi.controller.provisionerTimeout`
-  (and `snapshotterTimeout`); the Kustomize snapshots overlay raises the
-  provisioner to 600s. No restartable restore worker exists yet.
+- **Restore timeouts wired.** A restore copy runs as a detached background
+  job bounded by the restore timeout (default 2h) that CSI retries join —
+  it is not bounded by the provisioner timeout, which (120s in both
+  packages) bounds only how long one `CreateVolume` RPC waits. Helm gains
+  `csi.snapshots.restoreTimeout` (`QUMULO_CSI_RESTORE_TIMEOUT`) and keeps
+  `csi.controller.provisionerTimeout`/`snapshotterTimeout` tunable; the
+  Kustomize snapshots overlay sets `QUMULO_CSI_RESTORE_TIMEOUT="2h"`. No
+  durable restore checkpoints exist yet, so a controller restart recopies.
 
 ## 0.2.0 - 2026-08-17
 

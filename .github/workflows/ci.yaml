@@ -122,6 +122,16 @@ jobs:
             echo "volumesnapshots RBAC rendered with snapshots disabled" >&2; exit 1
           fi
           grep -A1 'QUMULO_CSI_SNAPSHOTS_ENABLED' "${RUNNER_TEMP}/helm.yaml" | grep -q '"false"'
+          grep -A1 'QUMULO_CSI_RESTORE_TIMEOUT' "${RUNNER_TEMP}/helm-snapshots.yaml" | grep -q '"2h"'
+          if grep -q 'QUMULO_CSI_RESTORE_TIMEOUT' "${RUNNER_TEMP}/helm.yaml"; then
+            echo "QUMULO_CSI_RESTORE_TIMEOUT rendered with snapshots disabled" >&2; exit 1
+          fi
+          # snapshots.enabled without csi.enabled must fail, not render empty.
+          if helm template ci deploy/helm/cosi-driver-qumulo \
+              --set csi.snapshots.enabled=true \
+              --set qumulo.endpoint=qumulo.example.com > /dev/null 2>&1; then
+            echo "chart accepted csi.snapshots.enabled=true with csi.enabled=false" >&2; exit 1
+          fi
           # Schema must reject a non-boolean snapshots.enabled.
           if helm template ci deploy/helm/cosi-driver-qumulo \
               --set csi.enabled=true \
