@@ -246,7 +246,7 @@ func TestValidateTargetPathRejectsSymlinkedRootAndUncleanPath(t *testing.T) {
 	}
 }
 
-func TestPrivateStateDirectoryRejectsUnsafeExistingPath(t *testing.T) {
+func TestPrivateStateDirectorySecuresExistingTmpfs(t *testing.T) {
 	root := secureTempDir(t)
 	state := filepath.Join(root, "state")
 	if err := ensurePrivateStateDirectory(state); err != nil {
@@ -255,10 +255,38 @@ func TestPrivateStateDirectoryRejectsUnsafeExistingPath(t *testing.T) {
 	if info, err := os.Stat(state); err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatalf("new state directory: %v %v", info, err)
 	}
-	if err := os.Chmod(state, 0o775); err != nil {
+	if err := os.Chmod(state, 0o1777|os.ModeSticky); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensurePrivateStateDirectory(state); err == nil {
-		t.Fatal("unsafe state directory accepted")
+	if err := ensurePrivateStateDirectory(state); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(state); err != nil || info.Mode()&(os.ModePerm|os.ModeSticky|os.ModeSetgid|os.ModeSetuid) != 0o700 {
+		t.Fatalf("state directory not secured: %v %v", info, err)
+	}
+}
+
+func TestRequestedMountOptionKernelForms(t *testing.T) {
+	tests := []struct {
+		flag, actual string
+		valid        bool
+	}{
+		{"exec", "", true}, {"exec", "noexec", false}, {"noexec", "noexec", true}, {"noexec", "", false},
+		{"atime", "relatime", true}, {"atime", "noatime", false}, {"noatime", "noatime", true}, {"nodiratime", "nodiratime", true},
+		{"async", "", true}, {"async", "sync", false}, {"sync", "sync", true}, {"sync", "", false},
+		{"nodev", "nodev", true}, {"nosuid", "nosuid", true}, {"hard", "hard", true}, {"noserverino", "noserverino", true},
+		{"actimeo=30", "acregmin=30,acregmax=30,acdirmin=30,acdirmax=30", true}, {"actimeo=30", "acregmin=30,acregmax=30,acdirmin=30,acdirmax=31", false}, {"actimeo=30", "actimeo=30", true},
+		{"lookupcache=positive", "lookupcache=pos", true}, {"lookupcache=all", "lookupcache=all", true}, {"lookupcache=all", "", true}, {"lookupcache=all", "lookupcache=none", false}, {"lookupcache=none", "lookupcache=none", true},
+		{"rsize=1048576", "rsize=524288", true}, {"rsize=1048576", "rsize=2097152", false}, {"wsize=1048576", "wsize=524288", true}, {"wsize=1048576", "wsize=0", false},
+		{"timeo=600", "timeo=600", true}, {"retrans=2", "retrans=2", true}, {"uid=1000", "uid=1000", true}, {"gid=1000", "gid=1000", true},
+		{"file_mode=0644", "file_mode=0644", true}, {"dir_mode=0755", "dir_mode=0755", true}, {"cache=strict", "cache=strict", true}, {"cache=loose", "cache=loose", true}, {"cache=none", "cache=none", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.flag+"/"+tt.actual, func(t *testing.T) {
+			err := validateRequestedMountOptions(mountRecord{FSType: "nfs4", Options: strings.Split(tt.actual, ",")}, []string{tt.flag}, false)
+			if (err == nil) != tt.valid {
+				t.Fatalf("error %v, want valid=%v", err, tt.valid)
+			}
+		})
 	}
 }

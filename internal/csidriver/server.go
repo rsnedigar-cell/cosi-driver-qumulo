@@ -33,10 +33,10 @@ func ListenAndServe(ctx context.Context, d *Driver) error {
 		if err := os.MkdirAll(filepath.Dir(endpoint), 0o750); err != nil {
 			return fmt.Errorf("create CSI socket directory: %w", err)
 		}
-		if err := validatePublishStateBase(filepath.Join(filepath.Dir(endpoint), publishStateDirectoryName)); err != nil {
-			return err
-		}
 		if d.nodeEnabled() {
+			if err := validatePublishStateBase(filepath.Join(filepath.Dir(endpoint), publishStateDirectoryName)); err != nil {
+				return err
+			}
 			if _, err := ensurePublishStateDirectory(d.cfg); err != nil {
 				return err
 			}

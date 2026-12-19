@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
@@ -326,5 +328,204 @@ func TestEnsureOwnedDirectoryRejectsExistingUnclaimedPath(t *testing.T) {
 	}
 	if createCalls != 1 {
 		t.Fatalf("expected exclusive create, got %d calls", createCalls)
+	}
+}
+
+func TestDeletionRejectsUnusableETags(t *testing.T) {
+	for _, proto := range []protocol{protocolNFS, protocolSMB} {
+		for _, operation := range []string{"claim", "delete"} {
+			for _, tag := range []string{"", "W/\"weak\""} {
+				t.Run(string(proto)+"/"+operation+"/"+tag, func(t *testing.T) {
+					h := volumeHandle{Protocol: proto, ResourceID: "1", ResourceName: "claim", FSPath: "/volumes/claim", DirectoryID: "dir", SpecFingerprint: testSpecFingerprint}
+					mutations := 0
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method != http.MethodGet {
+							mutations++
+							t.Errorf("unexpected mutation %s", r.Method)
+							return
+						}
+						if tag != "" {
+							w.Header().Set("ETag", tag)
+						}
+						if proto == protocolNFS {
+							json.NewEncoder(w).Encode(qumulo.NFSExport{ID: h.ResourceID, ExportPath: h.ResourceName, FSPath: h.FSPath, Description: managedDescriptionForHandle(h)})
+						} else {
+							json.NewEncoder(w).Encode(qumulo.SMBShare{ID: h.ResourceID, ShareName: h.ResourceName, FSPath: h.FSPath, Description: managedDescriptionForHandle(h)})
+						}
+					}))
+					defer srv.Close()
+					conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: srv.URL, Credentials: qumulo.Credentials{Token: "test"}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					b := &qumuloBackend{conn: conn}
+					if operation == "claim" {
+						err = b.PrepareVolumeDeletion(context.Background(), h)
+					} else {
+						err = b.DeleteVolumeResource(context.Background(), h, false)
+					}
+					if !errors.Is(err, qumulo.ErrConditionalWriteUnavailable) || mutations != 0 {
+						t.Fatalf("error=%v mutations=%d", err, mutations)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPendingDirectoryCleanupAndIdentity(t *testing.T) {
+	var id = "original"
+	var deletes int
+	var claimed bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v2/nfs/exports/":
+			if claimed {
+				json.NewEncoder(w).Encode([]qumulo.NFSExport{{FSPath: "/volumes/claim", ExportPath: "/unrelated"}})
+			} else {
+				json.NewEncoder(w).Encode([]qumulo.NFSExport{})
+			}
+		case r.URL.Path == "/v2/smb/shares/":
+			json.NewEncoder(w).Encode([]qumulo.SMBShare{})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/info/attributes"):
+			json.NewEncoder(w).Encode(qumulo.FileAttributes{ID: id})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/files/original":
+			deletes++
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: srv.URL, Credentials: qumulo.Credentials{Token: "test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &qumuloBackend{conn: conn}
+	opts := volumeOptions{Protocol: protocolNFS, RequestName: "claim", ResourceName: "claim", FSPath: "/volumes/claim", NFSExportPath: "/exports/claim"}
+	if _, err := b.EnsurePendingDirectory(context.Background(), opts.FSPath, "original"); err != nil {
+		t.Fatal(err)
+	}
+	id = "replacement"
+	if _, err := b.EnsurePendingDirectory(context.Background(), opts.FSPath, "original"); !errors.Is(err, errVolumeConflict) {
+		t.Fatalf("replacement accepted: %v", err)
+	}
+	claimed = true
+	if removed, err := b.CleanupUnclaimedDirectory(context.Background(), opts, "original"); err == nil || removed || deletes != 0 {
+		t.Fatalf("claimed directory cleanup: removed=%v err=%v deletes=%d", removed, err, deletes)
+	}
+	claimed = false
+	if removed, err := b.CleanupUnclaimedDirectory(context.Background(), opts, "original"); err != nil || !removed || deletes != 1 {
+		t.Fatalf("cleanup: removed=%v err=%v deletes=%d", removed, err, deletes)
+	}
+}
+
+type lifecycleBackend struct{ *qumuloBackend }
+
+func (b lifecycleBackend) EnsureVersion(context.Context, string) (string, error) {
+	return "7.11.0", nil
+}
+func (b lifecycleBackend) SetDirectoryMode(_ context.Context, p, id, mode string) (*qumulo.FileAttributes, error) {
+	return &qumulo.FileAttributes{ID: id, Path: p, Mode: mode}, nil
+}
+func (b lifecycleBackend) ValidateVolume(context.Context, volumeHandle) error { return nil }
+
+func TestCreateClaimFailureRetryWithQumuloBackend(t *testing.T) {
+	for _, proto := range []string{"nfs", "smb"} {
+		for _, failDelete := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deleteFails=%v", proto, failDelete), func(t *testing.T) {
+				directoryID := ""
+				creates := 0
+				claims := 0
+				deletes := 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/v2/nfs/exports/":
+						json.NewEncoder(w).Encode([]qumulo.NFSExport{})
+					case r.Method == http.MethodGet && r.URL.Path == "/v2/smb/shares/":
+						json.NewEncoder(w).Encode([]qumulo.SMBShare{})
+					case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v2/nfs/exports/"):
+						http.NotFound(w, r)
+					case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v2/smb/shares/"):
+						http.NotFound(w, r)
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/info/attributes"):
+						if strings.Contains(r.URL.Path, "/claim-") {
+							if directoryID == "" {
+								http.NotFound(w, r)
+								return
+							}
+							json.NewEncoder(w).Encode(qumulo.FileAttributes{ID: directoryID, Type: "FS_FILE_TYPE_DIRECTORY"})
+							return
+						}
+						json.NewEncoder(w).Encode(qumulo.FileAttributes{ID: "parent", Type: "FS_FILE_TYPE_DIRECTORY"})
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/entries/"):
+						if directoryID != "" {
+							w.WriteHeader(http.StatusConflict)
+							return
+						}
+						creates++
+						directoryID = fmt.Sprintf("dir-%d", creates)
+						json.NewEncoder(w).Encode(qumulo.FileAttributes{ID: directoryID})
+					case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/files/dir-"):
+						deletes++
+						if failDelete {
+							http.Error(w, "busy", http.StatusInternalServerError)
+							return
+						}
+						directoryID = ""
+					case r.Method == http.MethodPost && (r.URL.Path == "/v2/nfs/exports/" || r.URL.Path == "/v2/smb/shares/"):
+						claims++
+						if claims == 1 {
+							http.Error(w, "transient", http.StatusInternalServerError)
+							return
+						}
+						if proto == "nfs" {
+							var req qumulo.NFSExportRequest
+							json.NewDecoder(r.Body).Decode(&req)
+							json.NewEncoder(w).Encode(qumulo.NFSExport{ID: "export", ExportPath: req.ExportPath, FSPath: req.FSPath})
+						} else {
+							var req qumulo.SMBShareRequest
+							json.NewDecoder(r.Body).Decode(&req)
+							json.NewEncoder(w).Encode(qumulo.SMBShare{ID: "share", ShareName: req.ShareName, FSPath: req.FSPath})
+						}
+					default:
+						t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+				conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: srv.URL, Credentials: qumulo.Credentials{Token: "test"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg := Config{Name: DefaultDriverName, Mode: "controller", Endpoint: "q.example", DataServer: "q.example", RESTPort: "8000", BasePath: "/volumes", HandleKey: testHandleKey}
+				d := New(cfg, nil)
+				d.connector = storageBackendConnector{backend: lifecycleBackend{&qumuloBackend{conn: conn}}}
+				params := map[string]string{"protocol": proto, "allowedNetworks": "10.0.0.0/8", "quotaEnabled": "false"}
+				if proto == "smb" {
+					params["smbTrusteeAuthID"] = "42"
+				}
+				req := &csi.CreateVolumeRequest{Name: "claim", Parameters: params, VolumeCapabilities: []*csi.VolumeCapability{mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)}}
+				if _, err := d.CreateVolume(context.Background(), req); err == nil {
+					t.Fatal("expected failed claim")
+				}
+				if deletes != 1 {
+					t.Fatalf("deletes=%d", deletes)
+				}
+				if _, err := d.CreateVolume(context.Background(), req); err != nil {
+					t.Fatalf("retry: %v", err)
+				}
+				want := 2
+				if failDelete {
+					want = 1
+				}
+				if creates != want || claims != 2 {
+					t.Fatalf("creates=%d claims=%d", creates, claims)
+				}
+			})
+		}
 	}
 }
