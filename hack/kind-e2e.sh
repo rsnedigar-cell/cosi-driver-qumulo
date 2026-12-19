@@ -38,6 +38,29 @@ trap 'rm -rf "$TMP"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+# patch_e2e_render IN OUT APP_NAMESPACE REST_PORT S3_PORT ENDPOINT
+# Render hack/e2e with endpoint, string ports and the app namespace
+# substituted. kubectl kustomize strips the quotes around the port
+# placeholders in bucketclass.yaml, so the ports MUST be substituted
+# together with their quotes: a bare 8000/9000 becomes a YAML integer
+# and the API rejects it (parameters.s3Port must be of type string).
+# A post-process pass quotes any bare numeric restPort/s3Port value as
+# a safeguard. The namespace override also renames the Namespace
+# object's own name (anchored to the unique "name: e2e-app" line), not
+# just namespace: fields — other name: fields (claim/access/classes)
+# are never e2e-app, so they are untouched.
+patch_e2e_render() {
+  sed -e "s#__QUMULO_E2E_ENDPOINT__#\"${6}\"#" \
+      -e "s#__QUMULO_E2E_REST_PORT__#\"${4}\"#" \
+      -e "s#__QUMULO_E2E_S3_PORT__#\"${5}\"#" \
+      -e "s#namespace: e2e-app#namespace: ${3}#g" \
+      -e "s#^  name: e2e-app\$#  name: ${3}#" \
+      "$1" > "$2"
+  sed -i.bak -e 's#^\(  restPort: \)\([0-9][0-9]*\)$#\1"\2"#' \
+             -e 's#^\(  s3Port: \)\([0-9][0-9]*\)$#\1"\2"#' "$2"
+  rm -f "$2.bak"
+}
+
 command -v helm >/dev/null || fail "helm not found"
 command -v kubectl >/dev/null || fail "kubectl not found"
 command -v go >/dev/null || fail "go not found"
@@ -133,6 +156,26 @@ grep -q 'name: e2e-claim' "$TMP/e2e.yaml" || fail "e2e render missing e2e-claim"
 grep -q 'name: e2e-access' "$TMP/e2e.yaml" || fail "e2e render missing e2e-access"
 grep -q 'namespace: e2e-app' "$TMP/e2e.yaml" || fail "e2e render missing e2e-app namespace"
 grep -q '__QUMULO_E2E_ENDPOINT__' "$TMP/e2e.yaml" || fail "e2e bucketclass missing endpoint placeholder"
+# Simulate the cluster-mode substitution (quoted ports, namespace
+# rename): ports must render as YAML strings, never bare integers,
+# and KIND_E2E_APP_NAMESPACE must rename the Namespace object too.
+patch_e2e_render "$TMP/e2e.yaml" "$TMP/e2e-patched-preflight.yaml" \
+  e2e-app-override-test 8000 9000 qumulo.example.com
+grep -q 'restPort: "8000"' "$TMP/e2e-patched-preflight.yaml" \
+  || fail "e2e render must have restPort as a quoted string after substitution"
+grep -q 's3Port: "9000"' "$TMP/e2e-patched-preflight.yaml" \
+  || fail "e2e render must have s3Port as a quoted string after substitution"
+if grep -Eq '^  (restPort|s3Port): [0-9]+$' "$TMP/e2e-patched-preflight.yaml"; then
+  fail "e2e render has a bare numeric port (must be a string)"
+fi
+grep -q '^  name: e2e-app-override-test$' "$TMP/e2e-patched-preflight.yaml" \
+  || fail "namespace override must rename the Namespace object's name"
+grep -q 'namespace: e2e-app-override-test' "$TMP/e2e-patched-preflight.yaml" \
+  || fail "namespace override must rewrite namespace: fields"
+grep -q 'name: e2e-claim' "$TMP/e2e-patched-preflight.yaml" \
+  || fail "namespace override must not touch the BucketClaim name"
+grep -q 'name: e2e-access' "$TMP/e2e-patched-preflight.yaml" \
+  || fail "namespace override must not touch the BucketAccess name"
 
 echo "== preflight: unit contract tests =="
 go test ./test/e2e
@@ -252,28 +295,27 @@ echo "== cluster: e2e classes + claim =="
 kubectl kustomize hack/e2e > "$TMP/e2e-render.yaml"
 # Substitute endpoint/ports; class TLS must match the driver level or the
 # driver rejects the class (EnforceDriverBinding).
-sed -e "s#__QUMULO_E2E_ENDPOINT__#${QUMULO_ENDPOINT}#" \
-    -e "s#__QUMULO_E2E_REST_PORT__#${REST_PORT_E2E}#" \
-    -e "s#__QUMULO_E2E_S3_PORT__#${S3_PORT_E2E}#" \
-    -e "s#namespace: e2e-app#namespace: ${APP_NS}#g" \
-    "$TMP/e2e-render.yaml" > "$TMP/e2e-patched.yaml"
+patch_e2e_render "$TMP/e2e-render.yaml" "$TMP/e2e-patched.yaml" \
+  "$APP_NS" "$REST_PORT_E2E" "$S3_PORT_E2E" "$QUMULO_ENDPOINT"
 if [ "$INSECURE_E2E" = "true" ]; then
   sed -i.bak 's#insecureSkipTLSVerify: "false"#insecureSkipTLSVerify: "true"#' "$TMP/e2e-patched.yaml"
   rm -f "$TMP/e2e-patched.yaml.bak"
 fi
 kubectl apply -f "$TMP/e2e-patched.yaml"
-kubectl -n "$APP_NS" wait --for=condition=Ready "bucketclaim/$CLAIM" --timeout=180s \
-  || { dump_diag; fail "BucketClaim/$CLAIM never became Ready"; }
-# BucketAccess Granted condition poll (sidecar sets Granted/Revoked types).
+# COSI v1alpha1 has no status conditions: readiness is the boolean
+# .status.bucketReady / .status.accessGranted fields.
+kubectl -n "$APP_NS" wait --for=jsonpath='{.status.bucketReady}'=true "bucketclaim/$CLAIM" --timeout=180s \
+  || { dump_diag; fail "BucketClaim/$CLAIM never became Ready (.status.bucketReady never true)"; }
+# BucketAccess granted poll on .status.accessGranted (string "true").
 deadline=$(( $(date +%s) + 180 ))
 granted=""
 while [ "$(date +%s)" -lt "$deadline" ]; do
   granted=$(kubectl -n "$APP_NS" get bucketaccess "$ACCESS" \
-    -o jsonpath='{.status.conditions[?(@.type=="Granted")].status}' 2>/dev/null || true)
-  [ "$granted" = "True" ] && break
+    -o jsonpath='{.status.accessGranted}' 2>/dev/null || true)
+  [ "$granted" = "true" ] && break
   sleep 3
 done
-[ "$granted" = "True" ] || { dump_diag; fail "BucketAccess/$ACCESS never became Granted (last=$granted)"; }
+[ "$granted" = "true" ] || { dump_diag; fail "BucketAccess/$ACCESS never became granted (.status.accessGranted last=$granted)"; }
 
 echo "== cluster: verify BucketInfo Secret via test/e2e contract =="
 assert_exists secret "$APP_SECRET" "$APP_NS"

@@ -33,6 +33,13 @@
   `deploy/kustomize/deployment.yaml`. A mounted `ca.crt` is auto-detected,
   so token-only Secrets (no `ca.crt`) now start under the stock overlay;
   set `QUMULO_CA_FILE` explicitly only for a CA outside the Secret.
+- **Strict boolean env validation:** a malformed value for a boolean
+  driver switch (e.g. `QUMULO_INSECURE_SKIP_TLS_VERIFY=yes`) previously
+  read as `false`; the COSI driver now stops at startup with exit 2.
+  Use `true` or `false` for `QUMULO_INSECURE_SKIP_TLS_VERIFY`,
+  `QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES`,
+  `QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP`, and
+  `QUMULO_ENABLE_GRPC_REFLECTION`.
 
 ### Added
 
@@ -53,11 +60,27 @@
   deletion, and verifies real revoke/delete teardown (never
   force-finalizes). `--preflight` now also asserts the Helm opt-in wiring,
   the single-replica render guard, and the e2e manifest names.
+- **COSI durable create intent and failed-create rollback** (documented
+  in [docs/install.md](docs/install.md#recovering-an-interrupted-cosi-bucket-create)):
+  an empty intent directory under
+  `<basePath>/.qumulo-cosi-create-intents/` records an in-progress bucket
+  create so a restart can resume it for the exact same bucket and spec;
+  it is normally cleaned up automatically and is safe to leave if stale.
+  A create whose ownership marker cannot be made durable is rolled back
+  (unregister, then delete the still-empty root by file ID). Also
+  documented: the CSI residual where an empty volume directory left by a
+  lost mkdir response or a restart after failed cleanup must be removed
+  manually before a retry can provision the same name.
 
 ### Changed
 
 - Credential key aliases (`bearer`, `ca.pem`, `user`, `accessToken`) now
   apply identically to mounted files and API-read Secrets.
+- `hack/kind-e2e.sh --cluster` now waits on COSI v1alpha1's
+  `.status.bucketReady` / `.status.accessGranted` (there are no status
+  conditions), renames the Namespace object for
+  `KIND_E2E_APP_NAMESPACE` overrides, and substitutes the e2e ports as
+  quoted strings so `restPort`/`s3Port` are never applied as integers.
 
 ## 0.2.0 - 2026-08-17
 
