@@ -14,7 +14,6 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
@@ -39,6 +38,14 @@ type Driver struct {
 	targetMu  sync.Mutex
 	targets   map[string]*nodeTargetLock
 	metrics   *csiMetrics
+
+	restoreMu sync.Mutex
+	restores  map[string]*restoreJob
+	// snapshotDeletePoll and snapshotDeleteWait bound how long DeleteSnapshot
+	// waits for an accepted (202) deletion to finish before asking the CO to
+	// retry. They are fields so tests can shorten them.
+	snapshotDeletePoll time.Duration
+	snapshotDeleteWait time.Duration
 }
 
 type createNameLock struct {
@@ -68,6 +75,10 @@ func New(cfg Config, log *slog.Logger) *Driver {
 		pending:   map[string]string{},
 		targets:   map[string]*nodeTargetLock{},
 		metrics:   metrics,
+		restores:  map[string]*restoreJob{},
+
+		snapshotDeletePoll: 500 * time.Millisecond,
+		snapshotDeleteWait: 15 * time.Second,
 	}
 }
 
@@ -115,6 +126,9 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		if snapSrc == nil || strings.TrimSpace(snapSrc.GetSnapshotId()) == "" {
 			return nil, status.Error(codes.InvalidArgument, "volume cloning is not supported; snapshot sources are required")
 		}
+		if !d.cfg.SnapshotsEnabled {
+			return nil, status.Error(codes.InvalidArgument, "snapshot restore is disabled in this driver (QUMULO_CSI_SNAPSHOTS_ENABLED=false)")
+		}
 		decoded, err := decodeSnapshotHandle(snapSrc.GetSnapshotId(), d.cfg)
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -124,6 +138,12 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	opts, err := parseVolumeOptions(d.cfg, req.GetName(), req.GetParameters())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if sourceSnap != nil {
+		// Bind the canonical source identity into the immutable specification
+		// before any lookup or mutation: a retry naming a different snapshot,
+		// or no snapshot, now conflicts with the existing claim.
+		opts.ContentSource = sourceSnap.sourceSpec()
 	}
 	unlockPath := d.lockCreateName("path\x00" + opts.FSPath)
 	defer unlockPath()
@@ -146,25 +166,6 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if _, err := backend.EnsureVersion(ctx, d.cfg.VersionFloor); err != nil {
 		return nil, toGRPCError(err)
 	}
-	if sourceSnap != nil {
-		if err := backend.EnsureSnapshotFeature(ctx); err != nil {
-			return nil, toGRPCError(err)
-		}
-		live, err := backend.GetSnapshot(ctx, sourceSnap.SnapshotID)
-		if err != nil {
-			return nil, toGRPCError(err)
-		}
-		if live == nil || live.IDString() != sourceSnap.SnapshotID || live.SourceFileID != sourceSnap.SourceDirectory {
-			return nil, status.Error(codes.FailedPrecondition, "snapshot identity does not match the live Qumulo snapshot")
-		}
-		attrs, err := backend.FileAttributes(ctx, sourceSnap.SourceFSPath)
-		if err != nil {
-			return nil, toGRPCError(err)
-		}
-		if attrs == nil || attrs.ID != sourceSnap.SourceDirectory {
-			return nil, status.Error(codes.FailedPrecondition, "snapshot source directory identity changed")
-		}
-	}
 	if err := backend.CheckVolume(ctx, &opts); err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -174,6 +175,25 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	// that claim would let an incompatible request racing during an HA leader
 	// handoff chmod the eventual winner's directory.
 	claimed := opts.OriginalDirectoryID != ""
+	if sourceSnap == nil && opts.RestorePending {
+		return nil, status.Error(codes.AlreadyExists, "volume name is claimed by an unfinished snapshot restore")
+	}
+	// A claim for this exact source that is no longer pending was verified
+	// and published by an earlier attempt: return it without reading the
+	// (possibly since deleted) snapshot and without copying again.
+	restoreDone := sourceSnap != nil && claimed && !opts.RestorePending
+	var sourceErr error
+	if sourceSnap != nil && !restoreDone {
+		sourceErr = d.verifyRestoreSource(ctx, backend, *sourceSnap, opts)
+		if sourceErr != nil && (!claimed || !isPermanentRestoreError(sourceErr)) {
+			// Either nothing has been mutated for this request yet, or the
+			// failure may be transient: keep any staging for a later retry.
+			return nil, toGRPCError(sourceErr)
+		}
+		if !claimed {
+			opts.RestorePending = true
+		}
+	}
 	var attrs *qumulo.FileAttributes
 	if !claimed {
 		d.createMu.Lock()
@@ -284,21 +304,17 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		SMBEncrypted:    opts.SMBRequireEncryption,
 		BoundDirectory:  true,
 	}
+	if sourceSnap != nil && !restoreDone {
+		if err := d.restoreIntoClaim(ctx, backend, handle, opts, *sourceSnap, capacity, sourceErr); err != nil {
+			return nil, err
+		}
+	}
 	// Revalidate immediately before returning so a concurrent HA replica that
 	// has durably claimed deletion cannot leave CreateVolume reporting a stale
-	// export/share as successfully provisioned.
+	// export/share as successfully provisioned. For a restore this also
+	// proves the claim was published (no longer pending).
 	if err := backend.ValidateVolume(ctx, handle); err != nil {
 		return nil, toGRPCError(err)
-	}
-	if sourceSnap != nil {
-		if err := backend.CopySnapshotTree(ctx, sourceSnap.SourceFSPath, sourceSnap.SourceDirectory, sourceSnap.SnapshotID, opts.FSPath); err != nil {
-			d.cleanupFailedRestore(ctx, backend, handle)
-			return nil, toGRPCError(err)
-		}
-		if err := backend.ValidateVolume(ctx, handle); err != nil {
-			d.cleanupFailedRestore(ctx, backend, handle)
-			return nil, toGRPCError(err)
-		}
 	}
 	volumeID, err := handle.encode(d.cfg.HandleKey)
 	if err != nil {
@@ -315,20 +331,6 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		}}
 	}
 	return &csi.CreateVolumeResponse{Volume: vol}, nil
-}
-
-func (d *Driver) cleanupFailedRestore(ctx context.Context, backend storageBackend, handle volumeHandle) {
-	if err := backend.PrepareVolumeDeletion(ctx, handle); err != nil {
-		d.log.Warn("restore cleanup could not claim deletion", "path", handle.FSPath, "err", err)
-		_ = backend.DeleteVolumeResource(ctx, handle, false)
-		return
-	}
-	if err := backend.TreeDelete(ctx, handle.DirectoryID); err != nil {
-		d.log.Warn("restore cleanup tree-delete failed", "path", handle.FSPath, "err", err)
-	}
-	if err := backend.DeleteVolumeResource(ctx, handle, true); err != nil {
-		d.log.Warn("restore cleanup resource delete failed", "path", handle.FSPath, "err", err)
-	}
 }
 
 func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
@@ -379,15 +381,27 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	if attrs.ID != h.DirectoryID {
 		return nil, status.Error(codes.FailedPrecondition, "volume path now refers to a different filesystem object; refusing data deletion")
 	}
-	hasSnaps, err := backend.HasDriverSnapshots(ctx, h.DirectoryID)
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	if hasSnaps {
-		return nil, toGRPCError(fmt.Errorf("%w", errSnapshotsPresent))
+	// With snapshots disabled the driver never calls snapshot APIs, so
+	// ordinary deletion does not depend on snapshot privileges. (Snapshots
+	// taken while the feature was enabled must be deleted first; see
+	// docs/csi.md.)
+	if d.cfg.SnapshotsEnabled {
+		if err := d.refuseIfSnapshotsExist(ctx, backend, h.DirectoryID); err != nil {
+			return nil, err
+		}
 	}
 	if err := backend.PrepareVolumeDeletion(ctx, h); err != nil {
 		return nil, toGRPCError(err)
+	}
+	if d.cfg.SnapshotsEnabled {
+		// Recheck under the durable deletion claim: a CreateSnapshot that
+		// validated the volume before the claim may have committed since.
+		// The claim is kept; the PV is being deleted and CreateSnapshot
+		// refuses claimed volumes, so the retry proceeds once the
+		// VolumeSnapshots are gone.
+		if err := d.refuseIfSnapshotsExist(ctx, backend, h.DirectoryID); err != nil {
+			return nil, err
+		}
 	}
 	if err := backend.TreeDelete(ctx, attrs.ID); err != nil {
 		return nil, toGRPCError(err)
@@ -437,11 +451,17 @@ func (d *Driver) ValidateVolumeCapabilities(ctx context.Context, req *csi.Valida
 }
 
 func (d *Driver) ControllerGetCapabilities(context.Context, *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
-	return &csi.ControllerGetCapabilitiesResponse{Capabilities: []*csi.ControllerServiceCapability{
+	caps := []*csi.ControllerServiceCapability{
 		controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME),
 		controllerCapability(csi.ControllerServiceCapability_RPC_EXPAND_VOLUME),
-		controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT),
-	}}, nil
+	}
+	if d.cfg.SnapshotsEnabled {
+		caps = append(caps,
+			controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT),
+			controllerCapability(csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS),
+		)
+	}
+	return &csi.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
 }
 
 func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
@@ -485,104 +505,6 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 		return nil, status.Errorf(codes.OutOfRange, "current volume capacity %d exceeds requested limit %d", capacity, limit)
 	}
 	return &csi.ControllerExpandVolumeResponse{CapacityBytes: capacity, NodeExpansionRequired: false}, nil
-}
-
-func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
-	if !d.controllerEnabled() {
-		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
-	}
-	if strings.TrimSpace(req.GetName()) == "" {
-		return nil, status.Error(codes.InvalidArgument, "snapshot name is required")
-	}
-	if strings.TrimSpace(req.GetSourceVolumeId()) == "" {
-		return nil, status.Error(codes.InvalidArgument, "source volume ID is required")
-	}
-	unlock := d.lockCreateName("snapshot\x00" + req.GetName())
-	defer unlock()
-	h, err := decodeVolumeHandle(req.GetSourceVolumeId(), d.cfg)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	backend, err := d.connector.Connect(ctx, h.Endpoint, h.RESTPort, req.GetSecrets())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	if err := backend.EnsureSnapshotFeature(ctx); err != nil {
-		return nil, toGRPCError(err)
-	}
-	if err := backend.ValidateVolume(ctx, h); err != nil {
-		return nil, toGRPCError(err)
-	}
-	suffix := snapshotNameSuffix(req.GetName())
-	snap, err := backend.FindSnapshot(ctx, h.DirectoryID, suffix)
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	if snap == nil {
-		snap, err = backend.CreateSnapshot(ctx, h.DirectoryID, suffix)
-		if err != nil {
-			existing, findErr := backend.FindSnapshot(ctx, h.DirectoryID, suffix)
-			if findErr == nil && existing != nil {
-				snap = existing
-			} else {
-				return nil, toGRPCError(err)
-			}
-		}
-	}
-	if snap.SourceFileID != h.DirectoryID {
-		return nil, status.Error(codes.FailedPrecondition, "snapshot source directory does not match the volume")
-	}
-	encoded, err := snapshotHandle{
-		Endpoint:        h.Endpoint,
-		RESTPort:        h.RESTPort,
-		SnapshotID:      snap.IDString(),
-		SourceDirectory: h.DirectoryID,
-		SourceFSPath:    h.FSPath,
-		NameSuffix:      suffix,
-	}.encode(d.cfg.HandleKey)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return &csi.CreateSnapshotResponse{Snapshot: snapshotCSI(encoded, req.GetSourceVolumeId(), snap)}, nil
-}
-
-func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
-	if !d.controllerEnabled() {
-		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
-	}
-	if strings.TrimSpace(req.GetSnapshotId()) == "" {
-		return nil, status.Error(codes.InvalidArgument, "snapshot ID is required")
-	}
-	h, err := decodeSnapshotHandle(req.GetSnapshotId(), d.cfg)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	backend, err := d.connector.Connect(ctx, h.Endpoint, h.RESTPort, req.GetSecrets())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	if err := backend.DeleteSnapshot(ctx, h.SnapshotID); err != nil {
-		return nil, toGRPCError(err)
-	}
-	return &csi.DeleteSnapshotResponse{}, nil
-}
-
-func snapshotCSI(id, sourceVolumeID string, snap *qumulo.Snapshot) *csi.Snapshot {
-	out := &csi.Snapshot{
-		SnapshotId:     id,
-		SourceVolumeId: sourceVolumeID,
-		ReadyToUse:     true,
-		SizeBytes:      0,
-	}
-	if snap != nil && snap.Timestamp != "" {
-		if ts, err := time.Parse(time.RFC3339, snap.Timestamp); err == nil {
-			out.CreationTime = timestamppb.New(ts)
-		}
-	}
-	if out.CreationTime == nil {
-		out.CreationTime = timestamppb.Now()
-	}
-	return out
 }
 
 func volumeContextForHandle(h volumeHandle) map[string]string {
@@ -743,8 +665,17 @@ func toGRPCError(err error) error {
 	if errors.Is(err, errVolumeIdentityChanged) || errors.Is(err, errVolumeResourceMissing) || errors.Is(err, errSnapshotsPresent) {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
-	if errors.Is(err, errSnapshotsUnsupported) {
+	if errors.Is(err, errSnapshotsUnsupported) || errors.Is(err, errSnapshotIdentity) || errors.Is(err, errRestoreUnsupported) {
 		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	if errors.Is(err, errSnapshotNotFound) || errors.Is(err, errSnapshotDeleting) {
+		return status.Error(codes.NotFound, err.Error())
+	}
+	if errors.Is(err, errRestoreCapacity) {
+		return status.Error(codes.OutOfRange, err.Error())
+	}
+	if errors.Is(err, errRestoreIncomplete) {
+		return status.Error(codes.Aborted, err.Error())
 	}
 	if api, ok := qumulo.AsAPIError(err); ok {
 		switch {

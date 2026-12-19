@@ -61,14 +61,32 @@ type fakeBackend struct {
 
 	snapshots       []*qumulo.Snapshot
 	snapshotSeq     int
+	snapshotFeature error
+	snapshotListErr error
+	snapshotUsage   int64
+	// deleteSnapshotLeavesInDelete simulates Core accepting a deletion (202)
+	// while the snapshot is still visible with in_delete=true.
+	deleteSnapshotLeavesInDelete bool
+	deletedSnapshots             []string
+
+	// Restore state. restorePending mirrors the "; restore=pending" claim
+	// marker of the export/share description.
+	restoreMu       sync.Mutex
+	restorePending  bool
+	restoreCalls    int
+	restoreRequests []restoreRequest
+	restoreHook     func(context.Context, restoreRequest) error
 	copyErr         error
 	copiedSnapshot  string
 	copiedDest      string
-	snapshotFeature error
+	completeErr     error
+	completed       int
+	cleanupPrepared string
 }
 
 func (f *fakeBackend) EnsureVersion(context.Context, string) (string, error) { return "7.9.2", nil }
 func (f *fakeBackend) CheckVolume(_ context.Context, opts *volumeOptions) error {
+	opts.RestorePending = false
 	if f.checkErr != nil {
 		return f.checkErr
 	}
@@ -86,6 +104,7 @@ func (f *fakeBackend) CheckVolume(_ context.Context, opts *volumeOptions) error 
 		return fmt.Errorf("%w: directory identity changed", errVolumeConflict)
 	}
 	opts.OriginalDirectoryID = f.claimedID
+	opts.RestorePending = f.restorePending
 	if opts.QuotaEnabled && f.quota > 0 {
 		if f.quota < opts.RequestedCapacity || opts.CapacityLimit > 0 && f.quota > opts.CapacityLimit {
 			return fmt.Errorf("%w: existing capacity is outside the requested range", errVolumeConflict)
@@ -121,6 +140,7 @@ func (f *fakeBackend) EnsureNFS(_ context.Context, opts volumeOptions) (storageR
 	f.protocol = protocolNFS
 	f.spec, _ = volumeSpecFingerprint(opts)
 	f.claimedID = opts.OriginalDirectoryID
+	f.restorePending = opts.RestorePending
 	if f.resource.Name == "" {
 		f.resource = storageResource{ID: "nfs-1", Name: "/k8s/claim", Path: f.directory}
 	}
@@ -133,12 +153,21 @@ func (f *fakeBackend) EnsureSMB(_ context.Context, opts volumeOptions) (storageR
 	f.protocol = protocolSMB
 	f.spec, _ = volumeSpecFingerprint(opts)
 	f.claimedID = opts.OriginalDirectoryID
+	f.restorePending = opts.RestorePending
 	if f.resource.Name == "" {
 		f.resource = storageResource{ID: "smb-1", Name: "claim", Path: f.directory}
 	}
 	return f.resource, nil
 }
-func (f *fakeBackend) ValidateVolume(context.Context, volumeHandle) error { return f.validateErr }
+func (f *fakeBackend) ValidateVolume(context.Context, volumeHandle) error {
+	if f.validateErr != nil {
+		return f.validateErr
+	}
+	if f.restorePending {
+		return fmt.Errorf("%w: claim is an unpublished restore", errVolumeNotFound)
+	}
+	return nil
+}
 func (f *fakeBackend) PrepareVolumeDeletion(_ context.Context, h volumeHandle) error {
 	if f.prepareErr != nil {
 		return f.prepareErr
@@ -165,38 +194,52 @@ func (f *fakeBackend) EnsureSnapshotFeature(context.Context) error { return f.sn
 
 func (f *fakeBackend) CreateSnapshot(_ context.Context, directoryID, suffix string) (*qumulo.Snapshot, error) {
 	f.snapshotSeq++
+	snap := fakeSnapshot(f.snapshotSeq, directoryID, suffix)
+	f.snapshots = append(f.snapshots, snap)
+	return snap, nil
+}
+
+func fakeSnapshot(id int, directoryID, suffix string) *qumulo.Snapshot {
 	var snap qumulo.Snapshot
 	raw, _ := json.Marshal(map[string]any{
-		"id": f.snapshotSeq, "name": fmt.Sprintf("%d_%s", f.snapshotSeq, suffix),
+		"id": id, "name": fmt.Sprintf("%d_%s", id, suffix),
 		"timestamp": "2026-08-17T00:00:00Z", "source_file_id": directoryID,
 	})
 	_ = json.Unmarshal(raw, &snap)
-	f.snapshots = append(f.snapshots, &snap)
-	return &snap, nil
+	return &snap
 }
 
-func (f *fakeBackend) FindSnapshot(_ context.Context, directoryID, suffix string) (*qumulo.Snapshot, error) {
+func (f *fakeBackend) ListSnapshots(_ context.Context, directoryID string) ([]qumulo.Snapshot, error) {
+	if f.snapshotListErr != nil {
+		return nil, f.snapshotListErr
+	}
+	var out []qumulo.Snapshot
 	for _, snap := range f.snapshots {
-		if snap.SourceFileID == directoryID && snap.NameSuffix() == suffix && !snap.InDelete {
-			return snap, nil
+		if directoryID == "" || snap.SourceFileID == directoryID {
+			out = append(out, *snap)
 		}
 	}
-	return nil, nil
+	return out, nil
 }
 
 func (f *fakeBackend) GetSnapshot(_ context.Context, id string) (*qumulo.Snapshot, error) {
 	for _, snap := range f.snapshots {
 		if snap.IDString() == id {
-			return snap, nil
+			dup := *snap
+			return &dup, nil
 		}
 	}
-	return nil, errVolumeNotFound
+	return nil, &qumulo.APIError{StatusCode: 404, ErrorClass: qumulo.ErrClassRESTNotFound}
 }
 
 func (f *fakeBackend) DeleteSnapshot(_ context.Context, id string) error {
+	f.deletedSnapshots = append(f.deletedSnapshots, id)
 	kept := f.snapshots[:0]
 	for _, snap := range f.snapshots {
 		if snap.IDString() != id {
+			kept = append(kept, snap)
+		} else if f.deleteSnapshotLeavesInDelete {
+			snap.InDelete = true
 			kept = append(kept, snap)
 		}
 	}
@@ -205,6 +248,9 @@ func (f *fakeBackend) DeleteSnapshot(_ context.Context, id string) error {
 }
 
 func (f *fakeBackend) HasDriverSnapshots(_ context.Context, directoryID string) (bool, error) {
+	if f.snapshotListErr != nil {
+		return false, f.snapshotListErr
+	}
 	for _, snap := range f.snapshots {
 		if snap.SourceFileID == directoryID && strings.HasPrefix(snap.NameSuffix(), qumulo.SnapshotNamePrefix) {
 			return true, nil
@@ -213,12 +259,61 @@ func (f *fakeBackend) HasDriverSnapshots(_ context.Context, directoryID string) 
 	return false, nil
 }
 
-func (f *fakeBackend) CopySnapshotTree(_ context.Context, _, _, snapshotID, destPath string) error {
-	if f.copyErr != nil {
-		return f.copyErr
+func (f *fakeBackend) SnapshotUsage(context.Context, string, string) (int64, error) {
+	return f.snapshotUsage, nil
+}
+
+func (f *fakeBackend) RestoreSnapshot(ctx context.Context, req restoreRequest) error {
+	f.restoreMu.Lock()
+	f.restoreCalls++
+	f.restoreRequests = append(f.restoreRequests, req)
+	hook, copyErr := f.restoreHook, f.copyErr
+	f.restoreMu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, req); err != nil {
+			return err
+		}
 	}
-	f.copiedSnapshot = snapshotID
-	f.copiedDest = destPath
+	if copyErr != nil {
+		return copyErr
+	}
+	f.restoreMu.Lock()
+	f.copiedSnapshot, f.copiedDest = req.SnapshotID, req.DestinationPath
+	f.restoreMu.Unlock()
+	return nil
+}
+
+func (f *fakeBackend) restoreCallCount() int {
+	f.restoreMu.Lock()
+	defer f.restoreMu.Unlock()
+	return f.restoreCalls
+}
+
+func (f *fakeBackend) ValidateRestoreStaging(context.Context, volumeHandle) error {
+	if f.validateErr != nil {
+		return f.validateErr
+	}
+	if !f.restorePending {
+		return fmt.Errorf("%w: claim is not an unpublished restore", errVolumeNotFound)
+	}
+	return nil
+}
+
+func (f *fakeBackend) CompleteRestore(context.Context, volumeHandle) error {
+	if f.completeErr != nil {
+		return f.completeErr
+	}
+	f.restorePending = false
+	f.completed++
+	return nil
+}
+
+func (f *fakeBackend) PrepareRestoreCleanup(_ context.Context, h volumeHandle) error {
+	if !f.restorePending {
+		return fmt.Errorf("%w: refusing to clean up a published claim", errVolumeIdentityChanged)
+	}
+	f.cleanupPrepared = h.ResourceID
+	f.preparedRef = h.ResourceID
 	return nil
 }
 

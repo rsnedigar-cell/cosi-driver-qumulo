@@ -32,6 +32,8 @@ func main() {
 	flags.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "private node state directory")
 	flags.StringVar(&cfg.KubeletRoot, "kubelet-root", cfg.KubeletRoot, "host kubelet root directory")
 	flags.StringVar(&cfg.HandleKeyFile, "handle-key-file", cfg.HandleKeyFile, "shared CSI volume-handle signing key file")
+	flags.BoolVar(&cfg.SnapshotsEnabled, "snapshots-enabled", cfg.SnapshotsEnabled, "enable CSI snapshots and restore (controller only; env QUMULO_CSI_SNAPSHOTS_ENABLED)")
+	flags.DurationVar(&cfg.RestoreTimeout, "restore-timeout", cfg.RestoreTimeout, "upper bound for one background snapshot restore (env QUMULO_CSI_RESTORE_TIMEOUT)")
 	allowed := flags.String("allowed-networks", strings.Join(cfg.DefaultAllowedNetworks, ","), "default comma-separated NFS/SMB client networks")
 	verbosity := flags.Int("v", 0, "log verbosity (0=info, 1+=debug)")
 	_ = flags.Parse(os.Args[1:])
@@ -48,7 +50,7 @@ func main() {
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
-	log.Info("starting Qumulo CSI driver", "version", version, "mode", cfg.Mode, "name", cfg.Name)
+	log.Info("starting Qumulo CSI driver", "version", version, "mode", cfg.Mode, "name", cfg.Name, "snapshots", cfg.SnapshotsEnabled)
 
 	driver := csidriver.New(cfg, log)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
