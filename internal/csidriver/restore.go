@@ -27,8 +27,9 @@ import (
 //     per level and the depth is capped, so memory is O(depth × page size)
 //     instead of O(tree size).
 //   - Fail closed on incompleteness. A listing whose identity changes, whose
-//     cursor stalls, or whose entry count disagrees with child_count is an
-//     error, as is a copy-chunk continuation that changes source, fails to
+//     cursor stalls, that omits child_count, or whose entry count disagrees
+//     with child_count is an error, as is a copy-chunk continuation that
+//     changes source (file, snapshot, stream or source ETag), fails to
 //     progress, or leaves a destination whose size differs from the source.
 //   - Explicit fidelity. Regular files and directories are restored. Each
 //     file's mode (and owner/group when Core reports them) is applied after
@@ -45,6 +46,10 @@ import (
 //     recopied in full), so a retry converges on the same verified tree
 //     without ever deleting anything. Progress is not checkpointed: a retry
 //     after a controller restart recopies file contents.
+//   - Fenced writes. Every destination write (create, copy-chunk, attribute
+//     change) first passes restoreRequest.Gate, which the controller backs
+//     with the restore claim's ownership lease (restore_owner.go), so a job
+//     that no longer owns the claim stops writing.
 
 const (
 	restoreFileTypeFile      = "FS_FILE_TYPE_FILE"
@@ -61,6 +66,16 @@ type restoreRequest struct {
 	DestinationPath string
 	// CapacityLimit, when positive, bounds the logical bytes restored.
 	CapacityLimit int64
+	// Gate, when set, is consulted before every destination write; a
+	// non-nil result aborts the restore without further writes.
+	Gate func() error
+}
+
+// restoreAggregates are the /aggregates/ totals of a snapshot directory tree.
+// Each Has* flag reports whether Core returned the field.
+type restoreAggregates struct {
+	Capacity, Symlinks, Other          int64
+	HasCapacity, HasSymlinks, HasOther bool
 }
 
 type restoreLimits struct {
@@ -116,7 +131,6 @@ type copyChunkBody struct {
 // the owned destination tree.
 type restoreFS interface {
 	listPage(ctx context.Context, directoryID, snapshotID, after string, limit int) (restorePage, error)
-	usage(ctx context.Context, directoryID, snapshotID string) (int64, error)
 	createDirectory(ctx context.Context, parentID, name string) (restoreAttrs, error)
 	createFile(ctx context.Context, parentID, name string) (restoreAttrs, error)
 	lookup(ctx context.Context, fsPath string) (restoreAttrs, error)
@@ -132,8 +146,41 @@ type restoreFrame struct {
 	started, exhausted    bool
 	listed, skipped       int64
 	childCount            int64
-	hasChildCount         bool
 	subdirs               []restoreEntry
+}
+
+// fencedRestoreFS consults gate before every destination write.
+type fencedRestoreFS struct {
+	restoreFS
+	gate func() error
+}
+
+func (f fencedRestoreFS) createDirectory(ctx context.Context, parentID, name string) (restoreAttrs, error) {
+	if err := f.gate(); err != nil {
+		return restoreAttrs{}, err
+	}
+	return f.restoreFS.createDirectory(ctx, parentID, name)
+}
+
+func (f fencedRestoreFS) createFile(ctx context.Context, parentID, name string) (restoreAttrs, error) {
+	if err := f.gate(); err != nil {
+		return restoreAttrs{}, err
+	}
+	return f.restoreFS.createFile(ctx, parentID, name)
+}
+
+func (f fencedRestoreFS) copyChunk(ctx context.Context, destinationID string, body copyChunkBody) (copyChunkBody, error) {
+	if err := f.gate(); err != nil {
+		return copyChunkBody{}, err
+	}
+	return f.restoreFS.copyChunk(ctx, destinationID, body)
+}
+
+func (f fencedRestoreFS) setAttributes(ctx context.Context, fileID string, attrs map[string]string) error {
+	if err := f.gate(); err != nil {
+		return err
+	}
+	return f.restoreFS.setAttributes(ctx, fileID, attrs)
 }
 
 var restoreModePattern = regexp.MustCompile(`^0?[0-7]{3,4}$`)
@@ -188,9 +235,17 @@ func restoreSnapshotTree(ctx context.Context, fs restoreFS, req restoreRequest, 
 			if page.Next != "" && (page.Next == top.after || len(page.Entries) == 0) {
 				return fmt.Errorf("%w: directory listing cursor for %s did not advance", errRestoreIncomplete, top.srcID)
 			}
+			// child_count is what proves a listing complete: a page without
+			// it (or with a count that changes between pages of an immutable
+			// snapshot) cannot be verified.
+			if !page.HasChildCount || page.ChildCount < 0 {
+				return fmt.Errorf("%w: listing of %s did not report child_count", errRestoreIncomplete, top.srcID)
+			}
 			if !top.started {
 				top.started = true
-				top.childCount, top.hasChildCount = page.ChildCount, page.HasChildCount
+				top.childCount = page.ChildCount
+			} else if page.ChildCount != top.childCount {
+				return fmt.Errorf("%w: child_count of %s changed between pages (%d, then %d)", errRestoreIncomplete, top.srcID, top.childCount, page.ChildCount)
 			}
 			var files []restoreEntry
 			for _, entry := range page.Entries {
@@ -228,7 +283,7 @@ func restoreSnapshotTree(ctx context.Context, fs restoreFS, req restoreRequest, 
 			top.after = page.Next
 			if page.Next == "" {
 				top.exhausted = true
-				if top.hasChildCount && top.listed != top.childCount && top.listed+top.skipped != top.childCount {
+				if top.listed != top.childCount && top.listed+top.skipped != top.childCount {
 					return fmt.Errorf("%w: listed %d entries of %s but Core reports %d", errRestoreIncomplete, top.listed, top.srcID, top.childCount)
 				}
 			}
@@ -331,6 +386,14 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 	}
 	snapshot := json.RawMessage(req.SnapshotID)
 	offset := int64(0)
+	// Core's continuation may name the source stream and the source ETag
+	// (the response "can be used as request body for the remaining copy").
+	// They are bound from the first continuation, must stay identical in
+	// every later one, and are forwarded on every later request.
+	var (
+		streamID, sourceETag string
+		bound                bool
+	)
 	for calls := 0; offset < entry.Size; calls++ {
 		if calls >= lim.MaxChunkCalls {
 			return fmt.Errorf("%w: copy of %s did not finish within %d requests", errRestoreIncomplete, fsPath, lim.MaxChunkCalls)
@@ -340,6 +403,8 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 		resp, err := fs.copyChunk(ctx, attrs.ID, copyChunkBody{
 			SourceID:       entry.ID,
 			SourceSnapshot: snapshot,
+			SourceStreamID: streamID,
+			SourceETag:     sourceETag,
 			SourceOffset:   strconv.FormatInt(offset, 10),
 			TargetOffset:   strconv.FormatInt(offset, 10),
 			Length:         strconv.FormatInt(entry.Size-offset, 10),
@@ -351,9 +416,18 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 		if remaining == "" || remaining == "0" {
 			break // Core reports nothing left; the size check below verifies it.
 		}
-		if (resp.SourceID != "" && resp.SourceID != entry.ID) || resp.SourcePath != "" || resp.SourceStreamID != "" ||
+		if (resp.SourceID != "" && resp.SourceID != entry.ID) || resp.SourcePath != "" ||
 			(len(resp.SourceSnapshot) > 0 && strings.Trim(string(resp.SourceSnapshot), `" `) != req.SnapshotID) {
 			return fmt.Errorf("%w: copy continuation for %s changed its source", errRestoreIncomplete, fsPath)
+		}
+		stream, etag := resp.SourceStreamID, resp.SourceETag
+		if !validCopyValidator(stream) || !validCopyValidator(etag) {
+			return fmt.Errorf("%w: copy continuation for %s carries an unusable source stream or ETag", errRestoreIncomplete, fsPath)
+		}
+		if !bound {
+			streamID, sourceETag, bound = stream, etag, true
+		} else if stream != streamID || etag != sourceETag {
+			return fmt.Errorf("%w: copy continuation for %s changed its source stream or version", errRestoreIncomplete, fsPath)
 		}
 		next, errOffset := strconv.ParseInt(resp.SourceOffset, 10, 64)
 		target, errTarget := strconv.ParseInt(firstNonEmpty(strings.TrimSpace(resp.TargetOffset), resp.SourceOffset), 10, 64)
@@ -371,6 +445,20 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 		return fmt.Errorf("%w: %s has %d bytes after copy, snapshot has %d", errRestoreIncomplete, fsPath, final.Size, entry.Size)
 	}
 	return applyRestoreAttributes(ctx, fs, attrs.ID, fsPath, entry)
+}
+
+// validCopyValidator accepts an opaque source_stream_id or source_etag echoed
+// by Core: bounded, printable, and without surrounding whitespace.
+func validCopyValidator(v string) bool {
+	if len(v) > 512 || strings.TrimSpace(v) != v {
+		return false
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func applyRestoreAttributes(ctx context.Context, fs restoreFS, fileID, fsPath string, entry restoreEntry) error {
@@ -516,27 +604,34 @@ func afterToken(next string) (string, error) {
 	return after, nil
 }
 
-func (q *qumuloRestoreFS) usage(ctx context.Context, directoryID, snapshotID string) (int64, error) {
+// aggregates reads the snapshot-time aggregates of a directory tree. Only
+// the directory's own totals are requested (max-entries=0).
+func (q *qumuloRestoreFS) aggregates(ctx context.Context, directoryID, snapshotID string) (restoreAggregates, error) {
 	pth, err := restoreIDPath(directoryID, "/aggregates/")
 	if err != nil {
-		return 0, err
+		return restoreAggregates{}, err
 	}
 	var out struct {
-		TotalCapacity flexInt64 `json:"total_capacity"`
-		TotalData     flexInt64 `json:"total_data"`
+		TotalCapacity     flexInt64 `json:"total_capacity"`
+		TotalData         flexInt64 `json:"total_data"`
+		TotalSymlinks     flexInt64 `json:"total_symlinks"`
+		TotalOtherObjects flexInt64 `json:"total_other_objects"`
 	}
 	query := url.Values{"snapshot": {snapshotID}, "max-entries": {"0"}}
 	if _, err := q.conn.DoJSON(ctx, http.MethodGet, pth, query, nil, nil, &out); err != nil {
-		return 0, err
+		return restoreAggregates{}, err
+	}
+	agg := restoreAggregates{
+		Symlinks: out.TotalSymlinks.Value, HasSymlinks: out.TotalSymlinks.Set,
+		Other: out.TotalOtherObjects.Value, HasOther: out.TotalOtherObjects.Set,
 	}
 	switch {
 	case out.TotalCapacity.Set:
-		return out.TotalCapacity.Value, nil
+		agg.Capacity, agg.HasCapacity = out.TotalCapacity.Value, true
 	case out.TotalData.Set:
-		return out.TotalData.Value, nil
-	default:
-		return 0, fmt.Errorf("Qumulo returned no aggregate usage for snapshot %s", snapshotID)
+		agg.Capacity, agg.HasCapacity = out.TotalData.Value, true
 	}
+	return agg, nil
 }
 
 func (q *qumuloRestoreFS) createDirectory(ctx context.Context, parentID, name string) (restoreAttrs, error) {
@@ -624,6 +719,9 @@ func (q *qumuloRestoreFS) setAttributes(ctx context.Context, fileID string, attr
 // isPermanentRestoreError reports errors that a retry of the same request
 // cannot fix. Only these allow discarding a pending restore's staging.
 func isPermanentRestoreError(err error) bool {
+	if errors.Is(err, errRestoreOwnershipLost) {
+		return false
+	}
 	return errors.Is(err, errRestoreCapacity) || errors.Is(err, errRestoreUnsupported) ||
 		errors.Is(err, errSnapshotNotFound) || errors.Is(err, errSnapshotDeleting) || errors.Is(err, errSnapshotIdentity)
 }

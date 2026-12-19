@@ -54,7 +54,7 @@ func TestQumuloRestoreFSWireContract(t *testing.T) {
 			if r.URL.Query().Get("snapshot") != "7" || r.URL.Query().Get("max-entries") != "0" {
 				t.Errorf("aggregates query %v", r.URL.Query())
 			}
-			io.WriteString(w, `{"id":"100","total_capacity":"8192","total_data":"12"}`)
+			io.WriteString(w, `{"id":"100","total_capacity":"8192","total_data":"12","total_symlinks":"1","total_other_objects":"0"}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/files/200/copy-chunk":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -62,7 +62,11 @@ func TestQumuloRestoreFSWireContract(t *testing.T) {
 			if len(copyBodies) == 1 {
 				// Partial copy: the response describes the remaining range,
 				// with source_snapshot as a JSON number.
-				io.WriteString(w, `{"source_id":"101","source_snapshot":7,"source_offset":"5","target_offset":"5","length":"7"}`)
+				io.WriteString(w, `{"source_id":"101","source_snapshot":7,"source_offset":"5","target_offset":"5","length":"7","source_stream_id":"1","source_etag":"e-77"}`)
+				return
+			}
+			if len(copyBodies) == 2 {
+				io.WriteString(w, `{"source_id":"101","source_snapshot":7,"source_offset":"9","target_offset":"9","length":"3","source_stream_id":"1","source_etag":"e-77"}`)
 				return
 			}
 			io.WriteString(w, `{}`)
@@ -101,24 +105,30 @@ func TestQumuloRestoreFSWireContract(t *testing.T) {
 		t.Fatalf("page 2: %+v err=%v", page, err)
 	}
 
-	used, err := fs.usage(ctx, "100", "7")
-	if err != nil || used != 8192 {
-		t.Fatalf("usage=%d err=%v", used, err)
+	agg, err := fs.aggregates(ctx, "100", "7")
+	if err != nil || agg != (restoreAggregates{Capacity: 8192, HasCapacity: true, Symlinks: 1, HasSymlinks: true, HasOther: true}) {
+		t.Fatalf("aggregates=%+v err=%v", agg, err)
 	}
 
 	if err := copyRestoreFile(ctx, fs, restoreRequest{SnapshotID: "7"}, defaultRestoreLimits(), "1", "/vols/r/a",
 		restoreEntry{Name: "a", Type: restoreFileTypeFile, ID: "101", Mode: "0644", Owner: "500", Size: 12}); err != nil {
 		t.Fatalf("copy: %v", err)
 	}
-	if len(copyBodies) != 2 {
+	if len(copyBodies) != 3 {
 		t.Fatalf("copy requests: %v", copyBodies)
 	}
-	first, second := copyBodies[0], copyBodies[1]
-	if first["source_id"] != "101" || first["source_snapshot"] != float64(7) || first["source_offset"] != "0" || first["length"] != "12" || first["source_path"] != nil {
+	first, second, third := copyBodies[0], copyBodies[1], copyBodies[2]
+	if first["source_id"] != "101" || first["source_snapshot"] != float64(7) || first["source_offset"] != "0" || first["length"] != "12" || first["source_path"] != nil ||
+		first["source_stream_id"] != nil || first["source_etag"] != nil {
 		t.Fatalf("first copy request %v", first)
 	}
-	if second["source_id"] != "101" || second["source_snapshot"] != float64(7) || second["source_offset"] != "5" || second["target_offset"] != "5" || second["length"] != "7" {
+	// The continuation's source stream and ETag are bound and forwarded.
+	if second["source_id"] != "101" || second["source_snapshot"] != float64(7) || second["source_offset"] != "5" || second["target_offset"] != "5" || second["length"] != "7" ||
+		second["source_stream_id"] != "1" || second["source_etag"] != "e-77" {
 		t.Fatalf("continuation request %v", second)
+	}
+	if third["source_offset"] != "9" || third["length"] != "3" || third["source_stream_id"] != "1" || third["source_etag"] != "e-77" {
+		t.Fatalf("second continuation request %v", third)
 	}
 	// The pre-existing (resumed) file was larger than the source: truncate
 	// first, then apply mode/owner after the verified copy.
@@ -178,47 +188,123 @@ func TestRestoreClaimTransitions(t *testing.T) {
 	h := volumeHandle{Protocol: protocolNFS, ResourceID: "export-1", ResourceName: "/k8s/claim", FSPath: "/volumes/nfs/claim",
 		DirectoryID: "file-1", SpecFingerprint: testSpecFingerprint, BoundDirectory: true}
 	ctx := context.Background()
+	unowned := restoreClaimState{}
+	ownerA := restoreClaimState{Owner: "aaaaaaaaaaaaaaaa", Lease: 1}
+	ownerB := restoreClaimState{Owner: "bbbbbbbbbbbbbbbb", Lease: 2}
+	published := restoreClaimState{Published: true}
 
-	t.Run("publish", func(t *testing.T) {
+	t.Run("take over, renew and publish", func(t *testing.T) {
 		description, patches := restorePendingDescription(h), 0
 		b := &qumuloBackend{conn: claimServer(t, h, &description, &patches)}
 		if err := b.ValidateVolume(ctx, h); !errors.Is(err, errVolumeNotFound) {
 			t.Fatalf("pending restore validated as a usable volume: %v", err)
 		}
-		if err := b.ValidateRestoreStaging(ctx, h); err != nil {
-			t.Fatal(err)
+		if state, err := b.RestoreClaim(ctx, h); err != nil || state != unowned {
+			t.Fatalf("unowned claim read as %v err=%v", state, err)
 		}
-		if err := b.CompleteRestore(ctx, h); err != nil || description != managedDescriptionForHandle(h) || patches != 1 {
+		if err := b.TransitionRestoreClaim(ctx, h, unowned, ownerA); err != nil || description != restorePendingDescription(h)+"; owner=aaaaaaaaaaaaaaaa; lease=1" {
+			t.Fatalf("take over: description=%q err=%v", description, err)
+		}
+		if state, err := b.RestoreClaim(ctx, h); err != nil || state != ownerA {
+			t.Fatalf("owned claim read as %v err=%v", state, err)
+		}
+		if err := b.ValidateVolume(ctx, h); !errors.Is(err, errVolumeNotFound) {
+			t.Fatalf("owned pending restore validated as a usable volume: %v", err)
+		}
+		renewed := ownerA
+		renewed.Lease++
+		if err := b.TransitionRestoreClaim(ctx, h, ownerA, renewed); err != nil || patches != 2 {
+			t.Fatalf("renew: patches=%d err=%v", patches, err)
+		}
+		// A stale owner state can neither renew nor publish.
+		if err := b.TransitionRestoreClaim(ctx, h, ownerA, published); !errors.Is(err, errVolumeIdentityChanged) || patches != 2 {
+			t.Fatalf("stale owner published: patches=%d err=%v", patches, err)
+		}
+		if err := b.PrepareRestoreCleanup(ctx, h, ownerA); !errors.Is(err, errVolumeIdentityChanged) || patches != 2 {
+			t.Fatalf("stale owner claimed cleanup: patches=%d err=%v", patches, err)
+		}
+		if err := b.TransitionRestoreClaim(ctx, h, renewed, published); err != nil || description != managedDescriptionForHandle(h) || patches != 3 {
 			t.Fatalf("publish: description=%q patches=%d err=%v", description, patches, err)
 		}
 		// A lost publish response is retried safely.
-		if err := b.CompleteRestore(ctx, h); err != nil || patches != 1 {
+		if err := b.TransitionRestoreClaim(ctx, h, renewed, published); err != nil || patches != 3 {
 			t.Fatalf("idempotent publish: patches=%d err=%v", patches, err)
 		}
 		if err := b.ValidateVolume(ctx, h); err != nil {
 			t.Fatal(err)
 		}
-		// A published restore can never be claimed for restore cleanup.
-		if err := b.PrepareRestoreCleanup(ctx, h); !errors.Is(err, errVolumeIdentityChanged) || patches != 1 {
+		if state, err := b.RestoreClaim(ctx, h); err != nil || !state.Published {
+			t.Fatalf("published claim read as %v err=%v", state, err)
+		}
+		// A published restore can never be taken over or claimed for cleanup.
+		if err := b.TransitionRestoreClaim(ctx, h, published, ownerB); !errors.Is(err, errVolumeIdentityChanged) || patches != 3 {
+			t.Fatalf("published claim taken over: patches=%d err=%v", patches, err)
+		}
+		if err := b.TransitionRestoreClaim(ctx, h, renewed, ownerB); !errors.Is(err, errVolumeIdentityChanged) || patches != 3 {
+			t.Fatalf("published claim taken over through a stale owner state: patches=%d err=%v", patches, err)
+		}
+		if err := b.PrepareRestoreCleanup(ctx, h, renewed); !errors.Is(err, errVolumeIdentityChanged) || patches != 3 {
 			t.Fatalf("published claim taken for cleanup: patches=%d err=%v", patches, err)
 		}
 	})
-	t.Run("cleanup", func(t *testing.T) {
-		description, patches := restorePendingDescription(h), 0
+	t.Run("cleanup by the owner only", func(t *testing.T) {
+		description, patches := restoreClaimDescription(h, ownerB), 0
 		b := &qumuloBackend{conn: claimServer(t, h, &description, &patches)}
-		if err := b.PrepareRestoreCleanup(ctx, h); err != nil || description != volumeDeletionDescription(h) {
+		if err := b.PrepareRestoreCleanup(ctx, h, ownerA); !errors.Is(err, errVolumeIdentityChanged) || patches != 0 {
+			t.Fatalf("non-owner claimed cleanup: err=%v", err)
+		}
+		if err := b.PrepareRestoreCleanup(ctx, h, ownerB); err != nil || description != volumeDeletionDescription(h) {
 			t.Fatalf("cleanup claim: description=%q err=%v", description, err)
 		}
-		if err := b.CompleteRestore(ctx, h); !errors.Is(err, errVolumeIdentityChanged) {
+		if _, err := b.RestoreClaim(ctx, h); !errors.Is(err, errVolumeNotFound) {
+			t.Fatalf("claim under cleanup read as a restore claim: %v", err)
+		}
+		if err := b.TransitionRestoreClaim(ctx, h, ownerB, published); !errors.Is(err, errVolumeIdentityChanged) {
 			t.Fatalf("a claim under cleanup was published: %v", err)
 		}
 		// Ordinary deletion of a pending (never returned) volume is refused.
-		pending := restorePendingDescription(h)
-		description = pending
-		if err := b.PrepareVolumeDeletion(ctx, h); !errors.Is(err, errVolumeIdentityChanged) {
-			t.Fatalf("pending restore claimed by DeleteVolume: %v", err)
+		for _, state := range []restoreClaimState{unowned, ownerA} {
+			description = restoreClaimDescription(h, state)
+			if err := b.PrepareVolumeDeletion(ctx, h); !errors.Is(err, errVolumeIdentityChanged) {
+				t.Fatalf("pending restore %s claimed by DeleteVolume: %v", state, err)
+			}
 		}
 	})
+	t.Run("malformed owner fields are not a restore claim", func(t *testing.T) {
+		for _, tail := range []string{
+			"; restore=pending; owner=", "; restore=pending; owner=AAAAAAAAAAAAAAAA; lease=1",
+			"; restore=pending; owner=aaaaaaaaaaaaaaaa; lease=01", "; restore=pending; owner=aaaaaaaaaaaaaaaa",
+			"; restore=pending; lease=0", "; restore=pending; lease=", "; restore=pending; owner=aaaaaaaaaaaaaaaa; lease=1; x=y",
+		} {
+			description, patches := managedDescriptionForHandle(h)+tail, 0
+			b := &qumuloBackend{conn: claimServer(t, h, &description, &patches)}
+			if _, err := b.RestoreClaim(ctx, h); !errors.Is(err, errVolumeNotFound) {
+				t.Fatalf("%q parsed as a restore claim: %v", tail, err)
+			}
+		}
+	})
+}
+
+func TestRestoreClaimTailRoundTrip(t *testing.T) {
+	for _, state := range []restoreClaimState{{Published: true}, {}, {Lease: 4}, {Owner: "0123456789abcdef", Lease: 0}, {Owner: "0123456789abcdef", Lease: 18446744073709551615}} {
+		got, ok := parseRestoreClaimTail(state.tail())
+		if !ok || got != state {
+			t.Fatalf("%v round-tripped as %v ok=%v", state, got, ok)
+		}
+	}
+	base := "Managed by x; volume=v; spec=s; directory=d" + restoreClaimPendingSuffix
+	for current, want := range map[string]bool{
+		base: true,
+		base + "; owner=0123456789abcdef; lease=3":                                    true,
+		base + "; lease=4":                                                            true,
+		"Managed by x; volume=v; spec=s; directory=d":                                 false,
+		"Managed by x; volume=v; spec=OTHER; directory=d" + restoreClaimPendingSuffix: false,
+		base + "; owner=0123456789abcdef; lease=3; extra":                             false,
+	} {
+		if isPendingClaimVariant(current, base) != want {
+			t.Fatalf("isPendingClaimVariant(%q)=%v", current, !want)
+		}
+	}
 }
 
 func TestCheckVolumeReportsPendingRestoreClaim(t *testing.T) {

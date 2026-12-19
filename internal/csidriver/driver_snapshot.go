@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,53 +19,10 @@ import (
 // unpublished restore. It never uses the (possibly cancelled) RPC context.
 const restoreCleanupTimeout = 2 * time.Minute
 
-// restoreJob is one in-process snapshot copy. It runs on a context detached
-// from the RPC that started it (bounded by Config.RestoreTimeout), so a
-// CreateVolume retry after a provisioner timeout joins the running copy
-// instead of cancelling and restarting it.
-type restoreJob struct {
-	done chan struct{}
-	err  error
-}
-
-func (d *Driver) restoreTimeout() time.Duration {
-	if d.cfg.RestoreTimeout > 0 {
-		return d.cfg.RestoreTimeout
-	}
-	return DefaultRestoreTimeout
-}
-
-func (d *Driver) restoreJobFor(key string, backend storageBackend, req restoreRequest) *restoreJob {
-	d.restoreMu.Lock()
-	defer d.restoreMu.Unlock()
-	if d.restores == nil {
-		d.restores = map[string]*restoreJob{}
-	}
-	if job := d.restores[key]; job != nil {
-		return job
-	}
-	job := &restoreJob{done: make(chan struct{})}
-	d.restores[key] = job
-	jobCtx, cancel := context.WithTimeout(context.Background(), d.restoreTimeout())
-	go func() {
-		defer cancel()
-		job.err = backend.RestoreSnapshot(jobCtx, req)
-		close(job.done)
-	}()
-	return job
-}
-
-func (d *Driver) forgetRestore(key string, job *restoreJob) {
-	d.restoreMu.Lock()
-	defer d.restoreMu.Unlock()
-	if d.restores[key] == job {
-		delete(d.restores, key)
-	}
-}
-
 // verifyRestoreSource proves that the signed snapshot still names the same
-// live Qumulo snapshot and that the requested capacity can hold it. It runs
-// only while a restore is not yet published.
+// live Qumulo snapshot, that it holds nothing the engine cannot restore, and
+// that the requested capacity can hold it. It runs only while a restore is
+// not yet published, and before any mutation for a new claim.
 func (d *Driver) verifyRestoreSource(ctx context.Context, backend storageBackend, src snapshotHandle, opts volumeOptions) error {
 	if err := backend.EnsureSnapshotFeature(ctx); err != nil {
 		return err
@@ -82,32 +37,69 @@ func (d *Driver) verifyRestoreSource(ctx context.Context, backend storageBackend
 	if err := checkSnapshotIdentity(snap, src.SnapshotID, src.SourceDirectory, src.NameSuffix); err != nil {
 		return err
 	}
-	if opts.QuotaEnabled {
-		used, err := backend.SnapshotUsage(ctx, src.SourceDirectory, src.SnapshotID)
-		if err != nil {
+	agg, err := backend.SnapshotAggregates(ctx, src.SourceDirectory, src.SnapshotID)
+	if err != nil {
+		if opts.QuotaEnabled {
 			return fmt.Errorf("measure snapshot %s: %w", src.SnapshotID, err)
 		}
-		if used > opts.RequestedCapacity {
-			return fmt.Errorf("%w: snapshot uses %d bytes, requested capacity is %d", errRestoreCapacity, used, opts.RequestedCapacity)
+		// Without a quota the aggregates only serve the early special-file
+		// check; the copy itself still rejects such entries.
+		d.log.Info("snapshot aggregates unavailable; special files will be detected while copying", "snapshot", src.SnapshotID, "err", err)
+		agg = restoreAggregates{}
+	}
+	if (agg.HasSymlinks && agg.Symlinks > 0) || (agg.HasOther && agg.Other > 0) {
+		return fmt.Errorf("%w: snapshot %s contains %d symlinks and %d other special files; only regular files and directories are restored",
+			errRestoreUnsupported, src.SnapshotID, agg.Symlinks, agg.Other)
+	}
+	if opts.QuotaEnabled {
+		if !agg.HasCapacity {
+			return fmt.Errorf("measure snapshot %s: Qumulo returned no aggregate usage", src.SnapshotID)
+		}
+		if agg.Capacity > opts.RequestedCapacity {
+			return fmt.Errorf("%w: snapshot uses %d bytes, requested capacity is %d", errRestoreCapacity, agg.Capacity, opts.RequestedCapacity)
 		}
 	}
 	return nil
 }
 
 // restoreIntoClaim copies the snapshot into the pending claim and publishes
-// it. On failure the pending claim and its staging are kept so a retry can
-// resume; only a permanent failure on a deleteData volume discards staging.
+// it, under the claim ownership rules of restore_owner.go. On failure the
+// pending claim and its staging are kept so a retry can resume; only a
+// permanent failure on a deleteData volume, by the claim's owner, discards
+// staging.
 func (d *Driver) restoreIntoClaim(ctx context.Context, backend storageBackend, h volumeHandle, opts volumeOptions, src snapshotHandle, capacity int64, sourceErr error) error {
-	if err := backend.ValidateRestoreStaging(ctx, h); err != nil {
-		// Another controller may have published this exact claim since
-		// CheckVolume read it.
-		if backend.ValidateVolume(ctx, h) == nil {
-			return nil
+	key := restoreJobKey(h)
+	if job := d.currentRestoreJob(key); job != nil {
+		if sourceErr != nil {
+			// The staging is about to be discarded: stop this process's
+			// own writer first.
+			d.stopRestoreJob(key, job)
+		} else if done, err := d.finishRestoreJob(ctx, backend, key, h, job); done {
+			return err
 		}
+	}
+	state, err := backend.RestoreClaim(ctx, h)
+	if err != nil {
 		return toGRPCError(err)
 	}
+	owned, ownedAt, err := d.acquireRestoreClaim(ctx, backend, key, h, state)
+	if err != nil {
+		return err
+	}
+	if owned.Published {
+		// Another attempt verified and published this exact claim.
+		return nil
+	}
 	if sourceErr != nil {
-		d.abandonRestore(ctx, backend, h, opts, sourceErr)
+		d.abandonRestore(ctx, backend, h, opts, owned, sourceErr)
+		if !opts.DeleteData {
+			// The kept claim is not being worked on; let any replica see that.
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreCleanupTimeout)
+			if err := backend.TransitionRestoreClaim(releaseCtx, h, owned, restoreClaimState{Lease: owned.Lease + 1}); err != nil {
+				d.log.Warn("could not release a kept snapshot restore claim", "path", h.FSPath, "err", err)
+			}
+			cancel()
+		}
 		return toGRPCError(sourceErr)
 	}
 	limit := int64(0)
@@ -121,46 +113,28 @@ func (d *Driver) restoreIntoClaim(ctx context.Context, backend storageBackend, h
 		DestinationPath:   h.FSPath,
 		CapacityLimit:     limit,
 	}
-	key := h.SpecFingerprint + "\x00" + h.DirectoryID + "\x00" + h.ResourceID
-	job := d.restoreJobFor(key, backend, req)
-	select {
-	case <-job.done:
-	case <-ctx.Done():
-		d.log.Info("snapshot restore continues in the background; a CreateVolume retry will join it", "path", h.FSPath, "snapshot", src.SnapshotID)
-		return toGRPCError(ctx.Err())
+	job := d.startRestoreJob(key, backend, h, opts, req, owned, ownedAt)
+	if done, err := d.finishRestoreJob(ctx, backend, key, h, job); done {
+		return err
 	}
-	if job.err != nil {
-		d.forgetRestore(key, job)
-		if isPermanentRestoreError(job.err) {
-			d.abandonRestore(ctx, backend, h, opts, job.err)
-		} else {
-			d.log.Warn("snapshot restore failed; the unpublished restore is kept for retry", "path", h.FSPath, "snapshot", src.SnapshotID, "err", job.err)
-		}
-		return toGRPCError(job.err)
-	}
-	// The copy is verified. Publishing is the conditional pending→managed
-	// transition; if it fails the successful job result is kept so the
-	// retry publishes without copying again.
-	if err := backend.CompleteRestore(ctx, h); err != nil {
-		return toGRPCError(err)
-	}
-	d.forgetRestore(key, job)
-	return nil
+	return toGRPCError(errRestoreOwnershipLost)
 }
 
 // abandonRestore discards an unpublished restore after a failure that a
-// retry cannot fix. It acts only on a claim still proven pending (the
-// conditional transition refuses a published claim), only for deleteData
-// volumes, on a detached bounded context, and stops at the first failure so
-// the claim or deletion marker is preserved for recovery.
-func (d *Driver) abandonRestore(ctx context.Context, backend storageBackend, h volumeHandle, opts volumeOptions, cause error) {
+// retry cannot fix. It acts only through the caller's exact owned claim state
+// (the conditional transition refuses a published claim or one another
+// replica took over), only for deleteData volumes, on a detached bounded
+// context, and stops at the first failure so the claim or deletion marker is
+// preserved for recovery. Callers stop this process's job for the claim
+// first.
+func (d *Driver) abandonRestore(ctx context.Context, backend storageBackend, h volumeHandle, opts volumeOptions, owned restoreClaimState, cause error) {
 	if !opts.DeleteData {
 		d.log.Warn("unrecoverable snapshot restore kept because deleteData=false; remove it manually", "path", h.FSPath, "resource", h.ResourceName, "err", cause)
 		return
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreCleanupTimeout)
 	defer cancel()
-	if err := backend.PrepareRestoreCleanup(cleanupCtx, h); err != nil {
+	if err := backend.PrepareRestoreCleanup(cleanupCtx, h, owned); err != nil {
 		d.log.Warn("unrecoverable snapshot restore could not be claimed for cleanup; claim kept", "path", h.FSPath, "err", err)
 		return
 	}
@@ -429,134 +403,4 @@ func (d *Driver) waitSnapshotGone(ctx context.Context, backend storageBackend, h
 		case <-timer.C:
 		}
 	}
-}
-
-// ListSnapshots lists driver-owned, non-deleting snapshots in ascending
-// Qumulo snapshot ID order. starting_token is the last snapshot ID returned.
-//
-// Source volume IDs cannot be reconstructed from Core state (the signed
-// volume handle carries StorageClass settings that are not stored there), so
-// source_volume_id is populated only when the request is filtered by it; an
-// unfiltered or snapshot-ID-only listing leaves it empty. IDs that fail
-// verification "do not exist" and yield an empty list, as the CSI
-// specification requires for ListSnapshots.
-func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
-	if !d.controllerEnabled() {
-		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
-	}
-	if !d.cfg.SnapshotsEnabled {
-		return nil, status.Error(codes.Unimplemented, "snapshots are disabled in this driver (QUMULO_CSI_SNAPSHOTS_ENABLED=false)")
-	}
-	if req.GetMaxEntries() < 0 {
-		return nil, status.Error(codes.InvalidArgument, "max_entries must not be negative")
-	}
-	var after uint64
-	if token := req.GetStartingToken(); token != "" {
-		if !validSnapshotNumber(token) {
-			return nil, status.Error(codes.Aborted, "starting_token is invalid")
-		}
-		after, _ = strconv.ParseUint(token, 10, 64)
-	}
-	empty := &csi.ListSnapshotsResponse{}
-	var volume *volumeHandle
-	if id := req.GetSourceVolumeId(); id != "" {
-		h, err := decodeVolumeHandle(id, d.cfg)
-		if err != nil {
-			return empty, nil
-		}
-		volume = &h
-	}
-	var wanted *snapshotHandle
-	if id := req.GetSnapshotId(); id != "" {
-		h, err := decodeSnapshotHandle(id, d.cfg)
-		if err != nil {
-			return empty, nil
-		}
-		wanted = &h
-	}
-	if volume != nil && wanted != nil && volume.DirectoryID != wanted.SourceDirectory {
-		return empty, nil
-	}
-	restPort, err := configuredRESTPort(d.cfg.Endpoint, d.cfg.RESTPort)
-	if err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
-	}
-	backend, err := d.connector.Connect(ctx, d.cfg.Endpoint, restPort, req.GetSecrets())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	if wanted != nil {
-		snap, err := backend.GetSnapshot(ctx, wanted.SnapshotID)
-		if err != nil {
-			if isSnapshotNotFound(err) {
-				return empty, nil
-			}
-			return nil, toGRPCError(err)
-		}
-		if checkSnapshotIdentity(snap, wanted.SnapshotID, wanted.SourceDirectory, wanted.NameSuffix) != nil || uint64(snap.ID) <= after {
-			return empty, nil
-		}
-		creationTime, err := snapshotCreationTime(snap)
-		if err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-		return &csi.ListSnapshotsResponse{Entries: []*csi.ListSnapshotsResponse_Entry{{Snapshot: &csi.Snapshot{
-			SnapshotId:     req.GetSnapshotId(),
-			SourceVolumeId: req.GetSourceVolumeId(),
-			CreationTime:   creationTime,
-			ReadyToUse:     true,
-		}}}}, nil
-	}
-	directoryID := ""
-	if volume != nil {
-		directoryID = volume.DirectoryID
-	}
-	all, err := backend.ListSnapshots(ctx, directoryID)
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	candidates := make([]qumulo.Snapshot, 0, len(all))
-	for _, snap := range all {
-		digest, owned := strings.CutPrefix(snap.NameSuffix(), qumuloSnapshotPrefix)
-		if !owned || !isLowerHex(digest, snapshotNameDigestHex) || snap.InDelete || snap.ID <= 0 || uint64(snap.ID) <= after {
-			continue
-		}
-		if directoryID != "" && snap.SourceFileID != directoryID {
-			continue
-		}
-		candidates = append(candidates, snap)
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
-	resp := &csi.ListSnapshotsResponse{}
-	for i := range candidates {
-		snap := &candidates[i]
-		if limit := int(req.GetMaxEntries()); limit > 0 && len(resp.Entries) == limit {
-			// The next page starts after the last candidate considered.
-			resp.NextToken = strconv.FormatUint(uint64(candidates[i-1].ID), 10)
-			break
-		}
-		creationTime, err := snapshotCreationTime(snap)
-		if err != nil {
-			d.log.Warn("omitting snapshot with an invalid timestamp from ListSnapshots", "snapshot", snap.IDString(), "err", err)
-			continue
-		}
-		id, err := snapshotHandle{
-			Endpoint:        d.cfg.Endpoint,
-			RESTPort:        restPort,
-			SnapshotID:      snap.IDString(),
-			SourceDirectory: snap.SourceFileID,
-			NameSuffix:      snap.NameSuffix(),
-		}.encode(d.cfg.HandleKey)
-		if err != nil {
-			d.log.Warn("omitting snapshot that cannot be encoded from ListSnapshots", "snapshot", snap.IDString(), "err", err)
-			continue
-		}
-		resp.Entries = append(resp.Entries, &csi.ListSnapshotsResponse_Entry{Snapshot: &csi.Snapshot{
-			SnapshotId:     id,
-			SourceVolumeId: req.GetSourceVolumeId(),
-			CreationTime:   creationTime,
-			ReadyToUse:     true,
-		}})
-	}
-	return resp, nil
 }
