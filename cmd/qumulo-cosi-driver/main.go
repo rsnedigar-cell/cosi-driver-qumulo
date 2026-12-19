@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/config"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/driver"
@@ -26,6 +27,11 @@ func main() {
 	fs.StringVar(&cfg.DefaultRESTPort, "rest-port", cfg.DefaultRESTPort, "default Qumulo REST port")
 	fs.StringVar(&cfg.Kubeconfig, "kubeconfig", cfg.Kubeconfig, "optional kubeconfig for out-of-cluster secret reads")
 	fs.StringVar(&cfg.DriverNamespace, "secret-namespace", cfg.DriverNamespace, "default namespace for credentials secrets")
+	fs.StringVar(&cfg.CredentialsSecretName, "credentials-secret-name", cfg.CredentialsSecretName, "driver-level Qumulo credentials Secret used by every RPC (create, grant, revoke, delete); empty uses the mounted credentials directory or environment")
+	fs.StringVar(&cfg.CredentialsSecretNamespace, "credentials-secret-namespace", cfg.CredentialsSecretNamespace, "namespace of --credentials-secret-name (defaults to --secret-namespace)")
+	fs.StringVar(&cfg.CAFile, "ca-file", cfg.CAFile, "PEM CA bundle used to verify the Qumulo REST endpoint for every RPC")
+	fs.BoolVar(&cfg.EnableGRPCReflection, "enable-grpc-reflection", cfg.EnableGRPCReflection, "expose the gRPC reflection service (debugging only; disabled by default)")
+	fs.BoolVar(&cfg.AllowUnconditionalPolicyWrites, "allow-unconditional-policy-writes", cfg.AllowUnconditionalPolicyWrites, "permit bucket-policy writes without a working ETag precondition; only safe with a single coordinated policy writer")
 	extraNS := fs.String("secret-namespaces", strings.Join(cfg.SecretNamespaces, ","), "comma-separated extra namespaces the driver may read secrets from (* for all)")
 	v := fs.Int("v", 0, "log verbosity (0=info, 1+=debug)")
 	_ = fs.Parse(os.Args[1:])
@@ -61,6 +67,20 @@ func main() {
 	} else {
 		log.Info("Kubernetes secret reader disabled; using mounted Qumulo credentials")
 	}
+
+	if cfg.InsecureSkipTLS {
+		log.Warn("TLS verification of the Qumulo endpoint is disabled for every RPC", "env", config.EnvInsecureTLS)
+	}
+	if cfg.AllowUnconditionalPolicyWrites {
+		log.Warn("unconditional bucket-policy writes are allowed; run exactly one driver replica and no external policy editors", "env", config.EnvAllowUnconditionalPolicyWrites)
+	}
+	preflightCtx, cancelPreflight := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := config.PreflightCredentials(preflightCtx, cfg, secrets); err != nil {
+		// Not fatal: a Secret may be created after the driver starts. Every
+		// RPC resolves credentials again and fails with the same error.
+		log.Error("driver-level Qumulo credentials or trust bundle are not usable yet", "err", err)
+	}
+	cancelPreflight()
 
 	d := driver.New(cfg, secrets, log, driver.NewMetrics())
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -79,6 +79,11 @@ type NFSRestriction struct {
 	UserMapping                NFSUserMapping        `json:"user_mapping"`
 	MapToUser                  *NFSIdentity          `json:"map_to_user,omitempty"`
 	MapToGroup                 *NFSIdentity          `json:"map_to_group,omitempty"`
+	// RequireTLS mirrors require_tls (Core 7.11+). Omission means false on
+	// the wire, so nil in a desired restriction means "keep whatever the
+	// existing rule for the same hosts requires" when reconciling, while an
+	// explicit value is applied as given.
+	RequireTLS *bool `json:"require_tls,omitempty"`
 }
 
 // NFSExport is the representation returned by Qumulo Core. ETag is response
@@ -233,6 +238,9 @@ func (c *Connection) DeleteNFSExportIfExists(ctx context.Context, ref string) (b
 		if target == "" {
 			target = ref
 		}
+		if !usableETag(current.ETag) {
+			return false, fmt.Errorf("%w: NFS export %q has no usable ETag; refusing an unconditional delete", ErrConditionalWriteUnavailable, ref)
+		}
 		if err := c.DeleteNFSExport(ctx, target, current.ETag); err != nil {
 			if isAPINotFound(err) {
 				return false, nil
@@ -308,9 +316,15 @@ func (c *Connection) ensureNFSExport(ctx context.Context, desired NFSExportReque
 		if current.FSPath != desired.FSPath {
 			return nil, false, fmt.Errorf("NFS export %q already targets %q, refusing to retarget it to %q", desired.ExportPath, current.FSPath, desired.FSPath)
 		}
-		patch, changed := nfsExportPatch(*current, desired)
+		patch, changed, err := nfsExportPatch(*current, desired)
+		if err != nil {
+			return nil, false, err
+		}
 		if !changed {
 			return current, false, nil
+		}
+		if !usableETag(current.ETag) {
+			return nil, false, fmt.Errorf("%w: NFS export %q has no usable ETag; refusing an unconditional reconcile", ErrConditionalWriteUnavailable, desired.ExportPath)
 		}
 		updated, patchErr := c.PatchNFSExport(ctx, current.IDOrPath(), patch, NFSExportWriteOptions{
 			AllowFSPathCreate: allowFSPathCreate,
@@ -463,9 +477,15 @@ func (c *Connection) ensureNFSExportV3Preview(ctx context.Context, desired NFSEx
 		if current.FSPath != desired.FSPath {
 			return nil, false, fmt.Errorf("NFS export %q in tenant %d already targets %q, refusing to retarget it to %q", desired.ExportPath, desired.TenantID, current.FSPath, desired.FSPath)
 		}
-		patch, changed := nfsExportPatch(*current, desired)
+		patch, changed, err := nfsExportPatch(*current, desired)
+		if err != nil {
+			return nil, false, err
+		}
 		if !changed {
 			return current, false, nil
+		}
+		if !usableETag(current.ETag) {
+			return nil, false, fmt.Errorf("%w: NFS export %q in tenant %d has no usable ETag; refusing an unconditional reconcile", ErrConditionalWriteUnavailable, desired.ExportPath, desired.TenantID)
 		}
 		updated, patchErr := c.PatchNFSExportV3Preview(ctx, current.ID, patch, NFSExportWriteOptions{
 			AllowFSPathCreate: allowFSPathCreate,
@@ -573,7 +593,7 @@ func nfsExportV3RefPath(id string) (string, error) {
 	return nfsExportsV3PreviewPath + url.PathEscape(id), nil
 }
 
-func nfsExportPatch(current NFSExport, desired NFSExportRequest) (PatchNFSExportRequest, bool) {
+func nfsExportPatch(current NFSExport, desired NFSExportRequest) (PatchNFSExportRequest, bool, error) {
 	var patch PatchNFSExportRequest
 	changed := false
 	if current.ExportPath != desired.ExportPath {
@@ -588,15 +608,99 @@ func nfsExportPatch(current NFSExport, desired NFSExportRequest) (PatchNFSExport
 		patch.Description = ptr(desired.Description)
 		changed = true
 	}
-	if !equalNFSRestrictions(current.Restrictions, desired.Restrictions) {
-		patch.Restrictions = ptr(nonNilProtocolSlice(desired.Restrictions))
+	restrictions, err := mergeNFSRestrictionTransport(current.Restrictions, desired.Restrictions)
+	if err != nil {
+		return PatchNFSExportRequest{}, false, fmt.Errorf("NFS export %q: %w", desired.ExportPath, err)
+	}
+	if !equalNFSRestrictions(current.Restrictions, restrictions) {
+		patch.Restrictions = ptr(nonNilProtocolSlice(restrictions))
 		changed = true
 	}
 	if !slices.Equal(current.FieldsToPresentAs32Bit, desired.FieldsToPresentAs32Bit) {
 		patch.FieldsToPresentAs32Bit = ptr(nonNilProtocolSlice(desired.FieldsToPresentAs32Bit))
 		changed = true
 	}
-	return patch, changed
+	return patch, changed, nil
+}
+
+// nfsHostRuleKey identifies a restriction by its host set, independent of
+// order. The empty key means "all hosts".
+func nfsHostRuleKey(hosts []string) string {
+	sorted := append([]string(nil), hosts...)
+	for i := range sorted {
+		sorted[i] = strings.TrimSpace(sorted[i])
+	}
+	slices.Sort(sorted)
+	return strings.Join(sorted, "\x00")
+}
+
+func nfsRequiresTLS(r NFSRestriction) bool {
+	return r.RequireTLS != nil && *r.RequireTLS
+}
+
+// mergeNFSRestrictionTransport carries require_tls from existing rules into
+// desired rules that leave it unspecified, matching rules by their exact host
+// set. Replacing the restrictions array without the field would silently
+// downgrade TLS-only exports to plaintext (omission means false), so an
+// unspecified rule whose host set matches existing rules with conflicting TLS
+// settings, or a reconcile that would drop a TLS-required rule without the
+// caller stating any TLS policy, is refused.
+func mergeNFSRestrictionTransport(current, desired []NFSRestriction) ([]NFSRestriction, error) {
+	out := make([]NFSRestriction, len(desired))
+	copy(out, desired)
+	allExplicit := len(desired) > 0
+	for i := range out {
+		if out[i].RequireTLS != nil {
+			v := *out[i].RequireTLS
+			out[i].RequireTLS = &v
+			continue
+		}
+		allExplicit = false
+		key := nfsHostRuleKey(out[i].HostRestrictions)
+		matched := false
+		inherited := false
+		for _, cur := range current {
+			if nfsHostRuleKey(cur.HostRestrictions) != key {
+				continue
+			}
+			v := nfsRequiresTLS(cur)
+			if matched && v != inherited {
+				return nil, fmt.Errorf("existing restrictions for hosts %v disagree on require_tls; refusing an ambiguous transport change", out[i].HostRestrictions)
+			}
+			matched, inherited = true, v
+		}
+		if inherited {
+			t := true
+			out[i].RequireTLS = &t
+		}
+	}
+	if allExplicit {
+		return out, nil
+	}
+	for _, cur := range current {
+		if !nfsRequiresTLS(cur) {
+			continue
+		}
+		key := nfsHostRuleKey(cur.HostRestrictions)
+		kept := false
+		for _, d := range out {
+			if nfsHostRuleKey(d.HostRestrictions) == key {
+				kept = true
+				break
+			}
+		}
+		if !kept {
+			return nil, fmt.Errorf("reconcile would drop the require_tls rule for hosts %v; refusing an implicit TLS downgrade (state require_tls explicitly)", cur.HostRestrictions)
+		}
+	}
+	return out, nil
+}
+
+func normalizedNFSRestriction(r NFSRestriction) NFSRestriction {
+	if r.RequireTLS != nil && !*r.RequireTLS {
+		r.RequireTLS = nil
+	}
+	return r
 }
 
 func equalNFSRestrictions(a, b []NFSRestriction) bool {
@@ -604,7 +708,7 @@ func equalNFSRestrictions(a, b []NFSRestriction) bool {
 		return false
 	}
 	for i := range a {
-		aa, bb := a[i], b[i]
+		aa, bb := normalizedNFSRestriction(a[i]), normalizedNFSRestriction(b[i])
 		aHosts, bHosts := aa.HostRestrictions, bb.HostRestrictions
 		aa.HostRestrictions, bb.HostRestrictions = nil, nil
 		if !slices.Equal(aHosts, bHosts) || !reflect.DeepEqual(aa, bb) {

@@ -63,10 +63,27 @@ func ActionsFor(mode string) ([]string, error) {
 	return out, nil
 }
 
-// UpsertStatement inserts or replaces the statement identified by sid.
+// IsManagedSID reports whether sid is a driver-minted grant statement id.
+// Only such statements are ever created, replaced, or removed by the driver.
+func IsManagedSID(sid string) bool {
+	return qumulo.IsDriverPolicySID(sid)
+}
+
+// UpsertStatement ensures exactly one statement identified by sid grants mode
+// to authID. An existing equivalent statement is left byte-for-byte intact
+// (so retries issue no write); otherwise every statement with that sid is
+// collapsed into one replacement. Statements with other sids, including
+// operator-managed ones and their Conditions, are never touched.
+//
 // authID is the grantee's numeric auth id — principals must never be
 // name-based (see qumulo.QumuloPrincipal).
 func UpsertStatement(p *qumulo.Policy, sid, authID, mode, _ string) error {
+	if p == nil {
+		return fmt.Errorf("nil policy")
+	}
+	if sid == "" || authID == "" {
+		return fmt.Errorf("policy statement requires a sid and an auth id")
+	}
 	actions, err := ActionsFor(mode)
 	if err != nil {
 		return err
@@ -79,17 +96,93 @@ func UpsertStatement(p *qumulo.Policy, sid, authID, mode, _ string) error {
 		Principal: qumulo.QumuloPrincipal(authID),
 		Action:    actions,
 	}
+	matches := 0
+	equivalent := false
+	for _, s := range p.Statement {
+		if s.Sid != sid {
+			continue
+		}
+		matches++
+		equivalent = statementGrants(s, authID, actions)
+	}
+	if matches == 1 && equivalent {
+		return nil
+	}
 	if p.Version == "" {
 		p.Version = "2012-10-17"
 	}
-	for i := range p.Statement {
-		if p.Statement[i].Sid == sid {
-			p.Statement[i] = stmt
-			return nil
+	dst := make([]qumulo.PolicyStatement, 0, len(p.Statement)+1)
+	placed := false
+	for _, s := range p.Statement {
+		if s.Sid != sid {
+			dst = append(dst, s)
+			continue
+		}
+		if !placed {
+			dst = append(dst, stmt)
+			placed = true
 		}
 	}
-	p.Statement = append(p.Statement, stmt)
+	if !placed {
+		dst = append(dst, stmt)
+	}
+	p.Statement = dst
 	return nil
+}
+
+// statementGrants reports whether s is exactly the driver grant for authID
+// with the given actions (in any order, string or array form).
+func statementGrants(s qumulo.PolicyStatement, authID string, actions []string) bool {
+	if s.Effect != "Allow" || s.Resource != nil || len(s.Condition) > 0 || len(s.Extra) > 0 {
+		return false
+	}
+	if !principalIsOnlyAuthID(s.Principal, authID) {
+		return false
+	}
+	got, ok := actionStrings(s.Action)
+	return ok && EqualActions(got, actions)
+}
+
+func actionStrings(v any) ([]string, bool) {
+	switch a := v.(type) {
+	case string:
+		return []string{a}, true
+	case []string:
+		return append([]string(nil), a...), true
+	case []any:
+		out := make([]string, 0, len(a))
+		for _, item := range a {
+			s, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func principalIsOnlyAuthID(raw json.RawMessage, authID string) bool {
+	var principal map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &principal); err != nil || len(principal) != 1 {
+		return false
+	}
+	values, ok := principalValues(principal["Qumulo"])
+	return ok && len(values) == 1 && values[0] == "auth_id:"+authID
+}
+
+func principalValues(raw json.RawMessage) ([]string, bool) {
+	var values []string
+	if err := json.Unmarshal(raw, &values); err == nil {
+		return values, true
+	}
+	var one string
+	if err := json.Unmarshal(raw, &one); err == nil {
+		return []string{one}, true
+	}
+	return nil, false
 }
 
 // RemoveStatement drops the statement with sid. Missing is a no-op.
@@ -130,13 +223,9 @@ func principalHasAuthID(raw json.RawMessage, authID string) bool {
 		return false
 	}
 	want := "auth_id:" + authID
-	var values []string
-	if err := json.Unmarshal(principal["Qumulo"], &values); err != nil {
-		var one string
-		if err := json.Unmarshal(principal["Qumulo"], &one); err != nil {
-			return false
-		}
-		values = []string{one}
+	values, ok := principalValues(principal["Qumulo"])
+	if !ok {
+		return false
 	}
 	for _, value := range values {
 		if value == want {

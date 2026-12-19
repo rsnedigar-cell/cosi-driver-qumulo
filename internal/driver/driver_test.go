@@ -3,9 +3,11 @@ package driver_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/pem"
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -26,33 +28,67 @@ func (s staticSecrets) GetSecret(context.Context, string, string) (map[string][]
 	return s, nil
 }
 
-func harness(t *testing.T) (*driver.Driver, *fakequmulo.Server, map[string]string) {
+// writeFakeCA writes the fake cluster's self-signed certificate as the
+// driver-level QUMULO_CA_FILE, so every RPC verifies TLS with one trust
+// bundle (no class-only TLS bypass).
+func writeFakeCA(t *testing.T, fq *fakequmulo.Server) string {
 	t.Helper()
-	fq := fakequmulo.New()
-	t.Cleanup(fq.Close)
-	cfg := config.Driver{
-		Name:            naming.DriverName,
-		DefaultEndpoint: fq.URL,
-		DefaultRESTPort: "",
-		DefaultS3Port:   "9000",
-		DefaultRegion:   "us-east-1",
-		DefaultBasePath: "/k8s-buckets",
-		VersionFloor:    "7.2.0",
-		DriverNamespace: "qumulo-cosi",
+	path := filepath.Join(t.TempDir(), "qumulo-ca.pem")
+	block := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: fq.Certificate().Raw})
+	if err := os.WriteFile(path, block, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	sec := staticSecrets{"token": []byte(fq.Token)}
-	d := driver.New(cfg, sec, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), driver.NewTestMetrics())
-	params := map[string]string{
+	return path
+}
+
+func testDriverConfig(t *testing.T, fq *fakequmulo.Server) config.Driver {
+	t.Helper()
+	return config.Driver{
+		Name:                  naming.DriverName,
+		DefaultEndpoint:       fq.URL,
+		DefaultRESTPort:       "",
+		DefaultS3Port:         "9000",
+		DefaultRegion:         "us-east-1",
+		DefaultBasePath:       "/k8s-buckets",
+		VersionFloor:          "7.2.0",
+		DriverNamespace:       "qumulo-cosi",
+		CAFile:                writeFakeCA(t, fq),
+		CredentialsSecretName: "creds",
+	}
+}
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+}
+
+// newTestDriver builds a fresh Driver instance (a "restarted" process: new
+// connection cache and no in-memory create state) bound to fq.
+func newTestDriver(t *testing.T, fq *fakequmulo.Server, mutate func(*config.Driver)) *driver.Driver {
+	t.Helper()
+	cfg := testDriverConfig(t, fq)
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	return driver.New(cfg, staticSecrets{"token": []byte(fq.Token)}, testLogger(), driver.NewTestMetrics())
+}
+
+func baseParams(fq *fakequmulo.Server) map[string]string {
+	return map[string]string{
 		"endpoint":                   fq.URL,
 		"restPort":                   "",
 		"credentialsSecretName":      "creds",
 		"credentialsSecretNamespace": "qumulo-cosi",
-		"insecureSkipTLSVerify":      "true",
 		"basePath":                   "/k8s-buckets",
 		"region":                     "us-east-1",
 	}
+}
+
+func harness(t *testing.T) (*driver.Driver, *fakequmulo.Server, map[string]string) {
+	t.Helper()
+	fq := fakequmulo.New()
+	t.Cleanup(fq.Close)
 	// httptest TLS server uses a random port in the URL; restPort empty keeps it.
-	return d, fq, params
+	return newTestDriver(t, fq, nil), fq, baseParams(fq)
 }
 
 func TestIdentity(t *testing.T) {
@@ -445,14 +481,7 @@ func TestCreate_ObjectLockRequiresCore(t *testing.T) {
 	d, fq, params := harness(t)
 	fq.Version = "Qumulo Core 7.0.0"
 	// lower the floor so we exercise the feature gate, not the global floor
-	d = driver.New(config.Driver{
-		Name:            naming.DriverName,
-		DefaultEndpoint: fq.URL,
-		DefaultRegion:   "us-east-1",
-		DefaultBasePath: "/k8s-buckets",
-		VersionFloor:    "5.3.3",
-		DriverNamespace: "qumulo-cosi",
-	}, staticSecrets{"token": []byte(fq.Token)}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), driver.NewTestMetrics())
+	d = newTestDriver(t, fq, func(c *config.Driver) { c.VersionFloor = "5.3.3" })
 	params["objectLockEnabled"] = "true"
 	_, err := d.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{Name: "bc-lock", Parameters: params})
 	if status.Code(err) != codes.InvalidArgument {
@@ -472,11 +501,13 @@ func TestS3Disabled(t *testing.T) {
 func TestPurgeOnDelete(t *testing.T) {
 	d, fq, params := harness(t)
 	ctx := context.Background()
+	// Deletion intent is fixed at create time (the BucketClass parameters
+	// COSI copies into the Bucket) and recorded with the bucket.
+	params["purgeOnDelete"] = "true"
 	created, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-purge", Parameters: params})
 	if err != nil {
 		t.Fatal(err)
 	}
-	params["purgeOnDelete"] = "true"
 	if _, err := d.DriverDeleteBucket(ctx, &cosi.DriverDeleteBucketRequest{BucketId: created.BucketId, DeleteContext: params}); err != nil {
 		t.Fatal(err)
 	}
@@ -569,15 +600,16 @@ func TestCreate_RetryReconcilesPartialConfiguration(t *testing.T) {
 		t.Fatal("quota not reconciled")
 	}
 
-	// A retry carrying changed class parameters reconciles the bucket to the
-	// newly requested state (the live-proven 0.1.x semantics): the operator
-	// edited the BucketClass, and reconcile-to-requested is the contract.
+	// A retry carrying different parameters is a conflicting request for the
+	// same name, not a reconcile: it must fail with AlreadyExists before
+	// changing anything.
 	params["versioning"] = "Suspended"
-	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-recon", Parameters: params}); err != nil {
-		t.Fatalf("changed-parameter retry must reconcile: %v", err)
+	_, err = d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-recon", Parameters: params})
+	if status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("changed-parameter retry must be AlreadyExists, got %v", err)
 	}
-	if fq.Buckets[id.BucketName].Versioning != "Suspended" {
-		t.Fatalf("changed-parameter retry did not reconcile versioning: %q", fq.Buckets[id.BucketName].Versioning)
+	if fq.Buckets[id.BucketName].Versioning != "Enabled" {
+		t.Fatalf("conflicting retry changed versioning: %q", fq.Buckets[id.BucketName].Versioning)
 	}
 }
 
@@ -632,11 +664,11 @@ func TestGrant_ACLFailure(t *testing.T) {
 func TestPurge_RetryAfterUnregisterSucceeds(t *testing.T) {
 	d, fq, params := harness(t)
 	ctx := context.Background()
+	params["purgeOnDelete"] = "true"
 	created, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-purge-retry", Parameters: params})
 	if err != nil {
 		t.Fatal(err)
 	}
-	params["purgeOnDelete"] = "true"
 	req := &cosi.DriverDeleteBucketRequest{BucketId: created.BucketId, DeleteContext: params}
 	if _, err := d.DriverDeleteBucket(ctx, req); err != nil {
 		t.Fatal(err)
@@ -654,6 +686,7 @@ func TestPurge_RetryAfterUnregisterSucceeds(t *testing.T) {
 func TestPurge_RetryFinishesAfterPartialFailure(t *testing.T) {
 	d, fq, params := harness(t)
 	ctx := context.Background()
+	params["purgeOnDelete"] = "true"
 	created, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-purge-partial", Parameters: params})
 	if err != nil {
 		t.Fatal(err)
@@ -666,7 +699,6 @@ func TestPurge_RetryFinishesAfterPartialFailure(t *testing.T) {
 		t.Fatalf("created bucket ID lacks durable root identity: %+v", id)
 	}
 
-	params["purgeOnDelete"] = "true"
 	req := &cosi.DriverDeleteBucketRequest{BucketId: created.BucketId, DeleteContext: params}
 	fq.FailTreeDeleteN.Store(1)
 	if _, err := d.DriverDeleteBucket(ctx, req); err == nil {
@@ -1023,19 +1055,24 @@ func TestCreateRejectsRESTPortOutsideProcessBinding(t *testing.T) {
 	}
 }
 
-// The AlreadyExists fallback (pre-create lookup missed, CreateBucket 409s)
-// must reconcile class properties exactly like the other success exits.
+// The AlreadyExists fallback (pre-create lookups missed, CreateBucket 409s)
+// must reconcile class properties exactly like the other success exits when
+// this process issued the interrupted create.
 func TestCreate_ConflictFallbackReconciles(t *testing.T) {
 	d, fq, params := harness(t)
 	ctx := context.Background()
 	params["versioning"] = "Enabled"
-	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-conflict", Parameters: params}); err != nil {
-		t.Fatal(err)
+	// First attempt: the POST commits, then a later step fails, so the
+	// ownership marker is not yet durable.
+	fq.FailPolicyPut = true
+	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-conflict", Parameters: params}); err == nil {
+		t.Fatal("expected injected policy failure")
 	}
+	fq.FailPolicyPut = false
 	fq.Buckets["bc-conflict"].Versioning = ""
-	// Hide the bucket from the pre-create lookup so the retry goes
+	// Hide the bucket from both pre-create lookups so the retry goes
 	// through CreateBucket → 409 → fallback.
-	fq.HideListN.Store(1)
+	fq.HideListN.Store(2)
 	resp, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-conflict", Parameters: params})
 	if err != nil {
 		t.Fatal(err)
@@ -1044,31 +1081,22 @@ func TestCreate_ConflictFallbackReconciles(t *testing.T) {
 	if fq.Buckets[id.BucketName].Versioning != "Enabled" {
 		t.Fatalf("conflict-fallback exit skipped reconcile: versioning=%q", fq.Buckets[id.BucketName].Versioning)
 	}
+	if !id.Managed {
+		t.Fatal("reconciled create must return a managed handle")
+	}
 }
 
-// On legacy Cores (no private-at-create), a retried create must re-assert
-// the deny-by-default policy if it is absent, and must never wipe a policy
-// that carries statements.
+// On legacy Cores (no private-at-create), create writes the deny-by-default
+// policy (with the ownership marker) before reporting the bucket. A later
+// retry reconciles only while the marker proves ownership, and never
+// rewrites a policy that carries statements.
 func TestCreate_LegacyCoreAssertsDenyPolicy(t *testing.T) {
 	fq := fakequmulo.New()
 	t.Cleanup(fq.Close)
 	fq.Version = "Qumulo Core 7.1.0"
 	fq.RejectPrivate = true
-	d := driver.New(config.Driver{
-		Name:            naming.DriverName,
-		DefaultEndpoint: fq.URL,
-		DefaultRegion:   "us-east-1",
-		DefaultBasePath: "/k8s-buckets",
-		VersionFloor:    "5.3.3",
-		DriverNamespace: "qumulo-cosi",
-	}, staticSecrets{"token": []byte(fq.Token)}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), driver.NewTestMetrics())
-	params := map[string]string{
-		"endpoint":                   fq.URL,
-		"credentialsSecretName":      "creds",
-		"credentialsSecretNamespace": "qumulo-cosi",
-		"insecureSkipTLSVerify":      "true",
-		"basePath":                   "/k8s-buckets",
-	}
+	d := newTestDriver(t, fq, func(c *config.Driver) { c.VersionFloor = "5.3.3" })
+	params := baseParams(fq)
 	ctx := context.Background()
 	resp, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-legacy", Parameters: params})
 	if err != nil {
@@ -1080,16 +1108,10 @@ func TestCreate_LegacyCoreAssertsDenyPolicy(t *testing.T) {
 	if etagAfterCreate < 2 {
 		t.Fatalf("legacy create must have PUT the deny-by-default policy (etag=%d)", etagAfterCreate)
 	}
-	// Simulate the crash window: policy lost its lockdown (zero statements).
-	// A retried create must re-assert it (ETag advances).
-	b.Policy = qumulo.EmptyPolicy()
-	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-legacy", Parameters: params}); err != nil {
-		t.Fatal(err)
+	if b.Policy.Version == "" || len(b.Policy.Statement) != 0 || !strings.HasPrefix(b.Policy.ID(), "qumulo-cosi-v1:bc-legacy:") {
+		t.Fatalf("legacy create policy is not deny-by-default with an ownership marker: %+v", b.Policy)
 	}
-	if b.ETag <= etagAfterCreate {
-		t.Fatalf("retried create on legacy Core must re-assert the deny policy (etag %d -> %d)", etagAfterCreate, b.ETag)
-	}
-	// A policy with statements (e.g. grants) must never be wiped.
+	// A grant statement added later must never be wiped by a retried create.
 	b.Policy.Statement = append(b.Policy.Statement, qumulo.PolicyStatement{Sid: "cosi-someone", Effect: "Allow", Action: []string{"s3:GetObject"}})
 	etagWithGrant := b.ETag
 	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-legacy", Parameters: params}); err != nil {
@@ -1101,6 +1123,17 @@ func TestCreate_LegacyCoreAssertsDenyPolicy(t *testing.T) {
 	if len(b.Policy.Statement) != 1 || b.Policy.Statement[0].Sid != "cosi-someone" {
 		t.Fatalf("grant statement was clobbered: %+v", b.Policy.Statement)
 	}
+	// Losing the marker makes ownership unprovable: a retry from a fresh
+	// process must refuse to adopt the bucket and must not write to it.
+	b.Policy = qumulo.EmptyPolicy()
+	etagUnmarked := b.ETag
+	_, err = newTestDriver(t, fq, func(c *config.Driver) { c.VersionFloor = "5.3.3" }).DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-legacy", Parameters: params})
+	if status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("unmarked bucket must not be adopted, got %v", err)
+	}
+	if b.ETag != etagUnmarked {
+		t.Fatalf("rejected adoption wrote the policy (etag %d -> %d)", etagUnmarked, b.ETag)
+	}
 }
 
 // A failed legacy lockdown must leave the registered bucket in place so an
@@ -1111,21 +1144,8 @@ func TestCreate_LegacyLockdownFailureRecoversOnRetry(t *testing.T) {
 	t.Cleanup(fq.Close)
 	fq.Version = "Qumulo Core 7.1.0"
 	fq.RejectPrivate = true
-	d := driver.New(config.Driver{
-		Name:            naming.DriverName,
-		DefaultEndpoint: fq.URL,
-		DefaultRegion:   "us-east-1",
-		DefaultBasePath: "/k8s-buckets",
-		VersionFloor:    "5.3.3",
-		DriverNamespace: "qumulo-cosi",
-	}, staticSecrets{"token": []byte(fq.Token)}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), driver.NewTestMetrics())
-	params := map[string]string{
-		"endpoint":                   fq.URL,
-		"credentialsSecretName":      "creds",
-		"credentialsSecretNamespace": "qumulo-cosi",
-		"insecureSkipTLSVerify":      "true",
-		"basePath":                   "/k8s-buckets",
-	}
+	d := newTestDriver(t, fq, func(c *config.Driver) { c.VersionFloor = "5.3.3" })
+	params := baseParams(fq)
 	ctx := context.Background()
 	fq.FailPolicyPut = true
 	if _, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-legacy-recover", Parameters: params}); err == nil {
@@ -1152,7 +1172,10 @@ func TestCreate_LegacyLockdownFailureRecoversOnRetry(t *testing.T) {
 	}
 }
 
-func TestCreate_LegacyConflictFallbackReconciles(t *testing.T) {
+// A same-name bucket at exactly the derived path that this driver did not
+// create (no ownership marker, no create in flight) is never adopted, even
+// on the legacy create path: AlreadyExists, with nothing written.
+func TestCreate_LegacyUnownedSameNameBucketRejected(t *testing.T) {
 	fq := fakequmulo.New()
 	t.Cleanup(fq.Close)
 	fq.Version = "Qumulo Core 7.1.0"
@@ -1166,33 +1189,26 @@ func TestCreate_LegacyConflictFallbackReconciles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := driver.New(config.Driver{
-		Name: naming.DriverName, DefaultEndpoint: fq.URL, DefaultRegion: "us-east-1",
-		DefaultBasePath: "/k8s-buckets", VersionFloor: "5.3.3", DriverNamespace: "qumulo-cosi",
-	}, staticSecrets{"token": []byte(fq.Token)}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), driver.NewTestMetrics())
-	params := map[string]string{
-		"endpoint": fq.URL, "credentialsSecretName": "creds", "credentialsSecretNamespace": "qumulo-cosi",
-		"insecureSkipTLSVerify": "true", "basePath": "/k8s-buckets", "versioning": "Enabled",
-	}
+	d := newTestDriver(t, fq, func(c *config.Driver) { c.VersionFloor = "5.3.3" })
+	params := baseParams(fq)
+	params["versioning"] = "Enabled"
 	createFS := true
 	if _, err := conn.CreateBucket(ctx, qumulo.CreateBucketRequest{
 		Name: "bc-legacy-conflict", Path: naming.RootPath("/k8s-buckets", "bc-legacy-conflict"), CreateFSPath: &createFS,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Miss the preflight listing, then exercise private-field rejection,
-	// legacy POST conflict, and the conflict reconciliation exit.
-	fq.HideListN.Store(1)
-	resp, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-legacy-conflict", Parameters: params})
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := naming.ParseBucketID(resp.BucketId)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fq.Buckets[id.BucketName].Versioning != "Enabled" {
-		t.Fatalf("legacy conflict path skipped reconciliation: %+v", fq.Buckets[id.BucketName].Bucket)
+	for _, hide := range []int32{0, 1, 2} {
+		fq.HideListN.Store(hide)
+		etag := fq.Buckets["bc-legacy-conflict"].ETag
+		_, err = d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: "bc-legacy-conflict", Parameters: params})
+		if status.Code(err) != codes.AlreadyExists {
+			t.Fatalf("hide=%d: unowned same-name bucket must be AlreadyExists, got %v", hide, err)
+		}
+		b := fq.Buckets["bc-legacy-conflict"]
+		if b.Versioning == "Enabled" || b.ETag != etag {
+			t.Fatalf("hide=%d: rejected create mutated the foreign bucket: %+v etag %d->%d", hide, b.Bucket, etag, b.ETag)
+		}
 	}
 }
 

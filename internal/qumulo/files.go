@@ -1,6 +1,7 @@
 package qumulo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -59,10 +60,18 @@ func (c *Connection) PatchFileMode(ctx context.Context, fsPath, mode string) err
 // whole aces array), and GET may return ACEs without it — so the field must
 // never be omitempty, and PutACL normalizes nil to []. Verified live.
 type ACE struct {
-	Type    string   `json:"type"`
-	Flags   []string `json:"flags"`
-	Trustee string   `json:"trustee"`
-	Rights  []string `json:"rights"`
+	Type           string             `json:"type"`
+	Flags          []string           `json:"flags"`
+	Trustee        string             `json:"trustee"`
+	TrusteeDetails *ACETrusteeDetails `json:"trustee_details,omitempty"`
+	Rights         []string           `json:"rights"`
+}
+
+// ACETrusteeDetails is the typed trustee identity Core returns beside the
+// trustee auth id (7.11 schema). It is round-tripped unchanged.
+type ACETrusteeDetails struct {
+	IDType  string `json:"id_type"`
+	IDValue string `json:"id_value"`
 }
 
 // ACL is PUT/GET /v1/files/{ref}/info/acl (inner document).
@@ -71,14 +80,9 @@ type ACL struct {
 	PosixSpecialPermissions []any    `json:"posix_special_permissions"`
 	ACES                    []ACE    `json:"aces"`
 	ETag                    string   `json:"-"`
-}
 
-type aclGetResponse struct {
-	Generated bool            `json:"generated"`
-	ACL       ACL             `json:"acl"`
-	Control   []string        `json:"control"`
-	ACES      []ACE           `json:"aces"`
-	Raw       json.RawMessage `json:"-"`
+	// Generated reports that Core synthesized this ACL from POSIX mode bits.
+	Generated bool `json:"-"`
 }
 
 var (
@@ -101,18 +105,64 @@ func (c *Connection) GetACL(ctx context.Context, fsPath string) (*ACL, error) {
 	return acl, nil
 }
 
+// decodeACL detects the response shape before decoding. The documented 7.11
+// response wraps the ACL as {"generated", "acl": {...}}; older releases and
+// tools return the ACL members at the top level. Both shapes keep
+// posix_special_permissions so setuid/setgid/sticky bits survive a
+// read-modify-write. Any other shape fails closed: decoding it as an empty
+// ACL and writing that back would wipe every existing entry.
 func decodeACL(raw json.RawMessage) (*ACL, error) {
-	var wrap aclGetResponse
-	if err := json.Unmarshal(raw, &wrap); err != nil {
-		return nil, fmt.Errorf("decode ACL: %w", err)
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("%w: response is not a JSON object", ErrACLMalformed)
 	}
-	if len(wrap.ACL.ACES) > 0 || len(wrap.ACL.Control) > 0 {
-		return &wrap.ACL, nil
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrACLMalformed, err)
 	}
-	if len(wrap.ACES) > 0 || len(wrap.Control) > 0 {
-		return &ACL{Control: wrap.Control, ACES: wrap.ACES}, nil
+	generated := false
+	if g, ok := fields["generated"]; ok && !isJSONNull(g) {
+		if err := json.Unmarshal(g, &generated); err != nil {
+			return nil, fmt.Errorf("%w: generated must be a boolean", ErrACLMalformed)
+		}
 	}
-	return &ACL{Control: []string{"PRESENT"}, ACES: nil}, nil
+	body := trimmed
+	if inner, ok := fields["acl"]; ok {
+		innerTrimmed := bytes.TrimSpace(inner)
+		if len(innerTrimmed) == 0 || innerTrimmed[0] != '{' {
+			return nil, fmt.Errorf("%w: acl element is not an object", ErrACLMalformed)
+		}
+		for _, flat := range []string{"aces", "control", "posix_special_permissions"} {
+			if _, dup := fields[flat]; dup {
+				return nil, fmt.Errorf("%w: response mixes wrapped and flat ACL members", ErrACLMalformed)
+			}
+		}
+		body = innerTrimmed
+		if err := json.Unmarshal(body, &fields); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrACLMalformed, err)
+		}
+	}
+	_, hasACES := fields["aces"]
+	_, hasControl := fields["control"]
+	if !hasACES && !hasControl {
+		return nil, fmt.Errorf("%w: neither aces nor control present", ErrACLMalformed)
+	}
+	if hasACES && !isJSONNull(fields["aces"]) {
+		if t := bytes.TrimSpace(fields["aces"]); len(t) == 0 || t[0] != '[' {
+			return nil, fmt.Errorf("%w: aces must be an array", ErrACLMalformed)
+		}
+	}
+	var acl ACL
+	if err := json.Unmarshal(body, &acl); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrACLMalformed, err)
+	}
+	for i, ace := range acl.ACES {
+		if ace.Trustee == "" {
+			return nil, fmt.Errorf("%w: ACE %d has no trustee", ErrACLMalformed, i)
+		}
+	}
+	acl.Generated = generated
+	return &acl, nil
 }
 
 func (c *Connection) PutACL(ctx context.Context, fsPath string, acl *ACL) error {
@@ -159,10 +209,14 @@ func (c *Connection) GrantDirectoryAccess(ctx context.Context, fsPath, trusteeID
 	if readOnly {
 		rights = fsRightsRO
 	}
-	// Serialize ACL read-modify-write: concurrent grants/revokes on the same
-	// connection could otherwise drop each other's ACEs.
-	c.aclMu.Lock()
-	defer c.aclMu.Unlock()
+	// Serialize ACL read-modify-write per directory across every connection
+	// to the cluster: concurrent grants/revokes could otherwise drop each
+	// other's ACEs when Core supplies no ETag.
+	unlock, err := c.lockObject(ctx, "acl", canonicalLockPath(fsPath))
+	if err != nil {
+		return DirectoryGrantResult{}, err
+	}
+	defer unlock()
 	for attempt := 0; attempt < 4; attempt++ {
 		acl, err := c.GetACL(ctx, fsPath)
 		if err != nil {
@@ -204,8 +258,11 @@ func (c *Connection) RevokeDirectoryAccess(ctx context.Context, fsPath, trusteeI
 	if trusteeID == "" {
 		return nil
 	}
-	c.aclMu.Lock()
-	defer c.aclMu.Unlock()
+	unlock, err := c.lockObject(ctx, "acl", canonicalLockPath(fsPath))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	for attempt := 0; attempt < 4; attempt++ {
 		acl, err := c.GetACL(ctx, fsPath)
 		if err != nil {
