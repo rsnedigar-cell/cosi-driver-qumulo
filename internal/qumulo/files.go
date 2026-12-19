@@ -20,6 +20,7 @@ type FileAttributes struct {
 	Mode  string `json:"mode,omitempty"`
 	Owner string `json:"owner,omitempty"`
 	Type  string `json:"type,omitempty"`
+	Size  string `json:"size,omitempty"`
 }
 
 // encodeFSPath builds the single path-encoded file ref Qumulo expects,
@@ -56,6 +57,21 @@ func (c *Connection) FileAttributes(ctx context.Context, fsPath string) (*FileAt
 	return c.fileAttributes(ctx, fsPath, "")
 }
 
+// FileAttributesByID reads an immutable file identity and rejects path refs.
+func (c *Connection) FileAttributesByID(ctx context.Context, id string) (*FileAttributes, error) {
+	if _, err := fileIDRef(id); err != nil {
+		return nil, err
+	}
+	attrs, err := c.FileAttributes(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if attrs.ID != id {
+		return nil, fmt.Errorf("file id %q resolved to %q", id, attrs.ID)
+	}
+	return attrs, nil
+}
+
 func (c *Connection) fileAttributes(ctx context.Context, ref, snapshotID string) (*FileAttributes, error) {
 	var out FileAttributes
 	query := url.Values{}
@@ -81,89 +97,199 @@ const (
 
 // DirectoryEntry is one child of GET /v1/files/{ref}/entries/.
 type DirectoryEntry struct {
-	Path   string `json:"path"`
-	Name   string `json:"name"`
-	Type   string `json:"type"`
-	ID     string `json:"id"`
-	Mode   string `json:"mode"`
-	Size   string `json:"size"`
-	Target string `json:"symlink_target,omitempty"`
+	Path              string `json:"path"`
+	Name              string `json:"name"`
+	Type              string `json:"type"`
+	ID                string `json:"id"`
+	Mode              string `json:"mode"`
+	Size              string `json:"size"`
+	Target            string `json:"symlink_target,omitempty"`
+	SymlinkTargetType string `json:"symlink_target_type,omitempty"`
+}
+
+// DirectoryListing contains a complete listing and the reported child count.
+type DirectoryListing struct {
+	Path       string           `json:"path"`
+	ID         string           `json:"id"`
+	ChildCount int              `json:"child_count"`
+	Files      []DirectoryEntry `json:"files"`
 }
 
 type directoryEntriesResponse struct {
-	Path   string           `json:"path"`
-	ID     string           `json:"id"`
-	Files  []DirectoryEntry `json:"files"`
-	Paging pageMetadata     `json:"paging"`
+	Path       string           `json:"path"`
+	ID         string           `json:"id"`
+	ChildCount *int             `json:"child_count"`
+	Files      []DirectoryEntry `json:"files"`
+	Paging     struct {
+		Next  *string `json:"next"`
+		After *string `json:"after"`
+	} `json:"paging"`
+	After *string `json:"after"`
 }
 
-// ListDirectoryEntries lists children of a directory, optionally at a snapshot.
-// Pending live lock: paging is modeled with paging.next like other collections.
+// ListDirectoryEntries preserves the original interface for callers.
 func (c *Connection) ListDirectoryEntries(ctx context.Context, ref, snapshotID string) ([]DirectoryEntry, error) {
-	var out []DirectoryEntry
+	listing, err := c.ListDirectory(ctx, ref, snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	return listing.Files, nil
+}
+
+// ListDirectory rejects short, inconsistent or stalled listings rather than
+// treating an incomplete snapshot as a complete restore.
+func (c *Connection) ListDirectory(ctx context.Context, ref, snapshotID string) (*DirectoryListing, error) {
+	out := &DirectoryListing{}
 	query := url.Values{}
 	if snapshotID != "" {
 		query.Set("snapshot", snapshotID)
 	}
 	seen := map[string]struct{}{}
-	for {
+	names := map[string]struct{}{}
+	for n := 0; n < 10000; n++ {
 		var page directoryEntriesResponse
-		q := url.Values{}
-		for k, vs := range query {
-			q[k] = vs
-		}
-		_, err := c.DoJSON(ctx, http.MethodGet, filePath(ref, "/entries/"), q, nil, nil, &page)
-		if err != nil {
+		if _, err := c.DoJSON(ctx, http.MethodGet, filePath(ref, "/entries/"), query, nil, nil, &page); err != nil {
 			return nil, err
 		}
-		out = append(out, page.Files...)
-		after, hasNext, err := nextPageAfter(page.Paging.Next, seen)
-		if err != nil {
-			return nil, err
+		if page.ChildCount == nil || *page.ChildCount < 0 {
+			return nil, fmt.Errorf("%w: missing or invalid child_count", ErrIncompleteDirectory)
 		}
-		if !hasNext {
+		if n == 0 {
+			out.Path, out.ID, out.ChildCount = page.Path, page.ID, *page.ChildCount
+		} else if out.ChildCount != *page.ChildCount || (out.ID != "" && page.ID != "" && out.ID != page.ID) {
+			return nil, fmt.Errorf("%w: directory changed between pages", ErrIncompleteDirectory)
+		}
+		for _, entry := range page.Files {
+			if entry.Name == "" {
+				return nil, fmt.Errorf("%w: entry missing name", ErrIncompleteDirectory)
+			}
+			if _, ok := names[entry.Name]; ok {
+				return nil, fmt.Errorf("%w: duplicate entry %q", ErrIncompleteDirectory, entry.Name)
+			}
+			names[entry.Name] = struct{}{}
+			out.Files = append(out.Files, entry)
+		}
+		after, more, err := nextPageAfter(page.Paging.Next, seen)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrIncompleteDirectory, err)
+		}
+		cursor := page.After
+		if page.Paging.After != nil {
+			cursor = page.Paging.After
+		}
+		if !more && len(out.Files) < out.ChildCount && cursor != nil && *cursor != "" {
+			after = *cursor
+			if _, ok := seen[after]; ok {
+				return nil, fmt.Errorf("%w: repeated cursor %q", ErrIncompleteDirectory, after)
+			}
+			seen[after] = struct{}{}
+			more = true
+		}
+		if !more {
+			if len(out.Files) != out.ChildCount {
+				return nil, fmt.Errorf("%w: got %d of %d entries", ErrIncompleteDirectory, len(out.Files), out.ChildCount)
+			}
 			return out, nil
+		}
+		if len(page.Files) == 0 || len(out.Files) >= out.ChildCount {
+			return nil, fmt.Errorf("%w: inconsistent continuation", ErrIncompleteDirectory)
 		}
 		query.Set("after", after)
 	}
+	return nil, fmt.Errorf("%w: page limit exceeded", ErrIncompleteDirectory)
 }
 
 type copyChunkRequest struct {
 	SourceID       string `json:"source_id,omitempty"`
 	SourcePath     string `json:"source_path,omitempty"`
-	SourceSnapshot qint   `json:"source_snapshot,omitempty"`
+	SourceSnapshot int64  `json:"source_snapshot,omitempty"`
 	SourceOffset   string `json:"source_offset,omitempty"`
 	TargetOffset   string `json:"target_offset,omitempty"`
 	Length         string `json:"length,omitempty"`
+	SourceStreamID string `json:"source_stream_id,omitempty"`
+	SourceETag     string `json:"source_etag,omitempty"`
 }
 
-// CopyFileFromSnapshot copies one file's contents from a snapshot into an
-// already-created destination file using POST /v1/files/{ref}/copy-chunk.
+// CopyFileFromSnapshot copies a file into an already-created destination.
 func (c *Connection) CopyFileFromSnapshot(ctx context.Context, destRef, sourcePath, snapshotID string) error {
+	return c.copyFileFromSnapshot(ctx, destRef, sourcePath, snapshotID, "")
+}
+
+func (c *Connection) copyFileFromSnapshot(ctx context.Context, destRef, sourcePath, snapshotID, size string) error {
 	if strings.TrimSpace(destRef) == "" || strings.TrimSpace(sourcePath) == "" {
 		return fmt.Errorf("copy source and destination are required")
 	}
-	snapNum, err := strconv.Atoi(snapshotID)
-	if err != nil || snapNum <= 0 {
-		return fmt.Errorf("invalid snapshot id %q", snapshotID)
+	if err := validateSnapshotID(snapshotID); err != nil {
+		return err
 	}
-	req := copyChunkRequest{SourceSnapshot: qint(snapNum)}
+	snapNum, err := strconv.ParseInt(snapshotID, 10, 64)
+	if err != nil {
+		return err
+	}
+	if size == "" {
+		attrs, err := c.fileAttributes(ctx, sourcePath, snapshotID)
+		if err != nil {
+			return fmt.Errorf("read snapshot source size: %w", err)
+		}
+		size = attrs.Size
+	}
+	total, err := strconv.ParseUint(size, 10, 63)
+	if err != nil {
+		return fmt.Errorf("snapshot source size %q unavailable or invalid", size)
+	}
+	req := copyChunkRequest{SourceSnapshot: snapNum, SourceOffset: "0", TargetOffset: "0", Length: strconv.FormatUint(total, 10)}
 	if strings.HasPrefix(sourcePath, "/") {
 		req.SourcePath = sourcePath
 	} else {
 		req.SourceID = sourcePath
 	}
-	for {
+	var offset uint64
+	for n := 0; n < 100000; n++ {
 		var out copyChunkRequest
-		_, err := c.DoJSON(ctx, http.MethodPost, filePath(destRef, "/copy-chunk"), nil, nil, req, &out)
-		if err != nil {
+		if _, err := c.DoJSON(ctx, http.MethodPost, filePath(destRef, "/copy-chunk"), nil, nil, req, &out); err != nil {
 			return err
 		}
-		if strings.TrimSpace(out.Length) == "" || out.Length == "0" {
+		if (out.SourceID != "" && out.SourceID != req.SourceID) || (out.SourcePath != "" && out.SourcePath != req.SourcePath) || (out.SourceSnapshot != 0 && out.SourceSnapshot != req.SourceSnapshot) {
+			return fmt.Errorf("copy continuation changed source identity")
+		}
+		so, e1 := strconv.ParseUint(out.SourceOffset, 10, 63)
+		to, e2 := strconv.ParseUint(out.TargetOffset, 10, 63)
+		remaining, e3 := strconv.ParseUint(out.Length, 10, 63)
+		if e1 != nil || e2 != nil || e3 != nil || so != to || so > total || remaining != total-so {
+			return fmt.Errorf("invalid copy continuation offsets or length")
+		}
+		if so < offset || (so == offset && offset < total) {
+			return fmt.Errorf("copy continuation made no progress")
+		}
+		if out.SourceStreamID != "" {
+			if req.SourceStreamID != "" && req.SourceStreamID != out.SourceStreamID {
+				return fmt.Errorf("copy continuation changed stream")
+			}
+			req.SourceStreamID = out.SourceStreamID
+		}
+		if out.SourceETag != "" {
+			if req.SourceETag != "" && req.SourceETag != out.SourceETag {
+				return fmt.Errorf("copy continuation changed source etag")
+			}
+			req.SourceETag = out.SourceETag
+		}
+		if so == total {
+			attrs, err := c.FileAttributes(ctx, destRef)
+			if err != nil {
+				return fmt.Errorf("verify copied destination: %w", err)
+			}
+			actual, err := strconv.ParseUint(attrs.Size, 10, 63)
+			if err != nil || actual != total {
+				return fmt.Errorf("copied destination size %q differs from source size %d", attrs.Size, total)
+			}
 			return nil
 		}
-		req = out
+		offset = so
+		req.SourceOffset = out.SourceOffset
+		req.TargetOffset = out.TargetOffset
+		req.Length = out.Length
 	}
+	return fmt.Errorf("copy continuation limit exceeded")
 }
 
 // PatchFileMode sets the POSIX mode (e.g. "0777") on a directory.

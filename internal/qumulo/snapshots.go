@@ -10,51 +10,50 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
 )
 
 const (
 	// SnapshotNamePrefix is the driver-owned suffix prefix. Qumulo composes
-	// the visible .snapshot name as "<id>_<name_suffix>".
+	// the visible .snapshot name by prepending the snapshot ID.
 	SnapshotNamePrefix = "csi-"
 	snapshotFilterAll  = "all"
 )
 
 // Snapshot is GET/POST /v3/snapshots/.
-//
-// Pending live lock: list responses are modeled as {entries, paging} with a
-// required filter query (documented). id is a JSON number.
 type Snapshot struct {
-	ID           qint    `json:"id"`
+	ID           int64   `json:"id"`
 	Name         string  `json:"name"`
 	Timestamp    string  `json:"timestamp"`
 	SourceFileID string  `json:"source_file_id"`
-	PolicyID     *qint   `json:"policy_id"`
+	PolicyID     *int64  `json:"policy_id"`
 	Expiration   *string `json:"expiration"`
 	InDelete     bool    `json:"in_delete"`
 }
 
 func (s Snapshot) IDString() string {
-	return strconv.Itoa(int(s.ID))
+	return strconv.FormatInt(s.ID, 10)
 }
 
 // NameSuffix is the caller-supplied suffix recovered from the visible name.
 func (s Snapshot) NameSuffix() string {
-	name := s.Name
-	if i := strings.Index(name, "_"); i >= 0 && i+1 < len(name) {
-		return name[i+1:]
+	name := strings.TrimPrefix(s.Name, s.IDString())
+	if name != s.Name {
+		return strings.TrimLeftFunc(name, func(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(r) || unicode.IsSpace(r) })
 	}
-	return name
+	return s.Name
 }
 
 type snapshotListResponse struct {
-	Entries []Snapshot   `json:"entries"`
+	Entries *[]Snapshot  `json:"entries"`
 	Paging  pageMetadata `json:"paging"`
 }
 
 type createSnapshotRequest struct {
-	NameSuffix   string `json:"name_suffix"`
-	SourceFileID string `json:"source_file_id"`
-	Expiration   string `json:"expiration"`
+	NameSuffix   string  `json:"name_suffix"`
+	SourceFileID string  `json:"source_file_id"`
+	Expiration   *string `json:"expiration"`
 }
 
 // CreateSnapshot takes an instantaneous directory snapshot.
@@ -69,12 +68,13 @@ func (c *Connection) CreateSnapshot(ctx context.Context, sourceFileID, nameSuffi
 	_, err := c.DoJSON(ctx, http.MethodPost, "/v3/snapshots/", nil, nil, createSnapshotRequest{
 		NameSuffix:   nameSuffix,
 		SourceFileID: sourceFileID,
-		Expiration:   "",
+		// The schema describes null as a snapshot that never expires.
+		Expiration: nil,
 	}, &out)
 	if err != nil {
 		return nil, err
 	}
-	if out.ID == 0 {
+	if out.ID <= 0 {
 		return nil, fmt.Errorf("Qumulo returned no snapshot id")
 	}
 	return &out, nil
@@ -82,8 +82,8 @@ func (c *Connection) CreateSnapshot(ctx context.Context, sourceFileID, nameSuffi
 
 // GetSnapshot returns one snapshot by numeric id.
 func (c *Connection) GetSnapshot(ctx context.Context, id string) (*Snapshot, error) {
-	if strings.TrimSpace(id) == "" {
-		return nil, fmt.Errorf("snapshot id is required")
+	if err := validateSnapshotID(id); err != nil {
+		return nil, err
 	}
 	var out Snapshot
 	_, err := c.DoJSON(ctx, http.MethodGet, "/v3/snapshots/"+url.PathEscape(id), nil, nil, nil, &out)
@@ -98,13 +98,19 @@ func (c *Connection) ListSnapshots(ctx context.Context, sourceFileID string) ([]
 	var out []Snapshot
 	query := url.Values{"filter": []string{snapshotFilterAll}}
 	seen := map[string]struct{}{}
-	for {
+	for pageNum := 0; ; pageNum++ {
+		if pageNum >= 10000 {
+			return nil, fmt.Errorf("%w: page limit exceeded", ErrSnapshotList)
+		}
 		var page snapshotListResponse
 		_, err := c.DoJSON(ctx, http.MethodGet, "/v3/snapshots/", query, nil, nil, &page)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrSnapshotList, err)
 		}
-		for _, snap := range page.Entries {
+		if page.Entries == nil {
+			return nil, fmt.Errorf("%w: missing entries", ErrSnapshotList)
+		}
+		for _, snap := range *page.Entries {
 			if sourceFileID != "" && snap.SourceFileID != sourceFileID {
 				continue
 			}
@@ -112,7 +118,7 @@ func (c *Connection) ListSnapshots(ctx context.Context, sourceFileID string) ([]
 		}
 		after, hasNext, err := nextPageAfter(page.Paging.Next, seen)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrSnapshotList, err)
 		}
 		if !hasNext {
 			return out, nil
@@ -139,17 +145,57 @@ func (c *Connection) FindSnapshotBySuffix(ctx context.Context, sourceFileID, nam
 	return nil, nil
 }
 
-// DeleteSnapshot removes a snapshot. 404 is success.
+// DeleteSnapshot waits for deletion to be confirmed by a 404. A 202 only
+// accepts the request; a timeout leaves the snapshot protected by the caller.
 func (c *Connection) DeleteSnapshot(ctx context.Context, id string) error {
-	if strings.TrimSpace(id) == "" {
-		return fmt.Errorf("snapshot id is required")
+	return c.DeleteSnapshotIfMatch(ctx, id, "")
+}
+
+// DeleteSnapshotIfMatch optionally supplies Core's conditional deletion validator.
+func (c *Connection) DeleteSnapshotIfMatch(ctx context.Context, id, etag string) error {
+	if err := validateSnapshotID(id); err != nil {
+		return err
 	}
-	_, err := c.DoJSON(ctx, http.MethodDelete, "/v3/snapshots/"+url.PathEscape(id), nil, nil, nil, nil)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var headers http.Header
+	if etag != "" {
+		headers = http.Header{"If-Match": []string{etag}}
+	}
+	_, err := c.DoJSON(ctx, http.MethodDelete, "/v3/snapshots/"+url.PathEscape(id), nil, headers, nil, nil)
 	if err != nil {
 		if api, ok := AsAPIError(err); ok && api.IsNotFound() {
 			return nil
 		}
 		return err
+	}
+	for {
+		_, err = c.GetSnapshot(ctx, id)
+		if err != nil {
+			if api, ok := AsAPIError(err); ok && api.IsNotFound() {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return fmt.Errorf("%w: snapshot %s: %w", ErrSnapshotDeletionInProgress, id, ctx.Err())
+			}
+			return err
+		}
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return fmt.Errorf("%w: snapshot %s: %w", ErrSnapshotDeletionInProgress, id, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+func validateSnapshotID(id string) error {
+	n, err := strconv.ParseUint(id, 10, 63)
+	if err != nil || n == 0 {
+		return fmt.Errorf("invalid snapshot id %q", id)
 	}
 	return nil
 }
@@ -176,6 +222,7 @@ type snapshotCopyJob struct {
 	dstPath string
 	srcID   string
 	mode    string
+	size    string
 }
 
 // CopySnapshotTree walks a snapshot (skipping .snapshot) and copies files
@@ -259,7 +306,7 @@ loop:
 				queue = append(queue, walkItem{srcRef: srcRef, srcPath: childSrc, dstPath: childDst})
 			case FileTypeFile:
 				select {
-				case jobs <- snapshotCopyJob{srcPath: childSrc, dstPath: childDst, srcID: entry.ID, mode: entry.Mode}:
+				case jobs <- snapshotCopyJob{srcPath: childSrc, dstPath: childDst, srcID: entry.ID, mode: entry.Mode, size: entry.Size}:
 				case copyErr = <-errCh:
 					break loop
 				case <-ctx.Done():
@@ -268,6 +315,8 @@ loop:
 				}
 			default:
 				c.skipSpecial(entry)
+				copyErr = fmt.Errorf("unsupported snapshot entry %q of type %q", entry.Name, entry.Type)
+				break loop
 			}
 		}
 	}
@@ -298,25 +347,21 @@ func (c *Connection) copySnapshotFile(ctx context.Context, job snapshotCopyJob, 
 	}
 	created, err := c.CreateFile(ctx, parent, name)
 	if err != nil {
-		if api, ok := AsAPIError(err); ok && api.IsClass(ErrClassFSEntryExists) {
-			created, err = c.FileAttributes(ctx, job.dstPath)
-			if err != nil {
-				return err
-			}
-		} else {
-			return err
-		}
+		return fmt.Errorf("create restore file %s: %w", job.dstPath, err)
 	}
+
 	destRef := job.dstPath
 	if created != nil && created.ID != "" {
 		destRef = created.ID
 	}
 	if job.mode != "" && created != nil {
-		_ = c.PatchFileMode(ctx, job.dstPath, job.mode)
+		if err := c.PatchFileMode(ctx, job.dstPath, job.mode); err != nil {
+			return fmt.Errorf("set restore file mode: %w", err)
+		}
 	}
-	src := job.srcPath
+	src := job.srcID
 	if src == "" {
-		src = job.srcID
+		src = job.srcPath
 	}
-	return c.CopyFileFromSnapshot(ctx, destRef, src, snapshotID)
+	return c.copyFileFromSnapshot(ctx, destRef, src, snapshotID, job.size)
 }

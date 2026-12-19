@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,12 +68,22 @@ type Server struct {
 	TombstoneDeletedKeys bool
 	tombstonedKeys       []qumulo.AccessKey
 
-	FileTypes     map[string]string
-	FileBodies    map[string][]byte
-	Snapshots     []qumulo.Snapshot
-	SnapshotTrees map[int]map[string]fakeNode
-	FailCopy      bool
-	snapshotSeq   atomic.Int64
+	FileTypes               map[string]string
+	FileBodies              map[string][]byte
+	fileVerifiers           map[string]string
+	Snapshots               []qumulo.Snapshot
+	SnapshotTrees           map[int]map[string]fakeNode
+	FailCopy                bool
+	DirectoryPageSize       int
+	DirectoryMissingPaging  bool
+	DirectoryShortReply     bool
+	CopyChunkSize           int
+	CopyStall               bool
+	CopyEmptyReply          bool
+	SnapshotDeletePolls     int
+	snapshotDeleteRemaining map[int]int
+	FailSnapshotList        bool
+	snapshotSeq             atomic.Int64
 }
 
 type fakeNode struct {
@@ -111,23 +122,25 @@ type treeDeleteState struct {
 
 func New() *Server {
 	s := &Server{
-		Version:        "Qumulo Core 7.9.2.1",
-		S3Enabled:      true,
-		S3BasePath:     "/",
-		RequireAuth:    true,
-		Token:          "test-token",
-		Buckets:        map[string]*bucketState{},
-		Users:          map[string]*userState{},
-		Quota:          map[string]int64{},
-		Files:          map[string]string{},
-		FileTypes:      map[string]string{},
-		FileBodies:     map[string][]byte{},
-		Modes:          map[string]string{},
-		ACLs:           map[string]*qumulo.ACL{},
-		Exports:        map[string]*fileProtocolResource{},
-		Shares:         map[string]*fileProtocolResource{},
-		SnapshotTrees:  map[int]map[string]fakeNode{},
-		treeDeleteJobs: map[string]*treeDeleteState{},
+		Version:                 "Qumulo Core 7.9.2.1",
+		S3Enabled:               true,
+		S3BasePath:              "/",
+		RequireAuth:             true,
+		Token:                   "test-token",
+		Buckets:                 map[string]*bucketState{},
+		Users:                   map[string]*userState{},
+		Quota:                   map[string]int64{},
+		Files:                   map[string]string{},
+		FileTypes:               map[string]string{},
+		FileBodies:              map[string][]byte{},
+		fileVerifiers:           map[string]string{},
+		Modes:                   map[string]string{},
+		ACLs:                    map[string]*qumulo.ACL{},
+		Exports:                 map[string]*fileProtocolResource{},
+		Shares:                  map[string]*fileProtocolResource{},
+		SnapshotTrees:           map[int]map[string]fakeNode{},
+		snapshotDeleteRemaining: map[int]int{},
+		treeDeleteJobs:          map[string]*treeDeleteState{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/session/login", s.login)
@@ -568,6 +581,19 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 	p, suffix := parseFileRef(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Snapshot file IDs continue to resolve against the frozen tree.
+	if snapshot := r.URL.Query().Get("snapshot"); snapshot != "" {
+		snapID, _ := strconv.Atoi(snapshot)
+		raw := strings.TrimPrefix(r.URL.Path, "/v1/files/")
+		if !strings.HasPrefix(raw, "/") {
+			for filePath, node := range s.SnapshotTrees[snapID] {
+				if node.ID == strings.TrimPrefix(p, "/") {
+					p = filePath
+					break
+				}
+			}
+		}
+	}
 	// A leading slash in the decoded ref denotes a path. Bare refs denote
 	// IDs, so a missing ID cannot resolve to a similarly named path.
 	rawRef := strings.TrimPrefix(r.URL.Path, "/v1/files/")
@@ -585,12 +611,21 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if !found {
+		if !found && r.URL.Query().Get("snapshot") == "" {
 			writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "no file")
 			return
 		}
 	}
 	id, ok := s.lookupFile(p)
+	if snapshot := r.URL.Query().Get("snapshot"); snapshot != "" {
+		snapID, _ := strconv.Atoi(snapshot)
+		node, found := s.SnapshotTrees[snapID][p]
+		if found {
+			id, ok = node.ID, true
+		} else {
+			ok = false
+		}
+	}
 	if !ok {
 		writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "no file")
 		return
@@ -609,7 +644,16 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			if mode == "" {
 				mode = "0755"
 			}
-			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: "FS_FILE_TYPE_DIRECTORY", Mode: mode})
+			typ, body := s.FileTypes[p], s.FileBodies[p]
+			if snapshot := r.URL.Query().Get("snapshot"); snapshot != "" {
+				snapID, _ := strconv.Atoi(snapshot)
+				node := s.SnapshotTrees[snapID][p]
+				typ, body, mode = node.Type, node.Body, node.Mode
+			}
+			if typ == "" {
+				typ = qumulo.FileTypeDirectory
+			}
+			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: typ, Mode: mode, Size: strconv.Itoa(len(body))})
 		case http.MethodPatch:
 			var in struct {
 				Mode string `json:"mode"`
@@ -718,14 +762,39 @@ func (s *Server) fileEntries(w http.ResponseWriter, r *http.Request, parent, par
 				continue
 			}
 			files = append(files, qumulo.DirectoryEntry{
-				Path: node.Path, Name: node.Name, Type: node.Type, ID: node.ID, Mode: node.Mode,
+				Path: node.Path, Name: node.Name, Type: node.Type, ID: node.ID, Mode: node.Mode, Size: strconv.Itoa(len(node.Body)),
 			})
 		}
-		writeJSON(w, 200, map[string]any{"path": parent, "id": parentID, "files": files})
+		sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+		total := len(files)
+		start := 0
+		if cursor := r.URL.Query().Get("after"); cursor != "" {
+			start, _ = strconv.Atoi(cursor)
+		}
+		if start < 0 || start > total {
+			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid cursor")
+			return
+		}
+		end := total
+		if s.DirectoryPageSize > 0 && end > start+s.DirectoryPageSize {
+			end = start + s.DirectoryPageSize
+		}
+		if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && limit > 0 && end > start+limit {
+			end = start + limit
+		}
+		if s.DirectoryShortReply && end > start {
+			end--
+		}
+		response := map[string]any{"path": parent, "id": parentID, "child_count": total, "files": files[start:end], "file_acls": nil}
+		if end < total && !s.DirectoryMissingPaging && !s.DirectoryShortReply {
+			response["paging"] = map[string]any{"next": "?after=" + strconv.Itoa(end)}
+		}
+		writeJSON(w, 200, response)
 	case http.MethodPost:
 		var in struct {
-			Name   string `json:"name"`
-			Action string `json:"action"`
+			Name     string `json:"name"`
+			Action   string `json:"action"`
+			Verifier string `json:"verifier"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || (in.Action != "CREATE_DIRECTORY" && in.Action != "CREATE_FILE") || in.Name == "" || in.Name == "." || in.Name == ".." || strings.ContainsAny(in.Name, "/\\\x00\r\n") {
 			writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "invalid entry request")
@@ -737,7 +806,11 @@ func (s *Server) fileEntries(w http.ResponseWriter, r *http.Request, parent, par
 		} else {
 			child = strings.TrimRight(parent, "/") + "/" + in.Name
 		}
-		if _, exists := s.Files[child]; exists {
+		if existing, exists := s.Files[child]; exists {
+			if in.Action == "CREATE_FILE" && in.Verifier != "" && in.Verifier != "0" && s.fileVerifiers[child] == in.Verifier {
+				writeJSON(w, 200, qumulo.FileAttributes{ID: existing, Path: child, Name: in.Name, Type: qumulo.FileTypeFile, Mode: s.Modes[child]})
+				return
+			}
 			writeErr(w, 409, qumulo.ErrClassFSEntryExists, "exists")
 			return
 		}
@@ -760,6 +833,9 @@ func (s *Server) fileEntries(w http.ResponseWriter, r *http.Request, parent, par
 		if in.Action == "CREATE_FILE" {
 			typ = qumulo.FileTypeFile
 			s.FileBodies[child] = []byte{}
+			if in.Verifier != "" && in.Verifier != "0" {
+				s.fileVerifiers[child] = in.Verifier
+			}
 		}
 		s.Files[child] = id
 		s.FileTypes[child] = typ
@@ -783,15 +859,32 @@ func (s *Server) copyChunk(w http.ResponseWriter, r *http.Request, dest string) 
 		SourceID       string `json:"source_id"`
 		SourcePath     string `json:"source_path"`
 		SourceSnapshot int    `json:"source_snapshot"`
+		SourceOffset   string `json:"source_offset"`
+		TargetOffset   string `json:"target_offset"`
+		Length         string `json:"length"`
+		SourceStreamID string `json:"source_stream_id"`
+		SourceETag     string `json:"source_etag"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&in)
+	if json.NewDecoder(r.Body).Decode(&in) != nil || (in.SourceID == "") == (in.SourcePath == "") {
+		writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid source")
+		return
+	}
 	srcPath := in.SourcePath
-	if srcPath == "" {
-		srcPath = s.pathForID(in.SourceID)
+	tree := s.SnapshotTrees[in.SourceSnapshot]
+	if in.SourceID != "" {
+		if in.SourceSnapshot != 0 {
+			for p, node := range tree {
+				if node.ID == in.SourceID {
+					srcPath = p
+					break
+				}
+			}
+		} else {
+			srcPath = s.pathForID(in.SourceID)
+		}
 	}
 	var body []byte
 	if in.SourceSnapshot != 0 {
-		tree := s.SnapshotTrees[in.SourceSnapshot]
 		node, ok := tree[srcPath]
 		if !ok {
 			writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "snapshot source missing")
@@ -801,8 +894,54 @@ func (s *Server) copyChunk(w http.ResponseWriter, r *http.Request, dest string) 
 	} else {
 		body = s.FileBodies[srcPath]
 	}
-	s.FileBodies[dest] = append([]byte(nil), body...)
-	writeJSON(w, 200, map[string]any{})
+	parse := func(v string, d int) (int, error) {
+		if v == "" {
+			return d, nil
+		}
+		n, e := strconv.Atoi(v)
+		if e != nil || n < 0 {
+			return 0, fmt.Errorf("invalid offset")
+		}
+		return n, nil
+	}
+	from, e1 := parse(in.SourceOffset, 0)
+	to, e2 := parse(in.TargetOffset, 0)
+	length, e3 := parse(in.Length, len(body)-from)
+	if e1 != nil || e2 != nil || e3 != nil || from > len(body) || to > len(s.FileBodies[dest]) {
+		writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid range")
+		return
+	}
+	if from > 0 && (in.SourceStreamID != "default" || in.SourceETag != "frozen") {
+		writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "missing continuation validators")
+		return
+	}
+	count := length
+	if count > len(body)-from {
+		count = len(body) - from
+	}
+	if s.CopyChunkSize > 0 && count > s.CopyChunkSize {
+		count = s.CopyChunkSize
+	}
+	if s.CopyStall {
+		count = 0
+	}
+	dst := s.FileBodies[dest]
+	if len(dst) < to+count {
+		dst = append(dst, make([]byte, to+count-len(dst))...)
+	}
+	copy(dst[to:to+count], body[from:from+count])
+	s.FileBodies[dest] = dst
+	if s.CopyEmptyReply {
+		writeJSON(w, 200, map[string]any{})
+		return
+	}
+	response := map[string]any{"source_snapshot": in.SourceSnapshot, "source_offset": strconv.Itoa(from + count), "target_offset": strconv.Itoa(to + count), "length": strconv.Itoa(length - count), "source_stream_id": "default", "source_etag": "frozen"}
+	if in.SourceID != "" {
+		response["source_id"] = in.SourceID
+	} else {
+		response["source_path"] = in.SourcePath
+	}
+	writeJSON(w, 200, response)
 }
 
 func (s *Server) liveNodes() map[string]fakeNode {
@@ -839,17 +978,30 @@ func (s *Server) snapshots(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v3/snapshots/")
 	switch {
 	case rest == "" && r.Method == http.MethodGet:
-		if r.URL.Query().Get("filter") == "" {
+		if filter := r.URL.Query().Get("filter"); filter != "all" && filter != "exclude_in_delete" && filter != "only_in_delete" {
 			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "filter is required")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"entries": s.Snapshots, "paging": map[string]any{"next": nil}})
+		if s.FailSnapshotList {
+			writeErr(w, 500, "internal_error", "injected list failure")
+			return
+		}
+		entries := make([]qumulo.Snapshot, 0)
+		for _, snap := range s.Snapshots {
+			filter := r.URL.Query().Get("filter")
+			if (filter == "exclude_in_delete" && snap.InDelete) || (filter == "only_in_delete" && !snap.InDelete) {
+				continue
+			}
+			entries = append(entries, snap)
+		}
+		writeJSON(w, 200, map[string]any{"entries": entries})
 	case rest == "" && r.Method == http.MethodPost:
 		var in struct {
-			NameSuffix   string `json:"name_suffix"`
-			SourceFileID string `json:"source_file_id"`
+			NameSuffix   string  `json:"name_suffix"`
+			SourceFileID string  `json:"source_file_id"`
+			Expiration   *string `json:"expiration"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.SourceFileID == "" || in.NameSuffix == "" {
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.SourceFileID == "" || in.NameSuffix == "" || (in.Expiration != nil && *in.Expiration == "") {
 			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid snapshot create")
 			return
 		}
@@ -873,8 +1025,17 @@ func (s *Server) snapshots(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid id")
 			return
 		}
-		for _, snap := range s.Snapshots {
+		for i, snap := range s.Snapshots {
 			if snap.IDString() == strconv.Itoa(id) {
+				if snap.InDelete {
+					if s.snapshotDeleteRemaining[id] <= 0 {
+						s.Snapshots = append(s.Snapshots[:i], s.Snapshots[i+1:]...)
+						delete(s.SnapshotTrees, id)
+						delete(s.snapshotDeleteRemaining, id)
+						break
+					}
+					s.snapshotDeleteRemaining[id]--
+				}
 				writeJSON(w, 200, snap)
 				return
 			}
@@ -886,22 +1047,17 @@ func (s *Server) snapshots(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid id")
 			return
 		}
-		kept := s.Snapshots[:0]
-		found := false
-		for _, snap := range s.Snapshots {
-			if snap.IDString() == strconv.Itoa(id) {
-				found = true
-				continue
+		for i := range s.Snapshots {
+			if s.Snapshots[i].IDString() == strconv.Itoa(id) {
+				if !s.Snapshots[i].InDelete {
+					s.Snapshots[i].InDelete = true
+					s.snapshotDeleteRemaining[id] = s.SnapshotDeletePolls
+				}
+				writeJSON(w, 202, s.Snapshots[i])
+				return
 			}
-			kept = append(kept, snap)
 		}
-		s.Snapshots = kept
-		delete(s.SnapshotTrees, id)
-		if !found {
-			writeErr(w, 404, qumulo.ErrClassRESTNotFound, "snapshot not found")
-			return
-		}
-		w.WriteHeader(202)
+		writeErr(w, 404, qumulo.ErrClassRESTNotFound, "snapshot not found")
 	default:
 		w.WriteHeader(405)
 	}
