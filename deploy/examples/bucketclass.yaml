@@ -14,8 +14,9 @@ parameters:
   basePath: "/k8s-buckets"
   deleteRootDir: "true"
   purgeOnDelete: "false"
-  # Keep verification enabled. Mount ca.crt for a private CA; use "true" only
-  # for a disposable lab.
+  # Keep verification enabled and matching the driver level. Mount ca.crt
+  # for a private CA (auto-detected). A class-only "true" is rejected unless
+  # the driver-level QUMULO_INSECURE_SKIP_TLS_VERIFY is also true (lab only).
   insecureSkipTLSVerify: "false"
   region: "us-east-1"
   # Optional. Leave unset for a first bring-up.

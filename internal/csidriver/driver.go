@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -33,8 +34,10 @@ type Driver struct {
 	log       *slog.Logger
 	createMu  sync.Mutex
 	creates   map[string]*createNameLock
+	pending   map[string]string
 	targetMu  sync.Mutex
 	targets   map[string]*nodeTargetLock
+	metrics   *csiMetrics
 }
 
 type createNameLock struct {
@@ -52,13 +55,18 @@ func New(cfg Config, log *slog.Logger) *Driver {
 	if log == nil {
 		log = slog.Default()
 	}
+	metrics := newCSIMetrics()
+	connector := newQumuloConnector(cfg, log)
+	connector.metrics = metrics
 	return &Driver{
 		cfg:       cfg,
-		connector: newQumuloConnector(cfg, log),
+		connector: connector,
 		mounter:   newPlatformMounter(),
 		log:       log,
 		creates:   map[string]*createNameLock{},
+		pending:   map[string]string{},
 		targets:   map[string]*nodeTargetLock{},
+		metrics:   metrics,
 	}
 }
 
@@ -128,7 +136,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if _, err := backend.EnsureVersion(ctx, d.cfg.VersionFloor); err != nil {
 		return nil, toGRPCError(err)
 	}
-	if err := backend.CheckVolume(ctx, opts); err != nil {
+	if err := backend.CheckVolume(ctx, &opts); err != nil {
 		return nil, toGRPCError(err)
 	}
 	// Establish the path without mutating its permissions. The protocol
@@ -136,13 +144,41 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	// CreateVolume specification. Applying the requested mode before winning
 	// that claim would let an incompatible request racing during an HA leader
 	// handoff chmod the eventual winner's directory.
-	attrs, err := backend.EnsureDirectory(ctx, opts.FSPath, "")
+	claimed := opts.OriginalDirectoryID != ""
+	var attrs *qumulo.FileAttributes
+	if !claimed {
+		d.createMu.Lock()
+		pendingID := d.pending[opts.FSPath]
+		d.createMu.Unlock()
+		if pendingID != "" {
+			if pendingBackend, ok := backend.(interface {
+				EnsurePendingDirectory(context.Context, string, string) (*qumulo.FileAttributes, error)
+			}); ok {
+				attrs, err = pendingBackend.EnsurePendingDirectory(ctx, opts.FSPath, pendingID)
+			} else {
+				attrs, err = backend.EnsureOwnedDirectory(ctx, opts.FSPath, pendingID)
+			}
+		} else {
+			attrs, err = backend.EnsureOwnedDirectory(ctx, opts.FSPath, "")
+		}
+	} else {
+		attrs, err = backend.EnsureOwnedDirectory(ctx, opts.FSPath, opts.OriginalDirectoryID)
+	}
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
 	if attrs == nil || attrs.ID == "" {
 		return nil, status.Error(codes.Internal, "Qumulo returned no file ID for the volume directory")
 	}
+	if !claimed {
+		d.createMu.Lock()
+		if d.pending == nil {
+			d.pending = make(map[string]string)
+		}
+		d.pending[opts.FSPath] = attrs.ID
+		d.createMu.Unlock()
+	}
+	opts.OriginalDirectoryID = attrs.ID
 	var resource storageResource
 	switch opts.Protocol {
 	case protocolNFS:
@@ -151,12 +187,32 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		resource, err = backend.EnsureSMB(ctx, opts)
 	}
 	if err != nil {
+		if !claimed {
+			if cleanup, ok := backend.(interface {
+				CleanupUnclaimedDirectory(context.Context, volumeOptions, string) (bool, error)
+			}); ok {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				removed, cleanupErr := cleanup.CleanupUnclaimedDirectory(cleanupCtx, opts, attrs.ID)
+				cancel()
+				if cleanupErr != nil {
+					d.log.Warn("cleanup of unclaimed volume directory failed", "path", opts.FSPath, "err", cleanupErr)
+				}
+				if removed {
+					d.createMu.Lock()
+					delete(d.pending, opts.FSPath)
+					d.createMu.Unlock()
+				}
+			}
+		}
 		return nil, toGRPCError(err)
 	}
 	if resource.ID == "" || resource.Name == "" {
 		return nil, status.Error(codes.Internal, "Qumulo returned an incomplete file share identity")
 	}
-	configuredAttrs, err := backend.EnsureDirectory(ctx, opts.FSPath, opts.DirectoryMode)
+	d.createMu.Lock()
+	delete(d.pending, opts.FSPath)
+	d.createMu.Unlock()
+	configuredAttrs, err := backend.SetDirectoryMode(ctx, opts.FSPath, attrs.ID, opts.DirectoryMode)
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -197,6 +253,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		DeleteData:      opts.DeleteData,
 		NFSVersion:      opts.NFSVersion,
 		SMBEncrypted:    opts.SMBRequireEncryption,
+		BoundDirectory:  true,
 	}
 	// Revalidate immediately before returning so a concurrent HA replica that
 	// has durably claimed deletion cannot leave CreateVolume reporting a stale
@@ -463,7 +520,7 @@ func validateVolumeCapabilities(proto protocol, caps []*csi.VolumeCapability) er
 				return err
 			}
 		}
-		if _, err := sanitizedMountFlags(cap.GetMount().GetMountFlags()); err != nil {
+		if err := validateProtocolMountFlags(proto, cap.GetMount().GetMountFlags()); err != nil {
 			return err
 		}
 	}

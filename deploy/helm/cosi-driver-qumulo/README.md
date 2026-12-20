@@ -29,9 +29,37 @@ helm install qumulo-cosi . \
 ```
 
 REST TLS verification is enabled by default. Include the CA that issued the
-Qumulo certificate, or use a publicly trusted certificate. The lab-only
-escape hatch is `--set csi.insecureSkipTLSVerify=true` (and the corresponding
-COSI class setting when COSI is also used).
+Qumulo certificate as `ca.crt` in the credentials Secret — a mounted
+`ca.crt` is auto-detected for COSI, so no `qumulo.caFile` is needed (set it
+only for a CA mounted outside the Secret); for CSI use
+`--set csi.caFile=/etc/qumulo/ca.crt` (mounted from the CSI Secret), or use
+a publicly trusted certificate. The lab-only escape hatch is
+`--set qumulo.insecureSkipTLSVerify=true` / `--set csi.insecureSkipTLSVerify=true`
+(driver level only — a BucketClass `insecureSkipTLSVerify` that differs
+from it is rejected); never use it outside a disposable lab.
+
+Before enabling managed COSI creation or Grant,
+[qualify policy writes](../../../docs/install.md#qualify-policy-writes).
+Set `qumulo.policyIfMatchVerified=true` only after checking stale-write
+rejection on the target Core build. Otherwise use the exclusive writer
+option only if no other writer can intervene. Both default to false.
+
+Other COSI driver options include `qumulo.allowUnconditionalPolicyWrites`
+(policy writes without an ETag; render fails unless `replicaCount=1`),
+`qumulo.allowTokenPasswordOverlap` (transition-only tolerance for a
+token+password Secret — both drivers reject that combination by default),
+and `qumulo.credentialsSecretName`/`qumulo.credentialsSecretNamespace`
+(driver-level credentials Secret for every RPC; requires a custom
+deployment mounting a ServiceAccount token into the driver container). CSI
+has no equivalents for these three.
+
+CSI uses its own credentials Secret (`qumulo-csi-creds` by default, override
+with `csi.existingSecret`), separate from the COSI Secret. Set
+`cosi.enabled=false` for a CSI-only release.
+
+CSI sidecar images (`csi.controller.provisionerImage`, `csi-resizer`,
+livenessprobe, `csi-node.registrarImage`) are digest-pinned and must match
+`deploy/csi/*.yaml`; they are qualified against Kubernetes 1.37/1.38.
 
 Before enabling the bundled SMB StorageClass, create its separate data-plane
 login with `qq auth_add_user --name k8s-smb --password` (interactive prompt),

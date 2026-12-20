@@ -3,6 +3,7 @@ package qumulo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -319,5 +320,159 @@ func TestNFSExportRejectsControlCharacters(t *testing.T) {
 	_, err := conn.CreateNFSExport(context.Background(), NFSExportRequest{ExportPath: "/bad\nexport", FSPath: "/data"}, false)
 	if err == nil || !strings.Contains(err.Error(), "control character") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func tlsRule(hosts []string, requireTLS *bool) NFSRestriction {
+	return NFSRestriction{
+		HostRestrictions:           hosts,
+		RequiredAuthenticationMode: NFSAuthNone,
+		UserMapping:                NFSMapRoot,
+		RequireTLS:                 requireTLS,
+	}
+}
+
+func TestNFSRestrictionRequireTLSWireShape(t *testing.T) {
+	b, err := json.Marshal(tlsRule([]string{"10.0.0.0/24"}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "require_tls") {
+		t.Fatalf("unspecified require_tls must be omitted: %s", b)
+	}
+	b, _ = json.Marshal(tlsRule(nil, ptr(false)))
+	if !strings.Contains(string(b), `"require_tls":false`) {
+		t.Fatalf("explicit false must be sent: %s", b)
+	}
+	var r NFSRestriction
+	if err := json.Unmarshal([]byte(`{"host_restrictions":[],"require_tls":true}`), &r); err != nil || r.RequireTLS == nil || !*r.RequireTLS {
+		t.Fatalf("require_tls not decoded: %+v %v", r, err)
+	}
+}
+
+func TestNFSExportPatchPreservesRequireTLS(t *testing.T) {
+	hosts := []string{"10.0.0.0/24", "10.0.1.0/24"}
+	current := NFSExport{
+		ExportPath: "/e", FSPath: "/d", Description: "old",
+		Restrictions: []NFSRestriction{tlsRule(hosts, ptr(true))},
+	}
+
+	t.Run("unspecified inherits and is not a change", func(t *testing.T) {
+		desired := NFSExportRequest{ExportPath: "/e", FSPath: "/d", Description: "new",
+			Restrictions: []NFSRestriction{tlsRule([]string{"10.0.1.0/24", "10.0.0.0/24"}, nil)}}
+		// Host order differs only; the rule must still be matched.
+		desired.Restrictions[0].HostRestrictions = hosts
+		patch, changed, err := nfsExportPatch(current, desired)
+		if err != nil || !changed {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if patch.Restrictions != nil {
+			t.Fatalf("restrictions rewritten although only description changed: %+v", *patch.Restrictions)
+		}
+	})
+	t.Run("other restriction change keeps TLS", func(t *testing.T) {
+		rule := tlsRule(hosts, nil)
+		rule.ReadOnly = true
+		desired := NFSExportRequest{ExportPath: "/e", FSPath: "/d", Description: "old", Restrictions: []NFSRestriction{rule}}
+		patch, changed, err := nfsExportPatch(current, desired)
+		if err != nil || !changed || patch.Restrictions == nil {
+			t.Fatalf("changed=%v err=%v patch=%+v", changed, err, patch)
+		}
+		got := (*patch.Restrictions)[0]
+		if got.RequireTLS == nil || !*got.RequireTLS || !got.ReadOnly {
+			t.Fatalf("require_tls dropped: %+v", got)
+		}
+		if desired.Restrictions[0].RequireTLS != nil {
+			t.Fatal("caller's desired request was mutated")
+		}
+	})
+	t.Run("explicit downgrade is honored", func(t *testing.T) {
+		desired := NFSExportRequest{ExportPath: "/e", FSPath: "/d", Description: "old", Restrictions: []NFSRestriction{tlsRule(hosts, ptr(false))}}
+		patch, changed, err := nfsExportPatch(current, desired)
+		if err != nil || !changed || patch.Restrictions == nil {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		b, _ := json.Marshal(patch)
+		if !strings.Contains(string(b), `"require_tls":false`) {
+			t.Fatalf("explicit downgrade not sent: %s", b)
+		}
+	})
+	t.Run("ambiguous existing rules refused", func(t *testing.T) {
+		ambiguous := current
+		ambiguous.Restrictions = []NFSRestriction{tlsRule(hosts, ptr(true)), tlsRule(hosts, nil)}
+		desired := NFSExportRequest{ExportPath: "/e", FSPath: "/d", Restrictions: []NFSRestriction{tlsRule(hosts, nil)}}
+		if _, _, err := nfsExportPatch(ambiguous, desired); err == nil || !strings.Contains(err.Error(), "disagree") {
+			t.Fatalf("err=%v", err)
+		}
+	})
+	t.Run("implicit drop of a TLS rule refused", func(t *testing.T) {
+		desired := NFSExportRequest{ExportPath: "/e", FSPath: "/d", Restrictions: []NFSRestriction{tlsRule([]string{"192.168.0.0/16"}, nil)}}
+		if _, _, err := nfsExportPatch(current, desired); err == nil || !strings.Contains(err.Error(), "drop") {
+			t.Fatalf("err=%v", err)
+		}
+		desired.Restrictions[0].RequireTLS = ptr(false)
+		if _, _, err := nfsExportPatch(current, desired); err != nil {
+			t.Fatalf("explicit replacement must be allowed: %v", err)
+		}
+	})
+	t.Run("absent and false are equivalent", func(t *testing.T) {
+		plain := current
+		plain.Restrictions = []NFSRestriction{tlsRule(hosts, ptr(false))}
+		desired := NFSExportRequest{ExportPath: "/e", FSPath: "/d", Description: "old", Restrictions: []NFSRestriction{tlsRule(hosts, nil)}}
+		if _, changed, err := nfsExportPatch(plain, desired); err != nil || changed {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+	})
+}
+
+func TestEnsureNFSExportReconcileKeepsRequireTLSAndUsesIfMatch(t *testing.T) {
+	hosts := []string{"10.0.0.0/24"}
+	var patchBody map[string]any
+	var ifMatch string
+	conn := newProtocolTestConnection(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set(headerETag, `"e7"`)
+			writeProtocolJSON(t, w, http.StatusOK, NFSExport{ID: "5", ExportPath: "/e", FSPath: "/d", Description: "old",
+				Restrictions: []NFSRestriction{tlsRule(hosts, ptr(true))}})
+		case http.MethodPatch:
+			ifMatch = r.Header.Get(headerIfMatch)
+			_ = json.NewDecoder(r.Body).Decode(&patchBody)
+			writeProtocolJSON(t, w, http.StatusOK, NFSExport{ID: "5", ExportPath: "/e", FSPath: "/d", Description: "new"})
+		default:
+			t.Errorf("unexpected %s", r.Method)
+		}
+	})
+	rule := tlsRule(hosts, nil)
+	rule.ReadOnly = true
+	if _, _, err := conn.EnsureNFSExport(context.Background(), NFSExportRequest{ExportPath: "/e", FSPath: "/d", Description: "new", Restrictions: []NFSRestriction{rule}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if ifMatch != `"e7"` {
+		t.Fatalf("If-Match=%q", ifMatch)
+	}
+	rs, _ := patchBody["restrictions"].([]any)
+	if len(rs) != 1 || rs[0].(map[string]any)["require_tls"] != true {
+		t.Fatalf("reconcile dropped require_tls: %v", patchBody)
+	}
+}
+
+func TestNFSWritesRequireUsableETag(t *testing.T) {
+	var mutations atomic.Int32
+	conn := newProtocolTestConnection(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			mutations.Add(1)
+		}
+		writeProtocolJSON(t, w, http.StatusOK, NFSExport{ID: "5", ExportPath: "/e", FSPath: "/d", Description: "old"})
+	})
+	_, _, err := conn.EnsureNFSExport(context.Background(), NFSExportRequest{ExportPath: "/e", FSPath: "/d", Description: "new", Restrictions: []NFSRestriction{tlsRule(nil, nil)}}, false)
+	if !errors.Is(err, ErrConditionalWriteUnavailable) {
+		t.Fatalf("reconcile without ETag: %v", err)
+	}
+	if _, err := conn.DeleteNFSExportIfExists(context.Background(), "/e"); !errors.Is(err, ErrConditionalWriteUnavailable) {
+		t.Fatalf("delete without ETag: %v", err)
+	}
+	if mutations.Load() != 0 {
+		t.Fatalf("unconditional writes issued: %d", mutations.Load())
 	}
 }

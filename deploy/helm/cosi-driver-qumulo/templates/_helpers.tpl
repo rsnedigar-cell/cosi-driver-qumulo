@@ -85,8 +85,12 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- end -}}
 
+{{- /* CSI uses its own Secret by default (qumulo-csi-creds), never the COSI
+Secret: the two readers disagree on token+password overlap, so a shared
+Secret makes rotation unpredictable. Set csi.existingSecret only as an
+explicit transition step. */ -}}
 {{- define "cosi-driver-qumulo.csiCredentialsSecret" -}}
-{{- default .Values.qumulo.existingSecret .Values.csi.existingSecret -}}
+{{- default "qumulo-csi-creds" .Values.csi.existingSecret -}}
 {{- end -}}
 
 {{/*
@@ -94,7 +98,12 @@ CSI runtime image: alpine + mount helpers, published beside the COSI image
 with a "-csi" tag suffix. Override with csi.image / csi.imageDigest.
 */}}
 {{- define "cosi-driver-qumulo.csiImage" -}}
-{{- if .Values.csi.imageDigest -}}
+{{- if and .Values.csi.image .Values.csi.imageDigest -}}
+{{- /* Explicit repository/digest pair for the CSI image. */ -}}
+{{- printf "%s@%s" .Values.csi.image .Values.csi.imageDigest -}}
+{{- else if .Values.csi.imageDigest -}}
+{{- /* Digest against the chart image repository (the "-csi" tag default
+does not apply to digest references). */ -}}
 {{- printf "%s@%s" .Values.image.repository .Values.csi.imageDigest -}}
 {{- else if .Values.csi.image -}}
 {{- .Values.csi.image -}}

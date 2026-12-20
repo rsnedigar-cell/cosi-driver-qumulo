@@ -10,7 +10,7 @@ import (
 )
 
 func TestPublishStateRoundTripAtomicReplaceAndPermissions(t *testing.T) {
-	root := t.TempDir()
+	root := secureTempDir(t)
 	cfg := Config{StateDir: root}
 	target := filepath.Join(root, "pods", "pod-a", "target")
 	first := strings.Repeat("a", 64)
@@ -88,7 +88,7 @@ func TestPublishStateUsesPersistentCSISocketDirectory(t *testing.T) {
 
 func TestPublishStateRejectsSymlinks(t *testing.T) {
 	t.Run("directory", func(t *testing.T) {
-		root := t.TempDir()
+		root := secureTempDir(t)
 		external := t.TempDir()
 		cfg := Config{StateDir: root}
 		dir, err := publishStateDirectory(cfg)
@@ -103,7 +103,7 @@ func TestPublishStateRejectsSymlinks(t *testing.T) {
 		}
 	})
 	t.Run("marker", func(t *testing.T) {
-		root := t.TempDir()
+		root := secureTempDir(t)
 		cfg := Config{StateDir: root}
 		target := filepath.Join(root, "target")
 		if _, err := ensurePublishStateDirectory(cfg); err != nil {
@@ -131,4 +131,42 @@ func TestPublishStateRejectsSymlinks(t *testing.T) {
 			t.Fatalf("external symlink target changed: %q err=%v", raw, err)
 		}
 	})
+}
+
+func TestPublishStateRejectsUnsafeBaseAndExistingDirectory(t *testing.T) {
+	root := secureTempDir(t)
+	cfg := Config{StateDir: root}
+	if err := os.Chmod(root, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensurePublishStateDirectory(cfg); err == nil {
+		t.Fatal("group-writable socket directory accepted")
+	}
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, publishStateDirectoryName)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensurePublishStateDirectory(cfg); err == nil {
+		t.Fatal("permissive state directory accepted")
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("unsafe directory was modified: %v %v", info, err)
+	}
+}
+
+func TestPublishStateRejectsSymlinkBase(t *testing.T) {
+	root := secureTempDir(t)
+	base := filepath.Join(root, "link")
+	if err := os.Symlink(root, base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensurePublishStateDirectory(Config{StateDir: base}); err == nil {
+		t.Fatal("symlink base accepted")
+	}
 }

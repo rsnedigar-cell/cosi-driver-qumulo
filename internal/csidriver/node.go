@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -143,6 +144,24 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	if err := d.mounter.Mount(ctx, source, req.GetTargetPath(), fsType, options); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	record, mounted, err = d.mounter.Lookup(ctx, req.GetTargetPath())
+	var verificationErr error
+	code := codes.FailedPrecondition
+	if err != nil || !mounted {
+		verificationErr = fmt.Errorf("verify mounted volume: mounted=%t error=%v", mounted, err)
+		code = codes.Internal
+	} else if err := validateExistingMount(h, record, req.GetReadonly(), flags); err != nil {
+		verificationErr = fmt.Errorf("mounted volume failed verification: %w", err)
+	}
+	if verificationErr != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if unmountErr := d.mounter.Unmount(cleanupCtx, req.GetTargetPath()); unmountErr != nil {
+			return nil, status.Errorf(code, "%v; unmount failed: %v", verificationErr, unmountErr)
+		}
+		targetState.publishFingerprint = ""
+		return nil, status.Error(code, verificationErr.Error())
+	}
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
@@ -190,6 +209,9 @@ func (d *Driver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublish
 		}
 		if err := d.mounter.Unmount(ctx, req.GetTargetPath()); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if _, stillMounted, err := d.mounter.Lookup(ctx, req.GetTargetPath()); err != nil || stillMounted {
+			return nil, status.Errorf(codes.Internal, "verify unmount: mounted=%t error=%v", stillMounted, err)
 		}
 	}
 	if err := removePublishState(d.cfg, req.GetTargetPath()); err != nil {

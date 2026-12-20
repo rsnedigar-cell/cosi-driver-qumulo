@@ -1,3 +1,7 @@
+{{- if and .Values.qumulo.allowUnconditionalPolicyWrites (ne (.Values.replicaCount | int) 1) }}
+{{- fail "qumulo.allowUnconditionalPolicyWrites=true performs bucket-policy writes without an ETag and requires exactly one COSI driver replica; set replicaCount=1 (or disable the opt-in)" }}
+{{- end }}
+{{- if .Values.cosi.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -76,6 +80,26 @@ spec:
               value: {{ .Values.qumulo.basePath | quote }}
             - name: QUMULO_VERSION_FLOOR
               value: {{ .Values.qumulo.versionFloor | quote }}
+            {{- if .Values.qumulo.caFile }}
+            - name: QUMULO_CA_FILE
+              value: {{ .Values.qumulo.caFile | quote }}
+            {{- end }}
+            - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
+              value: {{ .Values.qumulo.insecureSkipTLSVerify | quote }}
+            - name: QUMULO_POLICY_IF_MATCH_VERIFIED
+              value: {{ .Values.qumulo.policyIfMatchVerified | quote }}
+            - name: QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES
+              value: {{ .Values.qumulo.allowUnconditionalPolicyWrites | quote }}
+            - name: QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP
+              value: {{ .Values.qumulo.allowTokenPasswordOverlap | quote }}
+            {{- if .Values.qumulo.credentialsSecretName }}
+            - name: QUMULO_CREDENTIALS_SECRET_NAME
+              value: {{ .Values.qumulo.credentialsSecretName | quote }}
+            {{- end }}
+            {{- if .Values.qumulo.credentialsSecretNamespace }}
+            - name: QUMULO_CREDENTIALS_SECRET_NAMESPACE
+              value: {{ .Values.qumulo.credentialsSecretNamespace | quote }}
+            {{- end }}
           {{- if .Values.metrics.enabled }}
           ports:
             - name: metrics
@@ -148,3 +172,4 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}

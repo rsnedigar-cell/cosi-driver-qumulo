@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
@@ -29,13 +31,19 @@ type Server struct {
 	RequireAuth bool
 	Token       string
 
-	Buckets  map[string]*bucketState
-	Users    map[string]*userState
-	Quota    map[string]int64
-	Files    map[string]string // path → file id
-	ACLs     map[string]*qumulo.ACL
-	Modes    map[string]string
-	TreeJobs []string // submitted job history
+	Buckets         map[string]*bucketState
+	Users           map[string]*userState
+	Quota           map[string]int64
+	Files           map[string]string // path → file id
+	FileData        map[string][]byte // regular-file ID to contents
+	ACLs            map[string]*qumulo.ACL
+	Modes           map[string]string
+	Exports         map[string]*fileProtocolResource
+	Shares          map[string]*fileProtocolResource
+	fileProtocolSeq int64
+	fileSeq         uint64
+	bucketSeq       int64
+	TreeJobs        []string // submitted job history
 
 	// TreeDeletePolls controls how many RUNNING responses a newly submitted
 	// job returns before GET reports the documented 404 completion signal.
@@ -45,6 +53,8 @@ type Server struct {
 	treeDeleteJobs  map[string]*treeDeleteState
 
 	PolicyConflictN atomic.Int32 // remaining forced 412s on policy PUT
+	ACLConflictN    atomic.Int32 // remaining forced 412s on ACL PUT
+	QuotaConflictN  atomic.Int32 // remaining forced 412s on quota PUT
 	HideListN       atomic.Int32 // bucket listings to serve empty (miss injection)
 	FailTreeDeleteN atomic.Int32 // tree-delete requests to fail before queuing
 	UserSeq         atomic.Int64 // unique auth id across same-name recreation
@@ -53,6 +63,11 @@ type Server struct {
 	FailACLPut      bool         // inject a 400 on PUT /info/acl
 	FailPolicyPut   bool         // inject a 400 on bucket policy PUT
 	RejectPrivate   bool         // legacy Core: reject create with "private" field
+	// PolicyValidator selects enforced (default), ignored, rejected, or missing-etag behavior.
+	PolicyValidator      string
+	BareUserList         bool
+	TombstoneDeletedKeys bool
+	tombstonedKeys       []qumulo.AccessKey
 }
 
 type bucketState struct {
@@ -91,8 +106,11 @@ func New() *Server {
 		Users:          map[string]*userState{},
 		Quota:          map[string]int64{},
 		Files:          map[string]string{},
+		FileData:       map[string][]byte{},
 		ACLs:           map[string]*qumulo.ACL{},
 		Modes:          map[string]string{},
+		Exports:        map[string]*fileProtocolResource{},
+		Shares:         map[string]*fileProtocolResource{},
 		treeDeleteJobs: map[string]*treeDeleteState{},
 	}
 	mux := http.NewServeMux()
@@ -108,7 +126,19 @@ func New() *Server {
 	mux.HandleFunc("/v1/files/quotas/", s.quotas)
 	mux.HandleFunc("/v1/tree-delete/jobs/", s.treeDelete)
 	mux.HandleFunc("/v1/files/", s.files)
+	mux.HandleFunc("/v2/nfs/exports/", s.nfsExports)
+	mux.HandleFunc("/v2/smb/shares/", s.smbShares)
 	s.Server = httptest.NewTLSServer(http.HandlerFunc(s.wrap(mux)))
+	return s
+}
+
+// New711 enables the separately selectable 7.11 fixture behavior. New keeps
+// the historical 7.9 fixture for existing regression tests.
+func New711() *Server {
+	s := New()
+	s.Version = "Qumulo Core 7.11.0"
+	s.BareUserList = true
+	s.TombstoneDeletedKeys = true
 	return s
 }
 
@@ -193,11 +223,22 @@ func (s *Server) buckets(w http.ResponseWriter, r *http.Request) {
 			if path == "" {
 				path = "/" + in.Name
 			}
+			if existing, exists := s.lookupFile(path); exists {
+				s.Files[path] = existing
+			} else {
+				if in.CreateFSPath != nil && !*in.CreateFSPath {
+					writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "missing bucket root")
+					return
+				}
+				s.Files[path] = "fid-" + in.Name
+			}
+			s.bucketSeq++
 			b := &bucketState{
 				Bucket: qumulo.Bucket{
-					Name:       in.Name,
-					Path:       path,
-					Versioning: "Unversioned",
+					Name:         in.Name,
+					CreationTime: time.Unix(1700000000, s.bucketSeq).UTC().Format(time.RFC3339Nano),
+					Path:         path,
+					Versioning:   "Unversioned",
 				},
 				Policy:  qumulo.EmptyPolicy(),
 				ETag:    1,
@@ -210,7 +251,6 @@ func (s *Server) buckets(w http.ResponseWriter, r *http.Request) {
 				b.Policy = qumulo.EmptyPolicy()
 			}
 			s.Buckets[in.Name] = b
-			s.Files[path] = "fid-" + in.Name
 			writeJSON(w, 200, b.Bucket)
 		default:
 			w.WriteHeader(405)
@@ -279,7 +319,9 @@ func (s *Server) policy(w http.ResponseWriter, r *http.Request, b *bucketState) 
 		// shape previously used here made the client's decodePolicy read
 		// every policy as empty, masking lost statements in RMW tests.
 		etag := strconv.Itoa(b.ETag)
-		w.Header().Set("ETag", etag)
+		if s.PolicyValidator != "missing-etag" {
+			w.Header().Set("ETag", etag)
+		}
 		writeJSON(w, 200, b.Policy)
 	case http.MethodPut:
 		if s.FailPolicyPut {
@@ -291,7 +333,11 @@ func (s *Server) policy(w http.ResponseWriter, r *http.Request, b *bucketState) 
 			return
 		}
 		ifMatch := strings.Trim(r.Header.Get("If-Match"), `"`)
-		if ifMatch != "" && ifMatch != strconv.Itoa(b.ETag) {
+		if ifMatch != "" && s.PolicyValidator == "rejected" {
+			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "If-Match is unsupported")
+			return
+		}
+		if s.PolicyValidator != "ignored" && ifMatch != "" && ifMatch != strconv.Itoa(b.ETag) {
 			writeErr(w, 412, qumulo.ErrClassRESTPrecondition, "etag mismatch")
 			return
 		}
@@ -339,7 +385,14 @@ func (s *Server) users(w http.ResponseWriter, r *http.Request) {
 		for _, u := range s.Users {
 			list = append(list, u.LocalUser)
 		}
-		writeJSON(w, 200, map[string]any{"users": list})
+		if s.BareUserList {
+			if list == nil {
+				list = []qumulo.LocalUser{}
+			}
+			writeJSON(w, 200, list)
+		} else {
+			writeJSON(w, 200, map[string]any{"users": list})
+		}
 	case id == "" && r.Method == http.MethodPost:
 		var in struct {
 			Name         string `json:"name"`
@@ -357,6 +410,13 @@ func (s *Server) users(w http.ResponseWriter, r *http.Request) {
 	case id != "" && r.Method == http.MethodDelete:
 		for name, u := range s.Users {
 			if u.ID == id || name == id {
+				if s.TombstoneDeletedKeys {
+					for _, key := range u.Keys {
+						k := key.AccessKey
+						k.SecretAccessKey = ""
+						s.tombstonedKeys = append(s.tombstonedKeys, k)
+					}
+				}
 				delete(s.Users, name)
 				w.WriteHeader(200)
 				return
@@ -385,6 +445,11 @@ func (s *Server) keys(w http.ResponseWriter, r *http.Request) {
 				pub := k.AccessKey
 				pub.SecretAccessKey = "" // never retrievable again
 				entries = append(entries, pub)
+			}
+		}
+		for _, key := range s.tombstonedKeys {
+			if user == "" || key.Owner.Name == user || key.Owner.AuthID == user {
+				entries = append(entries, key)
 			}
 		}
 		writeJSON(w, 200, map[string]any{"entries": entries})
@@ -418,6 +483,13 @@ func (s *Server) keys(w http.ResponseWriter, r *http.Request) {
 		u.Keys = append(u.Keys, k)
 		writeJSON(w, 200, k.AccessKey)
 	case id != "" && r.Method == http.MethodDelete:
+		for i, key := range s.tombstonedKeys {
+			if key.AccessKeyID == id {
+				s.tombstonedKeys = append(s.tombstonedKeys[:i], s.tombstonedKeys[i+1:]...)
+				w.WriteHeader(200)
+				return
+			}
+		}
 		for _, u := range s.Users {
 			for i, k := range u.Keys {
 				if k.AccessKeyID == id {
@@ -446,8 +518,8 @@ func (s *Server) groups(w http.ResponseWriter, r *http.Request) {
 
 func parseFileRef(r *http.Request) (path, suffix string) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/files/")
-	for _, suf := range []string{"/info/attributes", "/info/acl", "/entries/", "/entries"} {
-		if i := strings.Index(rest, suf); i >= 0 {
+	for _, suf := range []string{"/info/attributes", "/info/acl", "/entries/", "/entries", "/data"} {
+		if i := strings.LastIndex(rest, suf); i >= 0 && i+len(suf) == len(rest) {
 			raw := rest[:i]
 			if dec, err := url.PathUnescape(raw); err == nil {
 				raw = dec
@@ -467,6 +539,9 @@ func (s *Server) lookupFile(p string) (string, bool) {
 			return fid, true
 		}
 	}
+	if p == "/" {
+		return "fake-root", true
+	}
 	return "", false
 }
 
@@ -474,12 +549,65 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 	p, suffix := parseFileRef(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A leading slash in the decoded ref denotes a path. Bare refs denote
+	// IDs, so a missing ID cannot resolve to a similarly named path.
+	rawRef := strings.TrimPrefix(r.URL.Path, "/v1/files/")
+	if !strings.HasPrefix(rawRef, "/") && !strings.Contains(strings.TrimPrefix(p, "/"), "/") {
+		found := false
+		if p == "/fake-root" {
+			p = "/"
+			found = true
+		} else {
+			for filePath, fid := range s.Files {
+				if fid == strings.TrimPrefix(p, "/") {
+					p = filePath
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "no file")
+			return
+		}
+	}
 	id, ok := s.lookupFile(p)
 	if !ok {
 		writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "no file")
 		return
 	}
+	fileType := "FS_FILE_TYPE_DIRECTORY"
+	if _, regular := s.FileData[id]; regular {
+		fileType = "FS_FILE_TYPE_FILE"
+	}
 	switch suffix {
+	case "/data":
+		if fileType != "FS_FILE_TYPE_FILE" {
+			w.WriteHeader(400)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			if r.Header.Get("Accept") != "application/octet-stream" {
+				w.WriteHeader(http.StatusNotAcceptable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(s.FileData[id])
+		case http.MethodPut:
+			if r.Header.Get("Accept") != "application/json" {
+				w.WriteHeader(http.StatusNotAcceptable)
+				return
+			}
+			if r.Header.Get("Content-Type") != "application/octet-stream" {
+				w.WriteHeader(415)
+				return
+			}
+			s.FileData[id], _ = io.ReadAll(r.Body)
+			writeJSON(w, http.StatusOK, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: fileType})
+		default:
+			w.WriteHeader(405)
+		}
 	case "/info/attributes":
 		switch r.Method {
 		case http.MethodGet:
@@ -487,7 +615,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			if mode == "" {
 				mode = "0755"
 			}
-			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p, Mode: mode})
+			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: fileType, Mode: mode})
 		case http.MethodPatch:
 			var in struct {
 				Mode string `json:"mode"`
@@ -513,6 +641,10 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, 200, map[string]any{"generated": false, "acl": acl})
 		case http.MethodPut:
+			if s.ACLConflictN.Add(-1) >= 0 {
+				writeErr(w, http.StatusPreconditionFailed, qumulo.ErrClassRESTPrecondition, "injected ACL conflict")
+				return
+			}
 			if s.FailACLPut {
 				writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "injected ACL PUT failure")
 				return
@@ -544,6 +676,70 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 		default:
 			w.WriteHeader(405)
 		}
+	case "/entries/", "/entries":
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var in struct {
+			Name   string `json:"name"`
+			Action string `json:"action"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || (in.Action != "CREATE_DIRECTORY" && in.Action != "CREATE_FILE") || in.Name == "" || in.Name == "." || in.Name == ".." || strings.ContainsAny(in.Name, "/\\\x00\r\n") {
+			writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "invalid directory request")
+			return
+		}
+		if in.Action == "CREATE_FILE" && r.Header.Get("Content-Type") != "application/json" {
+			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "file create requires JSON")
+			return
+		}
+		child := path.Join(p, in.Name)
+		if _, exists := s.lookupFile(child); exists {
+			writeErr(w, http.StatusConflict, qumulo.ErrClassFSEntryExists, "entry exists")
+			return
+		}
+		var childID string
+		for {
+			s.fileSeq++
+			childID = "fake-dir-" + strconv.FormatUint(s.fileSeq, 10)
+			unique := true
+			for _, existing := range s.Files {
+				if existing == childID {
+					unique = false
+					break
+				}
+			}
+			if unique {
+				break
+			}
+		}
+		s.Files[child] = childID
+		childType := "FS_FILE_TYPE_DIRECTORY"
+		if in.Action == "CREATE_FILE" {
+			childType = "FS_FILE_TYPE_FILE"
+			s.FileData[childID] = nil
+		}
+		writeJSON(w, http.StatusOK, qumulo.FileAttributes{ID: childID, Path: child, Name: in.Name, Type: childType})
+	case "":
+		if r.Method != http.MethodDelete {
+			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p})
+			return
+		}
+		if p == "/" {
+			writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "cannot delete root")
+			return
+		}
+		for filePath := range s.Files {
+			if strings.HasPrefix(filePath, strings.TrimRight(p, "/")+"/") {
+				writeErr(w, http.StatusConflict, qumulo.ErrClassFSDirNotEmpty, "directory not empty")
+				return
+			}
+		}
+		delete(s.Files, p)
+		delete(s.FileData, id)
+		delete(s.Modes, p)
+		delete(s.ACLs, p)
+		w.WriteHeader(http.StatusOK)
 	default:
 		writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p})
 	}
@@ -574,6 +770,10 @@ func (s *Server) quotas(w http.ResponseWriter, r *http.Request) {
 		s.Quota[q.ID] = q.Limit
 		writeJSON(w, http.StatusOK, q)
 	case http.MethodPut:
+		if s.QuotaConflictN.Add(-1) >= 0 {
+			writeErr(w, http.StatusPreconditionFailed, qumulo.ErrClassRESTPrecondition, "injected quota conflict")
+			return
+		}
 		if _, exists := s.Quota[id]; !exists {
 			writeErr(w, http.StatusNotFound, qumulo.ErrClassRESTNotFound, "quota not found")
 			return
@@ -680,9 +880,22 @@ func (s *Server) getTreeDelete(w http.ResponseWriter, id string) {
 	}
 
 	delete(s.treeDeleteJobs, id)
+	target := ""
 	for path, fid := range s.Files {
 		if fid == id {
-			delete(s.Files, path)
+			target = path
+			break
+		}
+	}
+	if target != "" {
+		prefix := strings.TrimRight(target, "/") + "/"
+		for path, fid := range s.Files {
+			if path == target || strings.HasPrefix(path, prefix) {
+				delete(s.Files, path)
+				delete(s.Modes, path)
+				delete(s.ACLs, path)
+				delete(s.Quota, fid)
+			}
 		}
 	}
 	writeErr(w, http.StatusNotFound, qumulo.ErrClassRESTNotFound, "tree-delete job finished")

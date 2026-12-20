@@ -63,8 +63,8 @@ func (c *Connection) treeDelete(ctx context.Context, fileID string, pollInterval
 
 	if api, ok := AsAPIError(err); ok {
 		if api.IsNotFound() {
-			// The target disappeared between the preflight GET and POST.
-			return nil
+			// A missing job endpoint is not proof that the target vanished.
+			return c.verifyFileIDGone(ctx, fileID)
 		}
 		if api.IsAlreadyExists() {
 			// A concurrent or prior caller already submitted this file ID.
@@ -114,7 +114,10 @@ func (c *Connection) waitForTreeDelete(ctx context.Context, fileID string, initi
 				return fmt.Errorf("poll tree-delete job for file ID %q: %w", fileID, err)
 			}
 			if !found {
-				return nil
+				// A vanished job is Core's completion signal, but a job can
+				// also disappear early (restart, manual cancel). Never report
+				// success until the original object is proven gone.
+				return c.verifyFileIDGone(ctx, fileID)
 			}
 		}
 
@@ -131,6 +134,21 @@ func (c *Connection) waitForTreeDelete(ctx context.Context, fileID string, initi
 		case <-timer.C:
 		}
 	}
+}
+
+// verifyFileIDGone confirms that fileID no longer resolves. It addresses the
+// object by its immutable ID, never by path, so a replacement created at the
+// same path is neither mistaken for the original nor touched.
+func (c *Connection) verifyFileIDGone(ctx context.Context, fileID string) error {
+	var attrs FileAttributes
+	_, err := c.DoJSON(ctx, http.MethodGet, "/v1/files/"+url.PathEscape(fileID)+"/info/attributes", nil, nil, nil, &attrs)
+	if err == nil {
+		return fmt.Errorf("%w: tree-delete job for file ID %q is gone but the file still exists", ErrDeletionUnverified, fileID)
+	}
+	if api, ok := AsAPIError(err); ok && api.IsNotFound() {
+		return nil
+	}
+	return fmt.Errorf("verify tree-delete of file ID %q: %w", fileID, err)
 }
 
 func treeDeleteTerminalError(fileID string, status *treeDeleteJobStatus) error {

@@ -22,7 +22,10 @@ certificate by default). REST stays on **8000**.
 
 The helper validates every required privilege against
 `qq auth_list_privileges` before making changes and fails closed when the Core
-version is incompatible. Do not skip a missing privilege.
+version is incompatible. It checks whole privilege values and requires a
+unique numeric local auth ID. Test both parsers from the repository root
+with `./hack/create-driver-role_test.sh` using stubbed qq responses.
+Do not skip a missing privilege.
 
 | Privilege | Why |
 |---|---|
@@ -41,6 +44,10 @@ version is incompatible. Do not skip a missing privilege.
 to mint the driver's token; do not add that privilege to the driver role.
 
 Helper script: [hack/create-driver-role.sh](../hack/create-driver-role.sh).
+It takes split least-privilege profiles — `cosi` (S3 only), `csi` (file/NFS/SMB,
+includes cluster-wide tree deletion and requires `ALLOW_DESTRUCTIVE=1`), or
+`full` (union). Prefer the split profiles; use separate users/roles and
+separate Kubernetes Secrets (`qumulo-cosi-creds`, `qumulo-csi-creds`).
 
 A cluster-admin identity works for a lab. It is **not** the intended
 production identity; the least-privilege role above is.

@@ -1,5 +1,114 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade notes (read before upgrading)
+
+- **Qualify the COSI policy writer before upgrade.** Managed creates and
+  grants now fail closed by default. After testing stale-write rejection
+  set `QUMULO_POLICY_IF_MATCH_VERIFIED=true` or Helm
+  `qumulo.policyIfMatchVerified=true`. The explicit single-writer option
+  requires excluding all other policy editors. See
+  [policy qualification](docs/install.md#qualify-policy-writes).
+- **Protect COSI lifecycle state.** Reserve the hidden record directories
+  in the base paths for the driver. Grant retries reuse a credential
+  encrypted under the driver base path. Supply a stable random `grant.key`
+  in the COSI Secret before first use to separate replay from REST token
+  rotation. See [replay and recovery](docs/install.md#protect-grant-replay-records).
+  A legacy account without an ownership record cannot be adopted by name.
+  Finish outstanding grants before upgrade and avoid mixed COSI writers.
+- **CSI rollback.** Newly issued signed `qv1` IDs decode on 0.2.0 with
+  the same signing key. Keep a current controller for operations on bound
+  exports and shares. Earlier preview IDs with `boundDirectory` still
+  need a current decoder. See [mixed versions](docs/csi.md#mixed-versions-and-rollback).
+
+- **CSI credentials Secret rename:** the CSI controller now requires its
+  own Secret, `qumulo-csi-creds` (separate from COSI's
+  `qumulo-cosi-creds`). The Kustomize/Helm CSI controller will not start
+  until the renamed Secret exists; create it (one auth method + optional
+  `ca.crt`) before upgrading the CSI stack. Helm installs that kept
+  pointing CSI at `qumulo-cosi-creds` via `csi.existingSecret` keep working
+  until the dedicated Secret is created.
+- **Token + password Secrets are now rejected by default.** A credential
+  source combining a token with username/password previously logged a
+  warning and used the token; every RPC now fails closed (COSI also fails
+  its startup preflight) until the Secret carries exactly one auth method.
+  Transition switch (COSI only): `QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP=true`
+  / Helm `qumulo.allowTokenPasswordOverlap=true`. CSI has no equivalent.
+- **Class TLS overrides are rejected.** A BucketClass/BucketAccessClass
+  `insecureSkipTLSVerify` value that differs from the driver-level
+  `QUMULO_INSECURE_SKIP_TLS_VERIFY` fails validation (it could never cover
+  IDs-only revoke/delete). Remove class-only `"true"` values or set the
+  driver level (`qumulo.insecureSkipTLSVerify=true`) for labs.
+- **CSI mount-option allowlist:** `NodePublishVolume` now rejects mount
+  options outside a reviewed allowlist. Existing PVs whose StorageClasses
+  pass options such as `nconnect`, `nolock`, or other unlisted flags will
+  fail to publish after upgrade until the class options are removed.
+- **Role script:** the two-argument `hack/create-driver-role.sh` form now
+  requires `ALLOW_DESTRUCTIVE=1` to confirm the destructive grant.
+- **Kustomize CA wiring:** the hard-coded
+  `QUMULO_CA_FILE=/etc/qumulo/credentials/ca.crt` was removed from
+  `deploy/kustomize/deployment.yaml`. A mounted `ca.crt` is auto-detected,
+  so token-only Secrets (no `ca.crt`) now start under the stock overlay;
+  set `QUMULO_CA_FILE` explicitly only for a CA outside the Secret.
+- **Strict boolean env validation:** a malformed value for a boolean
+  driver switch (e.g. `QUMULO_INSECURE_SKIP_TLS_VERIFY=yes`) previously
+  read as `false`; the COSI driver now stops at startup with exit 2.
+  Use `true` or `false` for `QUMULO_INSECURE_SKIP_TLS_VERIFY`,
+  `QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES`,
+  `QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP`, and
+  `QUMULO_COSI_ENABLE_GRPC_REFLECTION`.
+
+### Added
+
+- **Helm COSI opt-ins** (previously env-only and unreachable from the
+  packages): `qumulo.allowUnconditionalPolicyWrites`
+  (`QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES`; the render fails when true
+  with `replicaCount != 1` — single coordinated writer only),
+  `qumulo.allowTokenPasswordOverlap` (above), and
+  `qumulo.credentialsSecretName` / `qumulo.credentialsSecretNamespace`
+  (driver-level credentials Secret for every RPC including revoke/delete;
+  requires a custom deployment mounting a ServiceAccount token into the
+  driver container). Commented-out equivalents ship in the Kustomize
+  Deployment. The CSI controller reads none of these and keeps using its
+  mounted Secret.
+- **kind e2e harness** (`hack/kind-e2e.sh --cluster`, `hack/e2e/`):
+  installs the COSI v0.2.2 CRDs/controller, patches endpoint/TLS from the
+  environment, asserts claim/access/Secret/Bucket objects exist before
+  deletion, and verifies real revoke/delete teardown (never
+  force-finalizes). `--preflight` now also asserts the Helm opt-in wiring,
+  the single-replica render guard, and the e2e manifest names.
+- **COSI creation receipts.** Exclusive directory creation and acknowledged
+  bucket registration leave independent records bound to the spec and
+  immutable root ID. The registration receipt includes Core creation time.
+  See [interrupted creation](docs/install.md#recovering-an-interrupted-cosi-bucket-create).
+
+### Fixed
+
+- An absent bucket can resume only a previously authorized purge. Retained
+  data survives repeated conflicting delete requests and driver restarts.
+- A registration conflict or legacy intent alone cannot establish ownership.
+- Grant persists and verifies the same credential before delivery and never
+  retires existing keys. Explicit revoke cleans up the account and record.
+- Grant and revoke preserve restricted statements. Policy writes verify the
+  complete document and envelope and reject missing or altered content.
+- The role helper reads piped JSON with Python or jq and compares exact
+  privilege values. Run `./hack/create-driver-role_test.sh` offline.
+
+### Changed
+
+- Credential key aliases (`bearer`, `ca.pem`, `user`, `accessToken`) now
+  apply identically to mounted files and API-read Secrets.
+- `hack/kind-e2e.sh --cluster` now waits on COSI v1alpha1's
+  `.status.bucketReady` / `.status.accessGranted` (there are no status
+  conditions), renames the Namespace object for
+  `KIND_E2E_APP_NAMESPACE` overrides, and substitutes the e2e ports as
+  quoted strings so `restPort`/`s3Port` are never applied as integers.
+  It also reads the BucketInfo document from the consumer Secret's
+  `BucketInfo` key (the COSI v0.2.2 sidecar key; `"s3"` is only the
+  driver's credentials-map key), waiting for the grant and that key to
+  appear before asserting the Secret.
+
 ## 0.2.0 - 2026-08-17
 
 First public release. Adds the `file.qumulo.com` NFS/SMB CSI driver beside

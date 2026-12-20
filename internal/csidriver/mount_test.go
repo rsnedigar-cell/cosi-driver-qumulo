@@ -189,7 +189,7 @@ func TestValidateTargetPathRejectsEscapeAndSymlink(t *testing.T) {
 }
 
 func TestWriteSMBCredentialsUsesFileWithoutLoggingValues(t *testing.T) {
-	path, cleanup, err := writeSMBCredentials(t.TempDir(), map[string]string{
+	path, cleanup, err := writeSMBCredentials(secureTempDir(t), map[string]string{
 		"username": "alice", "password": "s3cr3t,with,commas", "domain": "EXAMPLE",
 	})
 	if err != nil {
@@ -206,5 +206,158 @@ func TestWriteSMBCredentialsUsesFileWithoutLoggingValues(t *testing.T) {
 	info, _ := os.Stat(path)
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("credentials mode = %o", info.Mode().Perm())
+	}
+}
+
+func TestProtocolMountAllowlist(t *testing.T) {
+	cases := []struct {
+		proto   protocol
+		flag    string
+		allowed bool
+	}{
+		{protocolNFS, "rsize=1048576", true}, {protocolNFS, "lookupcache=positive", true},
+		{protocolSMB, "cache=strict", true}, {protocolSMB, "uid=1000", true},
+		{protocolNFS, "uid=1000", false}, {protocolSMB, "lookupcache=positive", false},
+		{protocolNFS, "context=system_u:object_r:tmp_t:s0", false},
+		{protocolSMB, "x-systemd.automount", false}, {protocolSMB, "file_mode=9999", false},
+		{protocolNFS, "rsize=-1", false}, {protocolNFS, "unknown=anything", false},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.proto)+"/"+tc.flag, func(t *testing.T) {
+			err := validateProtocolMountFlags(tc.proto, []string{tc.flag})
+			if (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%t err=%v", tc.allowed, err)
+			}
+		})
+	}
+}
+
+func TestValidateTargetPathRejectsSymlinkedRootAndUncleanPath(t *testing.T) {
+	root := secureTempDir(t)
+	link := filepath.Join(root, "kubelet")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateTargetPath(link, filepath.Join(link, "pods", "p")); err == nil {
+		t.Fatal("symlink root accepted")
+	}
+	if err := validateTargetPath(root, root+"/pods/../target"); err == nil {
+		t.Fatal("unclean target accepted")
+	}
+}
+
+func TestPrivateStateDirectorySecuresExistingTmpfs(t *testing.T) {
+	root := secureTempDir(t)
+	state := filepath.Join(root, "state")
+	if err := ensurePrivateStateDirectory(state); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(state); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("new state directory: %v %v", info, err)
+	}
+	if err := os.Chmod(state, 0o1777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateStateDirectory(state); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(state); err != nil || info.Mode()&(os.ModePerm|os.ModeSticky|os.ModeSetgid|os.ModeSetuid) != 0o700 {
+		t.Fatalf("state directory not secured: %v %v", info, err)
+	}
+}
+
+func TestRequestedMountOptionKernelForms(t *testing.T) {
+	tests := []struct {
+		flag, actual string
+		valid        bool
+	}{
+		{"exec", "", true}, {"exec", "noexec", false}, {"noexec", "noexec", true}, {"noexec", "", false},
+		{"atime", "relatime", true}, {"atime", "noatime", false}, {"noatime", "noatime", true}, {"nodiratime", "nodiratime", true},
+		{"async", "", true}, {"async", "sync", false}, {"sync", "sync", true}, {"sync", "", false},
+		{"nodev", "nodev", true}, {"nosuid", "nosuid", true}, {"hard", "hard", true},
+		{"actimeo=30", "acregmin=30,acregmax=30,acdirmax=30", true}, {"actimeo=30", "acregmin=30,acregmax=30,acdirmax=31", false}, {"actimeo=30", "actimeo=30", true},
+		{"lookupcache=positive", "lookupcache=pos", true}, {"lookupcache=all", "lookupcache=all", true}, {"lookupcache=all", "", true}, {"lookupcache=all", "lookupcache=none", false}, {"lookupcache=none", "lookupcache=none", true},
+		{"rsize=1048576", "rsize=524288", true}, {"rsize=1048576", "rsize=2097152", false}, {"wsize=1048576", "wsize=524288", true}, {"wsize=1048576", "wsize=0", false},
+		{"timeo=600", "timeo=600", true}, {"retrans=2", "retrans=2", true}, {"uid=1000", "uid=1000", true}, {"gid=1000", "gid=1000", true},
+		{"file_mode=0644", "file_mode=0644", true}, {"dir_mode=0755", "dir_mode=0755", true}, {"cache=strict", "cache=strict", true}, {"cache=loose", "cache=loose", true}, {"cache=none", "cache=none", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.flag+"/"+tt.actual, func(t *testing.T) {
+			err := validateRequestedMountOptions(mountRecord{FSType: "nfs4", Options: strings.Split(tt.actual, ",")}, []string{tt.flag}, false)
+			if (err == nil) != tt.valid {
+				t.Fatalf("error %v, want valid=%v", err, tt.valid)
+			}
+		})
+	}
+}
+
+func TestRequestedMountOptionNFSCacheDefaults(t *testing.T) {
+	tests := []struct {
+		name, fs, flag, actual string
+		valid                  bool
+	}{
+		{"zero", "nfs4", "actimeo=0", "acregmin=0,acregmax=0,acdirmin=0,acdirmax=0", true},
+		{"three", "nfs", "actimeo=3", "acregmax=3,acdirmin=3,acdirmax=3", true},
+		{"ten", "nfs4", "actimeo=10", "acregmin=10,acregmax=10,acdirmin=10,acdirmax=10", true},
+		{"thirty", "nfs4", "actimeo=30", "acregmin=30,acregmax=30,acdirmax=30", true},
+		{"sixty", "nfs4", "actimeo=60", "acregmin=60,acdirmin=60", true},
+		{"twenty", "nfs4", "actimeo=20", "acregmin=20,acregmax=20,acdirmin=20,acdirmax=20", true},
+		{"leading zero", "nfs4", "actimeo=030", "acregmin=30,acregmax=30,acdirmax=30", true},
+		{"direct SMB leading zero", "cifs", "actimeo=030", "actimeo=30", true},
+		{"wrong value", "nfs4", "actimeo=30", "acregmin=10,acregmax=30,acdirmax=30", false},
+		{"missing nondefault", "nfs4", "actimeo=30", "acregmax=30,acdirmax=30", false},
+		{"missing sixty default mismatch", "nfs4", "actimeo=10", "acregmin=10,acdirmin=10,acdirmax=10", false},
+		{"wrong protocol", "cifs", "actimeo=30", "acregmin=30,acregmax=30,acdirmax=30", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRequestedMountOptions(mountRecord{FSType: tt.fs, Options: strings.Split(tt.actual, ",")}, []string{tt.flag}, false)
+			if (err == nil) != tt.valid {
+				t.Fatalf("error %v, want valid=%v", err, tt.valid)
+			}
+		})
+	}
+}
+
+func TestRequestedMountOptionSMBNoServerIno(t *testing.T) {
+	for _, tt := range []struct {
+		name, fs, actual string
+		valid            bool
+	}{
+		{"omitted", "cifs", "rw,vers=3.1.1", true},
+		{"enabled", "cifs", "rw,vers=3.1.1,serverino", false},
+		{"contradictory", "cifs", "noserverino,serverino", false},
+		{"wrong protocol", "nfs4", "rw", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRequestedMountOptions(mountRecord{FSType: tt.fs, Options: strings.Split(tt.actual, ",")}, []string{"noserverino"}, false)
+			if (err == nil) != tt.valid {
+				t.Fatalf("error %v, want valid=%v", err, tt.valid)
+			}
+		})
+	}
+}
+
+func TestNConnectAndMFSymlinksMountOptions(t *testing.T) {
+	cases := []struct {
+		proto   protocol
+		flag    string
+		allowed bool
+	}{
+		{protocolNFS, "nconnect=1", true}, {protocolNFS, "nconnect=8", true}, {protocolNFS, "nconnect=16", true},
+		{protocolNFS, "nconnect=0", false}, {protocolNFS, "nconnect=-1", false}, {protocolNFS, "nconnect=17", false},
+		{protocolNFS, "nconnect=abc", false}, {protocolNFS, "nconnect=", false}, {protocolNFS, "nconnect", false},
+		{protocolNFS, "nconnect=01", false}, {protocolNFS, "nconnect=1.5", false}, {protocolNFS, "nconnect=+2", false},
+		{protocolSMB, "nconnect=4", false},
+		{protocolSMB, "mfsymlinks", true}, {protocolSMB, "mfsymlinks=true", false},
+		{protocolNFS, "mfsymlinks", false},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.proto)+"/"+tc.flag, func(t *testing.T) {
+			err := validateProtocolMountFlags(tc.proto, []string{tc.flag})
+			if (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%t err=%v", tc.allowed, err)
+			}
+		})
 	}
 }

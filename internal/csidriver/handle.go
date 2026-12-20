@@ -29,6 +29,7 @@ type volumeHandle struct {
 	DeleteData      bool     `json:"deleteData"`
 	NFSVersion      string   `json:"nfsVersion,omitempty"`
 	SMBEncrypted    bool     `json:"smbEncrypted,omitempty"`
+	BoundDirectory  bool     `json:"-"`
 }
 
 func (h volumeHandle) encode(key []byte) (string, error) {
@@ -38,7 +39,22 @@ func (h volumeHandle) encode(key []byte) (string, error) {
 	if err := h.validate(); err != nil {
 		return "", err
 	}
-	raw, err := json.Marshal(h)
+	// 0.2.0 signs capacityBytes with omitempty. Its encoder therefore
+	// never writes an explicit zero, but its strict decoder accepts one
+	// and sees the same value as omission. Reserve that signed presence
+	// bit for the directory-bound description. Capacity is mutable and
+	// CreateVolume already returns it separately from the immutable ID.
+	var wire any = h
+	if h.BoundDirectory {
+		if h.Capacity != 0 {
+			return "", fmt.Errorf("directory-bound volume ID must omit mutable capacity")
+		}
+		wire = struct {
+			volumeHandle
+			Capacity int64 `json:"capacityBytes"`
+		}{volumeHandle: h}
+	}
+	raw, err := json.Marshal(wire)
 	if err != nil {
 		return "", fmt.Errorf("encode volume handle: %w", err)
 	}
@@ -56,18 +72,35 @@ func decodeVolumeHandle(raw string, cfg Config) (volumeHandle, error) {
 	}
 	encoded := strings.TrimPrefix(raw, volumeHandlePrefix)
 	payloadPart, signature, ok := strings.Cut(encoded, ".")
-	if !ok || signature == "" || !hmac.Equal([]byte(signature), []byte(signVolumeHandle(payloadPart, cfg.HandleKey))) {
+	verified := false
+	for _, key := range append([][]byte{cfg.HandleKey}, cfg.HandleVerificationKeys...) {
+		if len(key) >= 32 && hmac.Equal([]byte(signature), []byte(signVolumeHandle(payloadPart, key))) {
+			verified = true
+		}
+	}
+	if !ok || signature == "" || !verified {
 		return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(payloadPart)
 	if err != nil {
 		return volumeHandle{}, fmt.Errorf("decode volume ID: %w", err)
 	}
-	var h volumeHandle
+	var wire struct {
+		volumeHandle
+		Capacity *int64 `json:"capacityBytes"`
+		// Accept already-issued Wave 1 preview handles on upgrade only.
+		PreviewBound bool `json:"boundDirectory"`
+	}
 	dec := json.NewDecoder(strings.NewReader(string(payload)))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&h); err != nil {
+	if err := dec.Decode(&wire); err != nil {
 		return volumeHandle{}, fmt.Errorf("decode volume ID: %w", err)
+	}
+	h := wire.volumeHandle
+	h.BoundDirectory = wire.PreviewBound
+	if wire.Capacity != nil {
+		h.Capacity = *wire.Capacity
+		h.BoundDirectory = h.BoundDirectory || h.Capacity == 0
 	}
 	if err := h.validate(); err != nil {
 		return volumeHandle{}, err

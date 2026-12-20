@@ -4,14 +4,18 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
 )
 
 func ListenAndServe(ctx context.Context, d *Driver) error {
@@ -28,6 +32,17 @@ func ListenAndServe(ctx context.Context, d *Driver) error {
 	if network == "unix" {
 		if err := os.MkdirAll(filepath.Dir(endpoint), 0o750); err != nil {
 			return fmt.Errorf("create CSI socket directory: %w", err)
+		}
+		if d.nodeEnabled() {
+			if err := validatePublishStateBase(filepath.Join(filepath.Dir(endpoint), publishStateDirectoryName)); err != nil {
+				return err
+			}
+			if _, err := ensurePublishStateDirectory(d.cfg); err != nil {
+				return err
+			}
+			if err := ensurePrivateStateDirectory(d.cfg.StateDir); err != nil {
+				return err
+			}
 		}
 		if info, statErr := os.Lstat(endpoint); statErr == nil {
 			if info.Mode()&os.ModeSocket == 0 {
@@ -51,17 +66,22 @@ func ListenAndServe(ctx context.Context, d *Driver) error {
 		}
 	}
 
-	server := grpc.NewServer()
-	csi.RegisterIdentityServer(server, d)
-	if d.controllerEnabled() {
-		csi.RegisterControllerServer(server, d)
+	if d.cfg.MetricsAddress != "" {
+		metricsListener, err := net.Listen("tcp", d.cfg.MetricsAddress)
+		if err != nil {
+			return fmt.Errorf("listen for CSI metrics: %w", err)
+		}
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("/metrics", promhttp.HandlerFor(d.metrics.registry, promhttp.HandlerOpts{}))
+		metricsServer := &http.Server{Handler: metricsMux, ReadHeaderTimeout: 5 * time.Second}
+		defer metricsServer.Close()
+		go func() {
+			if err := metricsServer.Serve(metricsListener); err != nil && err != http.ErrServerClosed {
+				d.log.Error("CSI metrics server stopped", "err", err)
+			}
+		}()
 	}
-	if d.nodeEnabled() {
-		csi.RegisterNodeServer(server, d)
-	}
-	healthServer := health.NewServer()
-	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-	healthpb.RegisterHealthServer(server, healthServer)
+	server := newGRPCServer(d)
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -76,6 +96,24 @@ func ListenAndServe(ctx context.Context, d *Driver) error {
 		server.Stop()
 		return err
 	}
+}
+
+func newGRPCServer(d *Driver) *grpc.Server {
+	server := grpc.NewServer(grpc.UnaryInterceptor(d.metrics.intercept))
+	csi.RegisterIdentityServer(server, d)
+	if d.controllerEnabled() {
+		csi.RegisterControllerServer(server, d)
+	}
+	if d.nodeEnabled() {
+		csi.RegisterNodeServer(server, d)
+	}
+	healthServer := health.NewServer()
+	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(server, healthServer)
+	if d.cfg.DebugReflection {
+		reflection.Register(server)
+	}
+	return server
 }
 
 func parseCSIAddress(address string) (network, endpoint string, err error) {

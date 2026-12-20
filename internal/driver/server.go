@@ -47,7 +47,9 @@ func ListenAndServe(ctx context.Context, addr, metricsAddr string, d *Driver, lo
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(s, hs)
-	reflection.Register(s)
+	if registerReflection(s, d.cfg.EnableGRPCReflection) {
+		log.Warn("gRPC server reflection is enabled; disable it outside debugging sessions", "flag", "--enable-grpc-reflection", "env", "QUMULO_COSI_ENABLE_GRPC_REFLECTION")
+	}
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -83,6 +85,17 @@ func ListenAndServe(ctx context.Context, addr, metricsAddr string, d *Driver, lo
 		s.GracefulStop()
 		return err
 	}
+}
+
+// registerReflection exposes the gRPC reflection service only when
+// explicitly enabled. Reflection lets anything that can reach the socket
+// enumerate the provisioner API, so it is a debugging aid and off by default.
+func registerReflection(s reflection.GRPCServer, enabled bool) bool {
+	if !enabled {
+		return false
+	}
+	reflection.Register(s)
+	return true
 }
 
 func parseAddress(addr string) (network, endpoint string, err error) {

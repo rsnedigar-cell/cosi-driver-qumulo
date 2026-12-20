@@ -22,11 +22,12 @@ import (
 )
 
 // TestLiveDriverFlow exercises the full driver lifecycle against a REAL
-// Qumulo cluster: create → reconcile-on-retry → grant → key rotation →
+// Qumulo cluster: create → reconcile-on-retry → grant → replay → user replacement →
 // revoke (idempotent) → purge with real-path resolution → filesystem-root
 // purge refusal. It is the live re-lock for the 2026-08 review fixes.
 //
-// Run (lab only):
+// Run in a lab after qualifying policy writes per docs/install.md and
+// exporting the corresponding policy writer setting.
 //
 //	QUMULO_HOST=<host> QUMULO_USERNAME=... QUMULO_PASSWORD=... \
 //	QUMULO_INSECURE_SKIP_TLS_VERIFY=true \
@@ -67,12 +68,16 @@ func TestLiveDriverFlow(t *testing.T) {
 	t.Logf("live work dir %s on %s", base, host)
 
 	cfg := config.Driver{
-		Name:            naming.DriverName,
-		DefaultEndpoint: host,
-		DefaultRegion:   "us-east-1",
-		DefaultBasePath: base,
-		VersionFloor:    "7.2.0",
-		DriverNamespace: "live-test",
+		PolicyIfMatchVerified:          os.Getenv(config.EnvPolicyIfMatchVerified) == "true",
+		AllowUnconditionalPolicyWrites: os.Getenv(config.EnvAllowUnconditionalPolicyWrites) == "true",
+		Name:                           naming.DriverName,
+		DefaultEndpoint:                host,
+		DefaultRegion:                  "us-east-1",
+		DefaultBasePath:                base,
+		VersionFloor:                   "7.2.0",
+		DriverNamespace:                "live-test",
+		InsecureSkipTLS:                insecure,
+		CAFile:                         os.Getenv("QUMULO_CA_FILE"),
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	d := driver.New(cfg, nil, log, driver.NewTestMetrics())
@@ -98,6 +103,10 @@ func TestLiveDriverFlow(t *testing.T) {
 	}
 
 	// Raw client for verification and cleanup.
+	ca, err := qumulo.LoadCABundle(cfg.CAFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	conn, err := qumulo.NewConnection(qumulo.DialConfig{
 		Endpoint: host,
 		Credentials: qumulo.Credentials{
@@ -105,7 +114,7 @@ func TestLiveDriverFlow(t *testing.T) {
 			Username: os.Getenv("QUMULO_USERNAME"),
 			Password: os.Getenv("QUMULO_PASSWORD"),
 		},
-		TLS:    qumulo.TLSConfig{InsecureSkipVerify: insecure},
+		TLS:    qumulo.TLSConfig{InsecureSkipVerify: insecure, CABundlePEM: ca},
 		Logger: log,
 	})
 	if err != nil {
@@ -154,7 +163,21 @@ func TestLiveDriverFlow(t *testing.T) {
 	if sec[naming.SecretAccessKeyID] == "" || sec[naming.SecretAccessSecretKey] == "" {
 		t.Fatalf("grant returned empty credentials")
 	}
-	t.Logf("granted access key %s… endpoint %s", naming.AccessKeyPrefix(sec[naming.SecretAccessKeyID]), sec[naming.SecretEndpoint])
+	d = driver.New(cfg, nil, log, driver.NewTestMetrics())
+	replay, err := d.DriverGrantBucketAccess(ctx, &cosi.DriverGrantBucketAccessRequest{
+		BucketId:           created.BucketId,
+		Name:               "live-access",
+		AuthenticationType: cosi.AuthenticationType_Key,
+		Parameters:         clone(nil),
+	})
+	if err != nil {
+		t.Fatalf("grant after restart: %v", err)
+	}
+	replayed := replay.Credentials[naming.S3ProtocolKey].Secrets
+	if replay.AccountId != g1.AccountId || replayed[naming.SecretAccessKeyID] != sec[naming.SecretAccessKeyID] || replayed[naming.SecretAccessSecretKey] != sec[naming.SecretAccessSecretKey] {
+		t.Fatal("grant replay changed the delivered credential or account")
+	}
+	t.Log("grant replay verified after restart")
 
 	if keep {
 		output := os.Getenv("QUMULO_LIVE_CREDENTIALS_FILE")
@@ -221,20 +244,31 @@ func TestLiveDriverFlow(t *testing.T) {
 	}
 	t.Log("deleted-user tombstone and replacement identity isolation verified")
 
-	// 5. Revoke the replacement twice; second must be a no-op success.
+	// 5. The v0.2.2 sidecar sends only IDs. Restart to avoid relying on
+	// cached clients or class parameters, and repeat for idempotency.
+	d = driver.New(cfg, nil, log, driver.NewTestMetrics())
 	for i := 0; i < 2; i++ {
 		if _, err := d.DriverRevokeBucketAccess(ctx, &cosi.DriverRevokeBucketAccessRequest{
-			BucketId:            created.BucketId,
-			AccountId:           g2.AccountId,
-			RevokeAccessContext: clone(nil),
+			BucketId:  created.BucketId,
+			AccountId: g2.AccountId,
 		}); err != nil {
 			t.Fatalf("revoke #%d: %v", i+1, err)
 		}
 	}
+	if user, err := conn.GetUserByName(ctx, newAccount.Username); err == nil {
+		if user != nil && user.ID == newAccount.AuthID {
+			t.Fatal("IDs-only revoke left the original user present")
+		}
+	} else if api, ok := qumulo.AsAPIError(err); !ok || !api.IsNotFound() {
+		t.Fatalf("verify revoked user absence: %v", err)
+	}
+	if keys, err := conn.ListAccessKeysByOwner(ctx, newAccount.Username, newAccount.AuthID); err != nil || len(keys) != 0 {
+		t.Fatalf("IDs-only revoke left keys or could not verify them: keys=%d err=%v", len(keys), err)
+	}
 	t.Log("revoke idempotent")
 
 	// 6. Purge must resolve the bucket's real path (review finding 1).
-	purge, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: purgeClaimName, Parameters: clone(nil)})
+	purge, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: purgeClaimName, Parameters: clone(map[string]string{"purgeOnDelete": "true"})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,6 +281,11 @@ func TestLiveDriverFlow(t *testing.T) {
 	pid, _ := naming.ParseBucketID(purge.BucketId)
 	if _, err := conn.GetBucket(ctx, pid.BucketName); err == nil {
 		t.Fatal("purged bucket still registered")
+	}
+	if _, err := conn.FileAttributes(ctx, pid.RootPath); err == nil {
+		t.Fatal("purge left the original root")
+	} else if api, ok := qumulo.AsAPIError(err); !ok || !api.IsNotFound() {
+		t.Fatalf("verify purged root absence: %v", err)
 	}
 	t.Log("purge removed bucket via its real root")
 
@@ -278,8 +317,14 @@ func TestLiveDriverFlow(t *testing.T) {
 	t.Log("legacy root purge converged: unregistered with retention, no data touched")
 
 	// 8. Normal delete of the main bucket, then remove the work dir.
-	if _, err := d.DriverDeleteBucket(ctx, &cosi.DriverDeleteBucketRequest{BucketId: created.BucketId, DeleteContext: clone(nil)}); err != nil {
+	d = driver.New(cfg, nil, log, driver.NewTestMetrics())
+	if _, err := d.DriverDeleteBucket(ctx, &cosi.DriverDeleteBucketRequest{BucketId: created.BucketId}); err != nil {
 		t.Fatalf("delete: %v", err)
+	}
+	if _, err := conn.GetBucket(ctx, id.BucketName); err == nil {
+		t.Fatal("missing-context delete left bucket registered")
+	} else if api, ok := qumulo.AsAPIError(err); !ok || !api.IsNotFound() {
+		t.Fatalf("verify deleted bucket absence: %v", err)
 	}
 	if attrs, err := conn.FileAttributes(ctx, base); err == nil {
 		if err := conn.TreeDelete(ctx, attrs.ID); err != nil {

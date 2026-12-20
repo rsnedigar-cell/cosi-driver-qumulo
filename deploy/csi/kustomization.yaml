@@ -1,8 +1,9 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: qumulo-cosi
+# Namespace ownership lives in deploy/namespace.yaml (separate bootstrap):
+# deleting this overlay must not erase COSI or the handle-signing Secret.
 resources:
-  - namespace.yaml
   - configmap.yaml
   - rbac.yaml
   - csidriver.yaml

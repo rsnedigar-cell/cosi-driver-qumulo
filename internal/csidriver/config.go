@@ -30,24 +30,28 @@ const (
 // bound to one Qumulo endpoint; accepting endpoints from arbitrary PV handles
 // would turn controller and node pods into SSRF/mount proxies.
 type Config struct {
-	Name                   string
-	Version                string
-	Address                string
-	Mode                   string
-	NodeID                 string
-	Endpoint               string
-	DataServer             string
-	RESTPort               string
-	BasePath               string
-	VersionFloor           string
-	CredentialsDir         string
-	CAFile                 string
-	InsecureSkipTLSVerify  bool
-	DefaultAllowedNetworks []string
-	StateDir               string
-	KubeletRoot            string
-	HandleKeyFile          string
-	HandleKey              []byte
+	Name                       string
+	Version                    string
+	Address                    string
+	Mode                       string
+	NodeID                     string
+	Endpoint                   string
+	DataServer                 string
+	RESTPort                   string
+	BasePath                   string
+	VersionFloor               string
+	CredentialsDir             string
+	CAFile                     string
+	InsecureSkipTLSVerify      bool
+	DefaultAllowedNetworks     []string
+	StateDir                   string
+	KubeletRoot                string
+	HandleKeyFile              string
+	HandleKey                  []byte
+	HandleVerificationKeys     [][]byte
+	HandleVerificationKeyFiles []string
+	DebugReflection            bool
+	MetricsAddress             string
 }
 
 func ConfigFromEnv(version string) Config {
@@ -56,46 +60,73 @@ func ConfigFromEnv(version string) Config {
 	if dataServer == "" {
 		dataServer = endpointHost(endpoint)
 	}
-	return Config{
-		Name:                   firstEnv("QUMULO_CSI_DRIVER_NAME", DefaultDriverName),
-		Version:                version,
-		Address:                firstEnv("CSI_ENDPOINT", DefaultControllerAddr),
-		Mode:                   firstEnv("QUMULO_CSI_MODE", "controller"),
-		NodeID:                 strings.TrimSpace(os.Getenv("NODE_ID")),
-		Endpoint:               endpoint,
-		DataServer:             dataServer,
-		RESTPort:               firstEnv("QUMULO_REST_PORT", DefaultRESTPort),
-		BasePath:               firstEnv("QUMULO_CSI_BASE_PATH", DefaultBasePath),
-		VersionFloor:           firstEnv("QUMULO_VERSION_FLOOR", DefaultVersionFloor),
-		CredentialsDir:         firstEnv("QUMULO_CREDENTIALS_DIR", "/etc/qumulo/credentials"),
-		CAFile:                 strings.TrimSpace(os.Getenv("QUMULO_CA_FILE")),
-		InsecureSkipTLSVerify:  envBool("QUMULO_INSECURE_SKIP_TLS_VERIFY", false),
-		DefaultAllowedNetworks: splitList(os.Getenv("QUMULO_CSI_ALLOWED_NETWORKS")),
-		StateDir:               firstEnv("QUMULO_CSI_STATE_DIR", "/var/lib/qumulo-csi"),
-		KubeletRoot:            firstEnv("KUBELET_ROOT_DIR", "/var/lib/kubelet"),
-		HandleKeyFile:          firstEnv("QUMULO_CSI_HANDLE_KEY_FILE", "/etc/qumulo/handle-key/key"),
+	cfg := Config{
+		Name:                       firstEnv("QUMULO_CSI_DRIVER_NAME", DefaultDriverName),
+		Version:                    version,
+		Address:                    firstEnv("CSI_ENDPOINT", DefaultControllerAddr),
+		Mode:                       firstEnv("QUMULO_CSI_MODE", "controller"),
+		NodeID:                     strings.TrimSpace(os.Getenv("NODE_ID")),
+		Endpoint:                   endpoint,
+		DataServer:                 dataServer,
+		RESTPort:                   firstEnv("QUMULO_REST_PORT", DefaultRESTPort),
+		BasePath:                   firstEnv("QUMULO_CSI_BASE_PATH", DefaultBasePath),
+		VersionFloor:               firstEnv("QUMULO_VERSION_FLOOR", DefaultVersionFloor),
+		CredentialsDir:             firstEnv("QUMULO_CREDENTIALS_DIR", "/etc/qumulo/credentials"),
+		CAFile:                     strings.TrimSpace(os.Getenv("QUMULO_CA_FILE")),
+		InsecureSkipTLSVerify:      envBool("QUMULO_INSECURE_SKIP_TLS_VERIFY", false),
+		DefaultAllowedNetworks:     splitList(os.Getenv("QUMULO_CSI_ALLOWED_NETWORKS")),
+		StateDir:                   firstEnv("QUMULO_CSI_STATE_DIR", "/var/lib/qumulo-csi"),
+		KubeletRoot:                firstEnv("KUBELET_ROOT_DIR", "/var/lib/kubelet"),
+		HandleKeyFile:              firstEnv("QUMULO_CSI_HANDLE_KEY_FILE", "/etc/qumulo/handle-key/key"),
+		HandleVerificationKeyFiles: splitList(os.Getenv("QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES")),
+		DebugReflection:            envBool("QUMULO_CSI_DEBUG_REFLECTION", false),
+		MetricsAddress:             strings.TrimSpace(os.Getenv("QUMULO_CSI_METRICS_ADDRESS")),
 	}
+	if cfg.Mode == "node" {
+		// Nodes verify signed handles against the endpoint and data server, but
+		// never contact the REST API or provision directories and shares.
+		cfg.BasePath = ""
+		cfg.VersionFloor = ""
+		cfg.CredentialsDir = ""
+		cfg.CAFile = ""
+		cfg.InsecureSkipTLSVerify = false
+		cfg.DefaultAllowedNetworks = nil
+	}
+	return cfg
 }
 
 // LoadHandleKey loads the shared controller/node key used to authenticate
 // opaque CSI volume handles. Keeping it in a dedicated Secret lets node pods
 // verify handles without receiving Qumulo administrative credentials.
 func (c *Config) LoadHandleKey() error {
-	if len(c.HandleKey) >= 32 {
-		return nil
+	load := func(file string) ([]byte, error) {
+		if file == "" {
+			return nil, fmt.Errorf("CSI handle signing key file is required")
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("read CSI handle key: %w", err)
+		}
+		raw = []byte(strings.TrimSpace(string(raw)))
+		if len(raw) < 32 {
+			return nil, fmt.Errorf("CSI handle key must contain at least 32 bytes")
+		}
+		return append([]byte(nil), raw...), nil
 	}
-	if c.HandleKeyFile == "" {
-		return fmt.Errorf("CSI handle signing key file is required")
+	if len(c.HandleKey) < 32 {
+		key, err := load(c.HandleKeyFile)
+		if err != nil {
+			return err
+		}
+		c.HandleKey = key
 	}
-	raw, err := os.ReadFile(c.HandleKeyFile)
-	if err != nil {
-		return fmt.Errorf("read CSI handle signing key: %w", err)
+	for _, file := range c.HandleVerificationKeyFiles {
+		key, err := load(file)
+		if err != nil {
+			return err
+		}
+		c.HandleVerificationKeys = append(c.HandleVerificationKeys, key)
 	}
-	raw = []byte(strings.TrimSpace(string(raw)))
-	if len(raw) < 32 {
-		return fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
-	}
-	c.HandleKey = append([]byte(nil), raw...)
 	return nil
 }
 
@@ -108,8 +139,21 @@ func (c *Config) Validate() error {
 	if c.Mode != "controller" && c.Mode != "node" && c.Mode != "all" {
 		return fmt.Errorf("invalid CSI service mode %q", c.Mode)
 	}
+	if c.Mode == "node" {
+		c.BasePath = ""
+		c.VersionFloor = ""
+		c.CredentialsDir = ""
+		c.CAFile = ""
+		c.InsecureSkipTLSVerify = false
+		c.DefaultAllowedNetworks = nil
+	}
 	if len(c.HandleKey) < 32 {
 		return fmt.Errorf("CSI handle signing key is unavailable")
+	}
+	for _, key := range c.HandleVerificationKeys {
+		if len(key) < 32 {
+			return fmt.Errorf("CSI handle verification key must contain at least 32 bytes")
+		}
 	}
 	if _, _, err := parseCSIAddress(c.Address); err != nil {
 		return err
@@ -125,12 +169,14 @@ func (c *Config) Validate() error {
 	if err := validateDataServer(c.DataServer); err != nil {
 		return err
 	}
-	c.BasePath = path.Clean(strings.TrimSpace(c.BasePath))
-	if !strings.HasPrefix(c.BasePath, "/") || c.BasePath == "/" {
-		return fmt.Errorf("CSI base path must be an absolute non-root path")
-	}
-	if err := validateNetworkRules(c.DefaultAllowedNetworks); err != nil {
-		return err
+	if c.Mode != "node" {
+		c.BasePath = path.Clean(strings.TrimSpace(c.BasePath))
+		if !strings.HasPrefix(c.BasePath, "/") || c.BasePath == "/" {
+			return fmt.Errorf("CSI base path must be an absolute non-root path")
+		}
+		if err := validateNetworkRules(c.DefaultAllowedNetworks); err != nil {
+			return err
+		}
 	}
 	if (c.Mode == "node" || c.Mode == "all") && strings.TrimSpace(c.NodeID) == "" {
 		return fmt.Errorf("node ID is required in node mode")
@@ -152,6 +198,7 @@ const (
 )
 
 type volumeOptions struct {
+	OriginalDirectoryID  string
 	RequestName          string
 	Parameters           map[string]string
 	Protocol             protocol

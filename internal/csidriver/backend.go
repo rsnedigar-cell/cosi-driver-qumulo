@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path"
 	"sort"
 	"strings"
@@ -30,7 +31,9 @@ type storageResource struct {
 
 type storageBackend interface {
 	EnsureVersion(context.Context, string) (string, error)
-	CheckVolume(context.Context, volumeOptions) error
+	CheckVolume(context.Context, *volumeOptions) error
+	EnsureOwnedDirectory(context.Context, string, string) (*qumulo.FileAttributes, error)
+	SetDirectoryMode(context.Context, string, string, string) (*qumulo.FileAttributes, error)
 	EnsureDirectory(context.Context, string, string) (*qumulo.FileAttributes, error)
 	EnsureQuota(context.Context, string, int64) (int64, error)
 	EnsureNFS(context.Context, volumeOptions) (storageResource, error)
@@ -43,7 +46,8 @@ type storageBackend interface {
 }
 
 type qumuloBackend struct {
-	conn *qumulo.Connection
+	conn    *qumulo.Connection
+	metrics *csiMetrics
 }
 
 func (b *qumuloBackend) EnsureVersion(ctx context.Context, floor string) (string, error) {
@@ -54,11 +58,82 @@ func (b *qumuloBackend) EnsureDirectory(ctx context.Context, fsPath, mode string
 	return b.conn.EnsureDirectory(ctx, fsPath, mode)
 }
 
+// An unclaimed final directory is never adopted, including after an
+// ambiguous POST. Only a successful create can establish the first claim.
+func (b *qumuloBackend) EnsureOwnedDirectory(ctx context.Context, fsPath, expectedID string) (*qumulo.FileAttributes, error) {
+	if expectedID != "" {
+		attrs, err := b.conn.FileAttributes(ctx, fsPath)
+		if err != nil || attrs == nil || attrs.ID != expectedID {
+			return nil, fmt.Errorf("%w: claimed directory identity changed", errVolumeConflict)
+		}
+		return attrs, nil
+	}
+	parent := path.Dir(fsPath)
+	if _, err := b.conn.EnsureDirectory(ctx, parent, ""); err != nil {
+		return nil, err
+	}
+	attrs, err := b.conn.CreateDirectory(ctx, parent, path.Base(fsPath))
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot establish exclusive ownership of directory: %v", errVolumeConflict, err)
+	}
+	return attrs, nil
+}
+
+// EnsurePendingDirectory only reuses an ID recorded after a successful create.
+func (b *qumuloBackend) EnsurePendingDirectory(ctx context.Context, fsPath, id string) (*qumulo.FileAttributes, error) {
+	attrs, err := b.conn.FileAttributes(ctx, fsPath)
+	if err != nil {
+		if api, ok := qumulo.AsAPIError(err); ok && api.IsNotFound() {
+			return b.EnsureOwnedDirectory(ctx, fsPath, "")
+		}
+		return nil, err
+	}
+	if attrs == nil || attrs.ID != id {
+		return nil, fmt.Errorf("%w: pending directory identity changed", errVolumeConflict)
+	}
+	return attrs, nil
+}
+
+// CleanupUnclaimedDirectory never recursively deletes or follows a path that
+// may now refer to a different object. A claim or uncertain read prevents it.
+func (b *qumuloBackend) CleanupUnclaimedDirectory(ctx context.Context, opts volumeOptions, id string) (bool, error) {
+	check := opts
+	check.OriginalDirectoryID = ""
+	if err := b.CheckVolume(ctx, &check); err != nil {
+		return false, err
+	}
+	if check.OriginalDirectoryID != "" {
+		return false, nil
+	}
+	_, err := b.conn.DoJSON(ctx, http.MethodDelete, "/v1/files/"+url.PathEscape(id), nil, nil, nil, nil)
+	if err != nil {
+		if api, ok := qumulo.AsAPIError(err); ok && api.IsNotFound() {
+			return true, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (b *qumuloBackend) SetDirectoryMode(ctx context.Context, fsPath, id, mode string) (*qumulo.FileAttributes, error) {
+	attrs, err := b.conn.FileAttributes(ctx, fsPath)
+	if err != nil || attrs == nil || attrs.ID != id {
+		return nil, fmt.Errorf("%w: directory identity changed before setting mode", errVolumeIdentityChanged)
+	}
+	if attrs.Mode != mode {
+		_, err = b.conn.DoJSON(ctx, http.MethodPatch, "/v1/files/"+url.PathEscape(id)+"/info/attributes", nil, nil, map[string]string{"mode": mode}, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return b.conn.FileAttributes(ctx, fsPath)
+}
+
 // CheckVolume enforces CSI's name-idempotency rule before creating a
 // directory or quota. A request cannot reuse a name for another protocol,
 // export prefix, or backing directory.
-func (b *qumuloBackend) CheckVolume(ctx context.Context, opts volumeOptions) error {
-	description, err := managedDescription(opts)
+func (b *qumuloBackend) CheckVolume(ctx context.Context, opts *volumeOptions) error {
+	description, err := managedDescription(*opts)
 	if err != nil {
 		return err
 	}
@@ -72,9 +147,10 @@ func (b *qumuloBackend) CheckVolume(ctx context.Context, opts volumeOptions) err
 		if managedName != opts.ResourceName && export.ExportPath != opts.NFSExportPath && export.FSPath != opts.FSPath {
 			continue
 		}
-		if opts.Protocol != protocolNFS || export.ExportPath != opts.NFSExportPath || export.FSPath != opts.FSPath || export.Description != description {
+		if opts.Protocol != protocolNFS || export.ExportPath != opts.NFSExportPath || export.FSPath != opts.FSPath || !strings.HasPrefix(export.Description, description+"; directory=") {
 			return fmt.Errorf("%w: NFS export %q targets %q", errVolumeConflict, export.ExportPath, export.FSPath)
 		}
+		opts.OriginalDirectoryID = strings.TrimPrefix(export.Description, description+"; directory=")
 		found = true
 	}
 
@@ -87,9 +163,10 @@ func (b *qumuloBackend) CheckVolume(ctx context.Context, opts volumeOptions) err
 		if managedName != opts.ResourceName && share.ShareName != opts.ResourceName && share.FSPath != opts.FSPath {
 			continue
 		}
-		if opts.Protocol != protocolSMB || share.ShareName != opts.ResourceName || share.FSPath != opts.FSPath || share.Description != description {
+		if opts.Protocol != protocolSMB || share.ShareName != opts.ResourceName || share.FSPath != opts.FSPath || !strings.HasPrefix(share.Description, description+"; directory=") {
 			return fmt.Errorf("%w: SMB share %q targets %q", errVolumeConflict, share.ShareName, share.FSPath)
 		}
+		opts.OriginalDirectoryID = strings.TrimPrefix(share.Description, description+"; directory=")
 		found = true
 	}
 	if !found {
@@ -104,8 +181,8 @@ func (b *qumuloBackend) CheckVolume(ctx context.Context, opts volumeOptions) err
 	if err != nil {
 		return fmt.Errorf("%w: existing volume backing directory is unavailable: %v", errVolumeConflict, err)
 	}
-	if attrs == nil || attrs.ID == "" {
-		return fmt.Errorf("%w: existing volume backing directory has no stable identity", errVolumeConflict)
+	if attrs == nil || opts.OriginalDirectoryID == "" || attrs.ID != opts.OriginalDirectoryID {
+		return fmt.Errorf("%w: existing volume backing directory identity changed", errVolumeConflict)
 	}
 	return nil
 }
@@ -268,10 +345,14 @@ func (b *qumuloBackend) PrepareVolumeDeletion(ctx context.Context, h volumeHandl
 			if export.Description != managedDescription {
 				return fmt.Errorf("%w: NFS export ownership marker changed; refusing to overwrite it", errVolumeIdentityChanged)
 			}
+			if !usableCSIETag(export.ETag) {
+				return fmt.Errorf("%w: NFS export has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
+			}
 			_, err = b.conn.PatchNFSExport(ctx, h.ResourceID, qumulo.PatchNFSExportRequest{Description: &description}, qumulo.NFSExportWriteOptions{IfMatch: export.ETag})
 			if retry, failed := classifyDeletionClaimWriteError(err); failed != nil {
 				return failed
 			} else if retry {
+				b.recordRetry("claim_nfs")
 				continue
 			}
 			return nil
@@ -289,10 +370,14 @@ func (b *qumuloBackend) PrepareVolumeDeletion(ctx context.Context, h volumeHandl
 			if share.Description != managedDescription {
 				return fmt.Errorf("%w: SMB share ownership marker changed; refusing to overwrite it", errVolumeIdentityChanged)
 			}
+			if !usableCSIETag(share.ETag) {
+				return fmt.Errorf("%w: SMB share has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
+			}
 			_, err = b.conn.PatchSMBShare(ctx, h.ResourceID, qumulo.PatchSMBShareRequest{Description: &description}, qumulo.SMBShareWriteOptions{IfMatch: share.ETag})
 			if retry, failed := classifyDeletionClaimWriteError(err); failed != nil {
 				return failed
 			} else if retry {
+				b.recordRetry("claim_smb")
 				continue
 			}
 			return nil
@@ -335,7 +420,11 @@ func volumeDeletionDescription(h volumeHandle) string {
 }
 
 func managedDescriptionForHandle(h volumeHandle) string {
-	return fmt.Sprintf("Managed by %s; volume=%s; spec=%s", DefaultDriverName, path.Base(h.FSPath), h.SpecFingerprint)
+	description := fmt.Sprintf("Managed by %s; volume=%s; spec=%s", DefaultDriverName, path.Base(h.FSPath), h.SpecFingerprint)
+	if h.BoundDirectory {
+		description += "; directory=" + h.DirectoryID
+	}
+	return description
 }
 
 // DeleteVolumeResource conditionally removes only the exact export/share
@@ -364,11 +453,15 @@ func (b *qumuloBackend) DeleteVolumeResource(ctx context.Context, h volumeHandle
 			if export.Description != expectedDescription {
 				return fmt.Errorf("%w: refusing to delete an NFS export whose ownership marker changed", errVolumeIdentityChanged)
 			}
+			if !usableCSIETag(export.ETag) {
+				return fmt.Errorf("%w: NFS export has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
+			}
 			etag = export.ETag
 			if err := b.conn.DeleteNFSExport(ctx, h.ResourceID, etag); err != nil {
 				if retry, done := classifyConditionalDeleteError(err); done {
 					return nil
 				} else if retry {
+					b.recordRetry("delete_nfs")
 					continue
 				}
 				return err
@@ -387,11 +480,15 @@ func (b *qumuloBackend) DeleteVolumeResource(ctx context.Context, h volumeHandle
 			if share.Description != expectedDescription {
 				return fmt.Errorf("%w: refusing to delete an SMB share whose ownership marker changed", errVolumeIdentityChanged)
 			}
+			if !usableCSIETag(share.ETag) {
+				return fmt.Errorf("%w: SMB share has no usable ETag", qumulo.ErrConditionalWriteUnavailable)
+			}
 			etag = share.ETag
 			if err := b.conn.DeleteSMBShare(ctx, h.ResourceID, etag); err != nil {
 				if retry, done := classifyConditionalDeleteError(err); done {
 					return nil
 				} else if retry {
+					b.recordRetry("delete_smb")
 					continue
 				}
 				return err
@@ -402,6 +499,12 @@ func (b *qumuloBackend) DeleteVolumeResource(ctx context.Context, h volumeHandle
 		return nil
 	}
 	return fmt.Errorf("delete volume resource: %w during concurrent modification", errVolumeIdentityChanged)
+}
+
+func (b *qumuloBackend) recordRetry(operation string) {
+	if b.metrics != nil {
+		b.metrics.retries.WithLabelValues(operation).Inc()
+	}
 }
 
 func classifyConditionalDeleteError(err error) (retry, done bool) {
@@ -481,7 +584,11 @@ func managedDescription(opts volumeOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Managed by %s; volume=%s; spec=%s", DefaultDriverName, opts.ResourceName, fingerprint), nil
+	description := fmt.Sprintf("Managed by %s; volume=%s; spec=%s", DefaultDriverName, opts.ResourceName, fingerprint)
+	if opts.OriginalDirectoryID != "" {
+		description += "; directory=" + opts.OriginalDirectoryID
+	}
+	return description, nil
 }
 
 func managedVolumeName(description string) string {
@@ -492,4 +599,9 @@ func managedVolumeName(description string) string {
 	rest := strings.TrimPrefix(description, prefix)
 	name, _, _ := strings.Cut(rest, ";")
 	return name
+}
+
+func usableCSIETag(etag string) bool {
+	etag = strings.TrimSpace(etag)
+	return etag != "" && !strings.HasPrefix(etag, "W/")
 }

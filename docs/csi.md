@@ -25,7 +25,8 @@ be combined:
 
 | Secret | Mounted or supplied to | Required keys | Purpose |
 |---|---|---|---|
-| `qumulo-cosi-creds` | COSI driver and CSI controller; never CSI node | `token`, or `username` + `password`; optional `ca.crt` | Administrative Qumulo REST operations |
+| `qumulo-cosi-creds` | COSI driver only | `token` or `username` + `password`, optional `ca.crt`, recommended `grant.key` | COSI administrative Qumulo REST operations and [grant replay](install.md#protect-grant-replay-records) |
+| `qumulo-csi-creds` | CSI controller only; never CSI node | exactly one of `token` or `username` + `password`; optional `ca.crt` | CSI administrative Qumulo REST operations |
 | `qumulo-csi-handle-key` | CSI controller and every CSI node | `key`, at least 32 bytes | HMAC authentication of CSI volume handles |
 | `qumulo-smb-credentials` | Kubelet passes it only to SMB `NodePublishVolume` | `username` + `password`; optional `domain` | SMB data-plane mount authentication |
 
@@ -48,14 +49,29 @@ kubectl create secret generic qumulo-csi-handle-key \
 The key file must contain at least 32 bytes and be identical on every
 controller and node replica. Volume IDs are immutable, HMAC-SHA256-signed
 handles that bind the protocol, endpoint, data server, Qumulo directory and
-share/export identities, capacity, quota setting, and deletion policy.
+share/export identities, quota setting, and deletion policy.
 Tampered handles and handles for another configured endpoint are rejected.
 
-Back up this Secret with the cluster's persistent storage metadata. **Do not
-rotate or replace it while any PV created with it exists.** Losing the key
-makes existing handles unverifiable, so the driver cannot mount, expand, or
-delete those volumes. Key rotation requires an explicit handle-migration
-procedure, which this release does not provide.
+### Mixed versions and rollback
+
+Keep the same signing key on both sides of a 0.2.0 rollout. New `qv1`
+IDs use the 0.2.0 field set. A signed explicit `capacityBytes: 0` signals
+that the backend description must include the original directory ID.
+0.2.0 omitted zero and accepts explicit zero. Actual capacity is reported
+separately. Legacy handles retain their original description checks.
+The new driver also reads preview IDs containing `boundDirectory`, which
+0.2.0 cannot decode. Inventory those before rolling back.
+
+The old decoder can read new IDs, but the 0.2.0 controller expects an
+older export/share description. Keep a current controller for validation,
+expansion and deletion of bound volumes. Do not strip the directory suffix
+or edit a PV handle. Confirm real mounts and controller behavior in a
+staging rollout before allowing mixed versions.
+
+Back up the signing Secret with persistent storage metadata. New binaries
+can verify previous keys via `QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES`.
+Retain every needed verification key and defer signing-key changes until
+all 0.2.0 consumers are gone. Losing a required key prevents use of its IDs.
 
 Create the controller and SMB Secrets separately:
 
@@ -64,7 +80,7 @@ Create the controller and SMB Secrets separately:
 # password; use that same value in the Kubernetes Secret below.
 qq auth_add_user --name k8s-smb --password
 
-kubectl create secret generic qumulo-cosi-creds \
+kubectl create secret generic qumulo-csi-creds \
   --namespace qumulo-cosi \
   --from-literal=token='PASTE_THE_QUMULO_ACCESS_TOKEN' \
   --from-file=ca.crt=./qumulo-ca.crt
@@ -139,7 +155,7 @@ top-level root from `/` by itself.
    ```bash
    cd deploy/csi
    kustomize edit set image \
-     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0"
+     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0-csi"
    cd ../..
    ```
 
@@ -188,9 +204,16 @@ one-off `--set image.repository=...` remaining in effect when it is omitted
 from an upgrade. Use `--reuse-values` only when retaining every previous
 release override is intentional.
 
-The chart uses `qumulo.existingSecret` for the controller REST credential and
-`csi.handleKeySecret` for the handle key. The defaults are
-`qumulo-cosi-creds` and `qumulo-csi-handle-key`. See the chart
+The chart uses `qumulo.existingSecret` for the COSI controller credential,
+`csi.existingSecret` (default `qumulo-csi-creds`) for the CSI controller
+credential, and `csi.handleKeySecret` for the handle key. The COSI and CSI
+Secrets are separate by design: both drivers reject a Secret combining a
+token with username/password by default (COSI has a transition-only
+`qumulo.allowTokenPasswordOverlap` switch; CSI has no equivalent and always
+rejects), so sharing one Secret makes rotation unpredictable. Rotate each Secret atomically with
+exactly one authentication method. Existing releases that pointed CSI at
+`qumulo-cosi-creds` keep working by setting `csi.existingSecret=qumulo-cosi-creds`
+until the dedicated Secret is created. See the chart
 [`values.yaml`](../deploy/helm/cosi-driver-qumulo/values.yaml) and
 [`README.md`](../deploy/helm/cosi-driver-qumulo/README.md).
 
@@ -269,6 +292,14 @@ quota. The controller reports the actual committed quota when it is already
 larger than the request. A volume created with `quotaEnabled: "false"` fails
 expansion clearly because the requested capacity could not be enforced.
 Network filesystems do not need node-side filesystem expansion.
+
+One residual needs manual operator recovery: if a mkdir response is lost,
+or the controller restarts after a failed cleanup, an empty volume directory
+may be left under `<basePath>/<protocol>/<resource-name>` with no durable
+CSI record. Retries then fail with `AlreadyExists` ("volume name is already
+in use with different parameters"). Verify the directory is empty and has no
+export/share or other owner, remove it, and retry the provision; the next
+attempt creates it cleanly. Do not remove a non-empty directory.
 
 With `reclaimPolicy: Delete`, `DeleteVolume` first removes the export/share.
 When the signed handle records `deleteData: true`, it then verifies that the

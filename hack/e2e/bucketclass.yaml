@@ -1,0 +1,33 @@
+# kind-e2e BucketClasses. hack/kind-e2e.sh substitutes the __QUMULO_E2E_*__
+# placeholders from $QUMULO_ENDPOINT / $QUMULO_REST_PORT / $QUMULO_S3_PORT
+# before applying; never apply this file unsubstituted. The harness
+# substitutes the ports together with quotes (as YAML strings):
+# `kubectl kustomize` strips the quotes below, so a bare substitution
+# would render restPort/s3Port as integers, which the API rejects.
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClass
+metadata:
+  name: qumulo-e2e
+driverName: s3.qumulo.com
+deletionPolicy: Delete
+parameters:
+  endpoint: "__QUMULO_E2E_ENDPOINT__"
+  restPort: "__QUMULO_E2E_REST_PORT__"
+  s3Port: "__QUMULO_E2E_S3_PORT__"
+  basePath: "/k8s-buckets"
+  deleteRootDir: "true"
+  purgeOnDelete: "false"
+  # Matches the driver-level QUMULO_INSECURE_SKIP_TLS_VERIFY the harness
+  # sets (false unless KIND_E2E lab override); a class-only override that
+  # differs from the driver level is rejected.
+  insecureSkipTLSVerify: "false"
+  region: "us-east-1"
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccessClass
+metadata:
+  name: qumulo-e2e-rw
+driverName: s3.qumulo.com
+authenticationType: Key
+parameters:
+  accessMode: "rw"

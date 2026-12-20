@@ -17,6 +17,8 @@ spec:
     spec:
       serviceAccountName: qumulo-cosi-driver
       automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
       securityContext:
         fsGroup: 65532
         fsGroupChangePolicy: OnRootMismatch
@@ -65,6 +67,32 @@ spec:
               value: "qumulo.example.internal"
             - name: QUMULO_REST_PORT
               value: "8000"
+            - name: QUMULO_S3_PORT
+              value: "9000"
+            - name: QUMULO_REGION
+              value: "us-east-1"
+            - name: QUMULO_BASE_PATH
+              value: "/k8s-buckets"
+            # A mounted ca.crt in qumulo-cosi-creds is auto-detected; do NOT
+            # hard-code QUMULO_CA_FILE here (a token-only Secret without
+            # ca.crt must still work — see docs/install.md step 6). Add
+            # QUMULO_CA_FILE only when the CA bundle lives outside the
+            # credentials Secret, and keep it empty otherwise. Verification
+            # stays on by default; "true" is for disposable labs only.
+            - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
+              value: "false"
+            # Verify stale If-Match rejection on a disposable bucket first.
+            - name: QUMULO_POLICY_IF_MATCH_VERIFIED
+              value: "false"
+            # COSI opt-ins (Helm: qumulo.*). Uncomment as needed:
+            # - name: QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES
+            #   value: "true"  # single replica only; policy writes without ETag
+            # - name: QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP
+            #   value: "true"  # transition only: token+password Secret, token wins
+            # - name: QUMULO_CREDENTIALS_SECRET_NAME
+            #   value: "qumulo-cosi-creds"  # requires driver SA-token mount (custom deployment)
+            # - name: QUMULO_CREDENTIALS_SECRET_NAMESPACE
+            #   value: "qumulo-cosi"
           ports:
             - name: metrics
               containerPort: 8081
