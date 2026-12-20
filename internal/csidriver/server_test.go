@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -209,6 +210,80 @@ func TestReadyzWithoutChecker(t *testing.T) {
 	probe := newReadinessProbe(nil)
 	if rec := probeRequest(probe); rec.Code != http.StatusOK {
 		t.Fatalf("no checker: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+type readinessProbeBackend struct {
+	*fakeBackend
+	mu      sync.Mutex
+	version string
+	err     error
+}
+
+func (b *readinessProbeBackend) ProbeVersion(context.Context) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err != nil {
+		return "", b.err
+	}
+	return b.version, nil
+}
+
+func (b *readinessProbeBackend) setVersion(version string, err error) {
+	b.mu.Lock()
+	b.version, b.err = version, err
+	b.mu.Unlock()
+}
+
+func TestReadyzUsesFreshCoreProbeAfterCacheTTL(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	backend := &readinessProbeBackend{version: "Qumulo Core 7.9.2.1"}
+	d := New(Config{
+		Name: DefaultDriverName, Version: "test", Mode: "controller",
+		Address: "unix:///tmp/csi.sock", Endpoint: "q.example", DataServer: "q.example",
+		RESTPort: "8000", HandleKey: testHandleKey,
+	}, nil)
+	d.connector = storageBackendConnector{backend: backend}
+	probe := newReadinessProbe(d.readinessCheck)
+	probe.now = func() time.Time { return now }
+
+	rec := probeRequest(probe)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "ok" {
+		t.Fatalf("core up: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	backend.setVersion("", errors.New("Qumulo Core is offline"))
+	now = now.Add(readyzCacheTTL - time.Millisecond)
+	rec = probeRequest(probe)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("within TTL: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	now = now.Add(2 * time.Millisecond)
+	rec = probeRequest(probe)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "offline") {
+		t.Fatalf("expired failure: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	backend.setVersion("Qumulo Core 7.11.0", nil)
+	now = now.Add(readyzCacheTTL)
+	rec = probeRequest(probe)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recovered: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestReadyzFailsWhenFreshVersionIsBelowFloor(t *testing.T) {
+	backend := &readinessProbeBackend{version: "Qumulo Core 5.3.3"}
+	d := New(Config{
+		Name: DefaultDriverName, Version: "test", Mode: "controller",
+		Address: "unix:///tmp/csi.sock", Endpoint: "q.example", DataServer: "q.example",
+		RESTPort: "8000", HandleKey: testHandleKey, VersionFloor: "7.2.0",
+	}, nil)
+	d.connector = storageBackendConnector{backend: backend}
+	probe := newReadinessProbe(d.readinessCheck)
+	rec := probeRequest(probe)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("below floor: code=%d body=%q", rec.Code, rec.Body.String())
 	}
 }
 

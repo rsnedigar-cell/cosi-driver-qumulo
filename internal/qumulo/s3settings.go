@@ -4,7 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
+	"time"
 )
+
+// probeVersionTimeout bounds one fresh Core version probe even when the
+// caller supplies a context without a deadline.
+const probeVersionTimeout = 5 * time.Second
 
 type S3Settings struct {
 	Enabled  bool   `json:"enabled"`
@@ -34,6 +40,36 @@ func (c *Connection) Version(ctx context.Context) (string, error) {
 	c.version = out.RevisionID
 	c.mu.Unlock()
 	return out.RevisionID, nil
+}
+
+// ProbeVersion performs a bounded live GET /v1/version and never returns the
+// cached Version value. It is intended for readiness probes, which must stop
+// reporting ready when Core becomes unavailable or changes version.
+func (c *Connection) ProbeVersion(ctx context.Context) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, probeVersionTimeout)
+	defer cancel()
+	var out VersionInfo
+	if _, err := c.DoJSON(probeCtx, http.MethodGet, "/v1/version", nil, nil, nil, &out); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(out.RevisionID) == "" {
+		return "", fmt.Errorf("Qumulo returned an empty Core version")
+	}
+	return out.RevisionID, nil
+}
+
+// WriteFileData writes raw bytes to an immutable file ID through Core's file
+// data endpoint. It is used for small driver-owned durable records.
+func (c *Connection) WriteFileData(ctx context.Context, id string, data []byte) error {
+	ref, err := fileIDRef(id)
+	if err != nil {
+		return err
+	}
+	if data == nil {
+		data = []byte{}
+	}
+	_, err = c.doRequest(ctx, http.MethodPut, ref+"/data", nil, nil, data, "application/octet-stream", nil)
+	return err
 }
 
 func (c *Connection) S3Settings(ctx context.Context) (*S3Settings, error) {

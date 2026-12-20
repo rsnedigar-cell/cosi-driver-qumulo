@@ -18,6 +18,8 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
+
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
 const (
@@ -224,8 +226,9 @@ func newHTTPMux(d *Driver, readiness *readinessProbe) *http.ServeMux {
 }
 
 // readinessCheck is the default /readyz check. It validates the process-level
-// configuration and, on controllers, proves Core is reachable with a version
-// query. readinessProbe caches the result so probes do not flood Core.
+// configuration and, on controllers, proves Core is reachable with a fresh
+// uncached version query. readinessProbe caches the result so probes do not
+// flood Core.
 func (d *Driver) readinessCheck(ctx context.Context) error {
 	if strings.TrimSpace(d.cfg.Name) == "" {
 		return errors.New("CSI driver name is not configured")
@@ -243,8 +246,11 @@ func (d *Driver) readinessCheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = backend.EnsureVersion(ctx, d.cfg.VersionFloor)
-	return err
+	version, err := backend.ProbeVersion(ctx)
+	if err != nil {
+		return err
+	}
+	return qumulo.CheckFloor(version, d.cfg.VersionFloor)
 }
 
 func newGRPCServer(d *Driver) *grpc.Server {

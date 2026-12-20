@@ -361,6 +361,13 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	if err := backend.DecideSnapshot(ctx, h, snap.IDString(), false); err != nil {
 		return nil, toGRPCError(err)
 	}
+	publisher, ok := backend.(snapshotPublicationStore)
+	if !ok {
+		return nil, status.Error(codes.Internal, "storage backend cannot persist snapshot publication records")
+	}
+	if err := publisher.RecordSnapshotPublication(ctx, h, snap, req.GetSourceVolumeId()); err != nil {
+		return nil, toGRPCError(err)
+	}
 	return &csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
 		SnapshotId:     encoded,
 		SourceVolumeId: req.GetSourceVolumeId(),
@@ -445,15 +452,71 @@ func (d *Driver) waitSnapshotGone(ctx context.Context, backend storageBackend, h
 	}
 }
 
-// ListSnapshots lists driver-owned, non-deleting snapshots in ascending
-// Qumulo snapshot ID order. starting_token is the Qumulo snapshot ID of the
-// last snapshot returned by the previous page.
+// snapshotPublicationStore persists and reads the durable publication record
+// that proves a driver-owned snapshot was committed (not merely created and
+// later compensated) and binds it to its exact signed source volume ID.
+type snapshotPublicationStore interface {
+	SnapshotPublications(context.Context, []qumulo.Snapshot) (map[string]snapshotPublication, error)
+	RecordSnapshotPublication(context.Context, volumeHandle, *qumulo.Snapshot, string) error
+}
+
+func (d *Driver) validatedSnapshotSource(snap *qumulo.Snapshot, pub snapshotPublication, present bool) (*volumeHandle, error) {
+	if snap == nil || !present {
+		return nil, fmt.Errorf("%w: snapshot %s has no durable publication proof", errSnapshotIdentity, snapIDForError(snap))
+	}
+	if pub.SnapshotID != snap.IDString() || pub.SourceDirectoryID != snap.SourceFileID ||
+		pub.NameSuffix != snap.NameSuffix() || strings.TrimSpace(pub.SourceVolumeID) == "" {
+		return nil, fmt.Errorf("%w: snapshot %s publication record does not match its identity", errSnapshotIdentity, snap.IDString())
+	}
+	h, err := decodeVolumeHandle(pub.SourceVolumeID, d.cfg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: snapshot %s source volume ID is invalid: %v", errSnapshotIdentity, snap.IDString(), err)
+	}
+	if h.DirectoryID != snap.SourceFileID {
+		return nil, fmt.Errorf("%w: snapshot %s source volume ID names another directory", errSnapshotIdentity, snap.IDString())
+	}
+	return &h, nil
+}
+
+func snapIDForError(snap *qumulo.Snapshot) string {
+	if snap == nil {
+		return "<nil>"
+	}
+	return snap.IDString()
+}
+
+func sameSnapshotSource(filter, stored volumeHandle, filterRaw, storedRaw string) bool {
+	if filterRaw != "" && filterRaw == storedRaw {
+		return true
+	}
+	return filter.Protocol == stored.Protocol &&
+		sameEndpoint(filter.Endpoint, stored.Endpoint) &&
+		filter.RESTPort == stored.RESTPort &&
+		sameEndpoint(filter.Server, stored.Server) &&
+		filter.FSPath == stored.FSPath &&
+		filter.DirectoryID == stored.DirectoryID &&
+		filter.ResourceID == stored.ResourceID &&
+		filter.ResourceName == stored.ResourceName &&
+		filter.SpecFingerprint == stored.SpecFingerprint &&
+		filter.NFSVersion == stored.NFSVersion &&
+		filter.SMBEncrypted == stored.SMBEncrypted &&
+		filter.QuotaEnabled == stored.QuotaEnabled &&
+		filter.DeleteData == stored.DeleteData
+}
+
+// ListSnapshots lists published, driver-owned, non-deleting snapshots in
+// ascending Qumulo snapshot ID order. starting_token is the Qumulo snapshot
+// ID of the last snapshot returned by the previous page.
 //
-// A CSI volume ID is a signed handle that carries StorageClass settings Core
-// does not store alongside a snapshot, so it cannot be reconstructed from
-// Core state. source_volume_id is therefore populated only when the request
-// filters by it. Unverifiable filters yield an empty list, as the CSI
+// Publication is proven by the committed decision file (not the snapshot name
+// prefix alone) and its durable record supplies the exact signed
+// source_volume_id on every query, including unfiltered and SnapshotId-only
+// listings. Unverifiable filters yield an empty list, as the CSI
 // specification requires for ListSnapshots.
+//
+// Controller capability advertisement lives in driver.go (owned separately):
+// CREATE_DELETE_SNAPSHOT is gated by SnapshotsEnabled there, and LIST_SNAPSHOTS
+// is not yet advertised there.
 func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
@@ -499,6 +562,10 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
+	publications, ok := backend.(snapshotPublicationStore)
+	if !ok {
+		return nil, status.Error(codes.Internal, "storage backend cannot prove snapshot publication")
+	}
 	if wanted != nil {
 		snap, err := backend.GetSnapshot(ctx, wanted.SnapshotID)
 		if err != nil {
@@ -510,13 +577,26 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 		if checkSnapshotIdentity(snap, wanted.SnapshotID, wanted.SourceDirectory, wanted.NameSuffix) != nil || uint64(snap.ID) <= after {
 			return empty, nil
 		}
+		records, err := publications.SnapshotPublications(ctx, []qumulo.Snapshot{*snap})
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+		pub, published := records[snap.IDString()]
+		pubHandle, err := d.validatedSnapshotSource(snap, pub, published)
+		if err != nil {
+			d.log.Warn("omitting snapshot without durable publication proof from ListSnapshots", "snapshot", snap.IDString(), "err", err)
+			return empty, nil
+		}
+		if source != nil && !sameSnapshotSource(*source, *pubHandle, req.GetSourceVolumeId(), pub.SourceVolumeID) {
+			return empty, nil
+		}
 		creationTime, err := snapshotCreationTime(snap)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 		return &csi.ListSnapshotsResponse{Entries: []*csi.ListSnapshotsResponse_Entry{{Snapshot: &csi.Snapshot{
 			SnapshotId:     req.GetSnapshotId(),
-			SourceVolumeId: req.GetSourceVolumeId(),
+			SourceVolumeId: pub.SourceVolumeID,
 			CreationTime:   creationTime,
 			ReadyToUse:     true,
 		}}}}, nil
@@ -541,15 +621,26 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 		candidates = append(candidates, snap)
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
-	resp := &csi.ListSnapshotsResponse{}
-	limit := int(req.GetMaxEntries())
+	records, err := publications.SnapshotPublications(ctx, candidates)
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	type listedEntry struct {
+		snapshot *csi.Snapshot
+		id       uint64
+	}
+	valid := make([]listedEntry, 0, len(candidates))
 	for i := range candidates {
-		if limit > 0 && len(resp.Entries) == limit {
-			// The next page starts after the last candidate considered.
-			resp.NextToken = strconv.FormatUint(uint64(candidates[i-1].ID), 10)
-			break
-		}
 		snap := &candidates[i]
+		pub, published := records[snap.IDString()]
+		pubHandle, err := d.validatedSnapshotSource(snap, pub, published)
+		if err != nil {
+			d.log.Warn("omitting snapshot without durable publication proof from ListSnapshots", "snapshot", snap.IDString(), "err", err)
+			continue
+		}
+		if source != nil && !sameSnapshotSource(*source, *pubHandle, req.GetSourceVolumeId(), pub.SourceVolumeID) {
+			continue
+		}
 		creationTime, err := snapshotCreationTime(snap)
 		if err != nil {
 			d.log.Warn("omitting snapshot with an invalid timestamp from ListSnapshots", "snapshot", snap.IDString(), "err", err)
@@ -566,12 +657,21 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 			d.log.Warn("omitting snapshot that cannot be encoded from ListSnapshots", "snapshot", snap.IDString(), "err", err)
 			continue
 		}
-		resp.Entries = append(resp.Entries, &csi.ListSnapshotsResponse_Entry{Snapshot: &csi.Snapshot{
+		valid = append(valid, listedEntry{snapshot: &csi.Snapshot{
 			SnapshotId:     id,
-			SourceVolumeId: req.GetSourceVolumeId(),
+			SourceVolumeId: pub.SourceVolumeID,
 			CreationTime:   creationTime,
 			ReadyToUse:     true,
-		}})
+		}, id: uint64(snap.ID)})
+	}
+	resp := &csi.ListSnapshotsResponse{}
+	limit := int(req.GetMaxEntries())
+	if limit > 0 && len(valid) > limit {
+		resp.NextToken = strconv.FormatUint(valid[limit-1].id, 10)
+		valid = valid[:limit]
+	}
+	for _, entry := range valid {
+		resp.Entries = append(resp.Entries, &csi.ListSnapshotsResponse_Entry{Snapshot: entry.snapshot})
 	}
 	return resp, nil
 }

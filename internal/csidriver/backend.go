@@ -141,6 +141,7 @@ type storageResource struct {
 
 type storageBackend interface {
 	EnsureVersion(context.Context, string) (string, error)
+	ProbeVersion(context.Context) (string, error)
 	CheckVolume(context.Context, *volumeOptions) error
 	EnsureOwnedDirectory(context.Context, string, string) (*qumulo.FileAttributes, error)
 	SetDirectoryMode(context.Context, string, string, string) (*qumulo.FileAttributes, error)
@@ -194,6 +195,10 @@ type qumuloBackend struct {
 
 func (b *qumuloBackend) EnsureVersion(ctx context.Context, floor string) (string, error) {
 	return b.conn.EnsureVersion(ctx, floor)
+}
+
+func (b *qumuloBackend) ProbeVersion(ctx context.Context) (string, error) {
+	return b.conn.ProbeVersion(ctx)
 }
 
 func (b *qumuloBackend) EnsureDirectory(ctx context.Context, fsPath, mode string) (*qumulo.FileAttributes, error) {
@@ -842,6 +847,149 @@ func (b *qumuloBackend) EnsureSnapshotFeature(ctx context.Context) error {
 		return fmt.Errorf("%w (requires Core %s+)", errSnapshotsUnsupported, min)
 	}
 	return nil
+}
+
+const (
+	snapshotDecisionPrefix          = ".csi-snapshot-"
+	snapshotPublicationSchema       = 1
+	snapshotPublicationMaxRecordLen = 64 << 10
+)
+
+// snapshotPublication is the durable publication record stored inside the
+// committed regular-file decision beside the source directory. The file
+// itself is the atomic publish/discard arbiter (snapshot_decision.go); the
+// record binds that proof to the exact source volume and snapshot identity.
+type snapshotPublication struct {
+	Version           int    `json:"version"`
+	SnapshotID        string `json:"snapshot_id"`
+	SourceDirectoryID string `json:"source_directory_id"`
+	NameSuffix        string `json:"name_suffix"`
+	SourceVolumeID    string `json:"source_volume_id"`
+}
+
+// snapshotDecisionPath is the driver-owned decision entry beside the source
+// directory. A regular file commits publication; a directory commits
+// compensating deletion.
+func snapshotDecisionPath(sourceFSPath, directoryID, snapshotID string) string {
+	return path.Join(path.Dir(sourceFSPath), snapshotDecisionPrefix+directoryID+"-"+snapshotID)
+}
+
+// RecordSnapshotPublication persists the source volume identity inside the
+// already-committed publication decision file and verifies the durable bytes.
+// ListSnapshots requires this record, so an unpublished or compensating
+// snapshot (missing file, or a directory) can never be listed.
+func (b *qumuloBackend) RecordSnapshotPublication(ctx context.Context, h volumeHandle, snap *qumulo.Snapshot, sourceVolumeID string) error {
+	if snap == nil || snap.ID <= 0 || !validSnapshotNumber(snap.IDString()) || !validFileIDToken(h.DirectoryID) ||
+		snap.SourceFileID != h.DirectoryID || strings.TrimSpace(sourceVolumeID) == "" {
+		return fmt.Errorf("%w: snapshot publication identity is invalid", errSnapshotIdentity)
+	}
+	marker := snapshotDecisionPath(h.FSPath, h.DirectoryID, snap.IDString())
+	attrs, err := b.conn.FileAttributes(ctx, marker)
+	if err != nil {
+		return fmt.Errorf("snapshot publication proof unavailable: %w", err)
+	}
+	if attrs == nil || attrs.ID == "" || attrs.Type != qumulo.FileTypeFile || (attrs.Path != "" && path.Clean(attrs.Path) != marker) {
+		return fmt.Errorf("%w: snapshot publication proof is not a committed file", errSnapshotIdentity)
+	}
+	record := snapshotPublication{
+		Version:           snapshotPublicationSchema,
+		SnapshotID:        snap.IDString(),
+		SourceDirectoryID: snap.SourceFileID,
+		NameSuffix:        snap.NameSuffix(),
+		SourceVolumeID:    sourceVolumeID,
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("encode snapshot publication record: %w", err)
+	}
+	if len(raw) == 0 || len(raw) > snapshotPublicationMaxRecordLen {
+		return fmt.Errorf("%w: snapshot publication record is too large", errSnapshotIdentity)
+	}
+	if err := b.conn.WriteFileData(ctx, attrs.ID, raw); err != nil {
+		return fmt.Errorf("persist snapshot publication record: %w", err)
+	}
+	got, err := b.conn.ReadFileRange(ctx, attrs.ID, "", 0, int64(len(raw)))
+	if err != nil {
+		return fmt.Errorf("verify snapshot publication record: %w", err)
+	}
+	if string(got) != string(raw) {
+		return fmt.Errorf("%w: snapshot publication record verification failed", errSnapshotIdentity)
+	}
+	return nil
+}
+
+// SnapshotPublications returns durable publication records for the supplied
+// snapshots. Snapshots without a committed file marker or a valid matching
+// record are omitted (unpublished or compensating); an inability to inspect
+// records is an error, never proof of absence.
+func (b *qumuloBackend) SnapshotPublications(ctx context.Context, snapshots []qumulo.Snapshot) (map[string]snapshotPublication, error) {
+	out := make(map[string]snapshotPublication)
+	type directoryPath struct {
+		path    string
+		missing bool
+	}
+	dirs := make(map[string]directoryPath)
+	for i := range snapshots {
+		snap := &snapshots[i]
+		if snap.ID <= 0 || !validFileIDToken(snap.SourceFileID) {
+			continue
+		}
+		dir, known := dirs[snap.SourceFileID]
+		if !known {
+			attrs, err := b.conn.FileAttributesByID(ctx, snap.SourceFileID)
+			if err != nil {
+				if api, ok := qumulo.AsAPIError(err); ok && api.IsNotFound() {
+					dir = directoryPath{missing: true}
+				} else {
+					return nil, fmt.Errorf("locate snapshot source directory: %w", err)
+				}
+			} else if attrs == nil || attrs.ID != snap.SourceFileID || attrs.Type != qumulo.FileTypeDirectory ||
+				strings.TrimSpace(attrs.Path) == "" || !strings.HasPrefix(attrs.Path, "/") {
+				return nil, fmt.Errorf("%w: snapshot source directory identity unavailable", errSnapshotIdentity)
+			} else {
+				dir = directoryPath{path: attrs.Path}
+			}
+			dirs[snap.SourceFileID] = dir
+		}
+		if dir.missing {
+			continue
+		}
+		marker := snapshotDecisionPath(dir.path, snap.SourceFileID, snap.IDString())
+		attrs, err := b.conn.FileAttributes(ctx, marker)
+		if err != nil {
+			if api, ok := qumulo.AsAPIError(err); ok && api.IsNotFound() {
+				continue
+			}
+			return nil, fmt.Errorf("inspect snapshot publication proof: %w", err)
+		}
+		if attrs == nil || attrs.ID == "" || attrs.Type != qumulo.FileTypeFile {
+			// A directory is a compensating deletion decision; anything else
+			// is not publication proof.
+			continue
+		}
+		size, err := strconv.ParseInt(strings.TrimSpace(attrs.Size), 10, 64)
+		if err != nil || size <= 0 || size > snapshotPublicationMaxRecordLen {
+			continue
+		}
+		raw, err := b.conn.ReadFileRange(ctx, attrs.ID, "", 0, size)
+		if err != nil {
+			if api, ok := qumulo.AsAPIError(err); ok && api.IsNotFound() {
+				continue
+			}
+			return nil, fmt.Errorf("read snapshot publication record: %w", err)
+		}
+		var record snapshotPublication
+		if err := json.Unmarshal(raw, &record); err != nil {
+			continue
+		}
+		if record.Version != snapshotPublicationSchema || record.SnapshotID != snap.IDString() ||
+			record.SourceDirectoryID != snap.SourceFileID || record.NameSuffix != snap.NameSuffix() ||
+			strings.TrimSpace(record.SourceVolumeID) == "" {
+			continue
+		}
+		out[snap.IDString()] = record
+	}
+	return out, nil
 }
 
 func (b *qumuloBackend) CreateSnapshot(ctx context.Context, directoryID, suffix string) (*qumulo.Snapshot, error) {

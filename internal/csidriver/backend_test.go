@@ -8,11 +8,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
+
+func (f *fakeBackend) ProbeVersion(context.Context) (string, error) {
+	return f.EnsureVersion(context.Background(), "")
+}
 
 func TestCheckVolumeRejectsRenamedManagedSMBShare(t *testing.T) {
 	opts := volumeOptions{
@@ -433,6 +438,52 @@ func (b lifecycleBackend) SetDirectoryMode(_ context.Context, p, id, mode string
 	return &qumulo.FileAttributes{ID: id, Path: p, Mode: mode}, nil
 }
 func (b lifecycleBackend) ValidateVolume(context.Context, volumeHandle) error { return nil }
+
+func TestQumuloBackendProbeVersionIsFresh(t *testing.T) {
+	var mode atomic.Int32 // 0 = old healthy, 1 = auth failure, 2 = new healthy
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/version" {
+			http.NotFound(w, r)
+			return
+		}
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 1:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error_class":"auth_not_authorized_error","description":"core offline"}`))
+		case 2:
+			_ = json.NewEncoder(w).Encode(qumulo.VersionInfo{RevisionID: "Qumulo Core 7.11.0"})
+		default:
+			_ = json.NewEncoder(w).Encode(qumulo.VersionInfo{RevisionID: "Qumulo Core 7.9.2.1"})
+		}
+	}))
+	defer srv.Close()
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: srv.URL, Credentials: qumulo.Credentials{Token: "test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &qumuloBackend{conn: conn}
+	ctx := context.Background()
+	v, err := backend.EnsureVersion(ctx, "")
+	if err != nil || v != "Qumulo Core 7.9.2.1" {
+		t.Fatalf("initial version=%q err=%v", v, err)
+	}
+	before := requests.Load()
+	mode.Store(1)
+	if _, err := backend.ProbeVersion(ctx); err == nil {
+		t.Fatal("ProbeVersion returned the cached version while Core rejected the live request")
+	}
+	if requests.Load() != before+1 {
+		t.Fatalf("ProbeVersion requests=%d, want %d", requests.Load(), before+1)
+	}
+	mode.Store(2)
+	fresh, err := backend.ProbeVersion(ctx)
+	if err != nil || fresh != "Qumulo Core 7.11.0" {
+		t.Fatalf("fresh version=%q err=%v", fresh, err)
+	}
+}
 
 func TestCreateClaimFailureRetryWithQumuloBackend(t *testing.T) {
 	for _, proto := range []string{"nfs", "smb"} {

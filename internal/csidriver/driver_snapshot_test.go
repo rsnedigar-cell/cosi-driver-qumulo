@@ -113,9 +113,9 @@ func TestSnapshotCapabilitiesAreGatedConsistently(t *testing.T) {
 			if hasControllerCapability(resp, csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT) != enabled {
 				t.Fatalf("CREATE_DELETE_SNAPSHOT advertised=%v with snapshots enabled=%v", !enabled, enabled)
 			}
-			// LIST_SNAPSHOTS stays unadvertised: an unfiltered listing cannot
-			// reconstruct source_volume_id from Core state, so the capability
-			// is not claimed even though the RPC is served best-effort.
+			// ListSnapshots is implemented with durable publication records,
+			// but driver.go still owns capability advertisement and does not
+			// advertise LIST_SNAPSHOTS yet.
 			if hasControllerCapability(resp, csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS) {
 				t.Fatal("LIST_SNAPSHOTS advertised")
 			}
@@ -853,7 +853,7 @@ func TestListSnapshotsRequiresSnapshotsEnabled(t *testing.T) {
 }
 
 func TestListSnapshotsAll(t *testing.T) {
-	d, backend, _, _, s1, s2 := listSnapshotsFixture(t)
+	d, backend, _, volID, s1, s2 := listSnapshotsFixture(t)
 	// Foreign, legacy-format, deleting and invalid-timestamp snapshots are
 	// never listed.
 	backend.snapshots = append(backend.snapshots,
@@ -880,9 +880,8 @@ func TestListSnapshotsAll(t *testing.T) {
 		if !snap.GetReadyToUse() || snap.GetCreationTime() == nil || snap.GetSizeBytes() != 0 {
 			t.Fatalf("incomplete entry: %#v", snap)
 		}
-		// source_volume_id cannot be reconstructed without a request filter.
-		if snap.GetSourceVolumeId() != "" {
-			t.Fatalf("unfiltered entry invented a source volume ID: %q", snap.GetSourceVolumeId())
+		if snap.GetSourceVolumeId() != volID {
+			t.Fatalf("unfiltered entry source_volume_id=%q, want %q", snap.GetSourceVolumeId(), volID)
 		}
 	}
 }
@@ -927,8 +926,8 @@ func TestListSnapshotsFilterBySnapshotID(t *testing.T) {
 		if snap.GetSnapshotId() != s2 || !snap.GetReadyToUse() || snap.GetCreationTime() == nil {
 			t.Fatalf("%+v: unexpected entry %#v", req, snap)
 		}
-		if snap.GetSourceVolumeId() != req.GetSourceVolumeId() {
-			t.Fatalf("%+v: source=%q", req, snap.GetSourceVolumeId())
+		if snap.GetSourceVolumeId() != volID {
+			t.Fatalf("%+v: source=%q, want %q", req, snap.GetSourceVolumeId(), volID)
 		}
 	}
 }
@@ -1001,12 +1000,238 @@ func TestListSnapshotsPagination(t *testing.T) {
 	}
 }
 
+func TestListSnapshotsOmitsUnpublishedAndCompensatingSnapshots(t *testing.T) {
+	d, backend, cfg, volID, s1, s2 := listSnapshotsFixture(t)
+	handleFor := func(snap *qumulo.Snapshot) string {
+		t.Helper()
+		id, err := snapshotHandle{
+			Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, SnapshotID: snap.IDString(),
+			SourceDirectory: snap.SourceFileID, NameSuffix: snap.NameSuffix(),
+		}.encode(cfg.HandleKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// A driver-shaped name alone is not publication proof.
+	unpublished := fakeSnapshot(3, "file-1", snapshotNameSuffix("unpublished"))
+	backend.snapshots = append(backend.snapshots, unpublished)
+	// A compensating deletion decision is a directory, not a published record.
+	compensating := fakeSnapshot(4, "file-1", snapshotNameSuffix("compensating"))
+	backend.snapshots = append(backend.snapshots, compensating)
+	backend.restoreMu.Lock()
+	if backend.snapshotDecisions == nil {
+		backend.snapshotDecisions = make(map[string]bool)
+	}
+	backend.snapshotDecisions[compensating.IDString()] = true
+	backend.restoreMu.Unlock()
+	// A record that names another directory is not valid publication proof.
+	forged := fakeSnapshot(5, "file-1", snapshotNameSuffix("forged"))
+	backend.snapshots = append(backend.snapshots, forged)
+	fakeSnapshotPublications.Store(fakeSnapshotPublicationKey{backend: backend, snapshotID: forged.IDString()}, snapshotPublication{
+		Version: snapshotPublicationSchema, SnapshotID: forged.IDString(), SourceDirectoryID: forged.SourceFileID,
+		NameSuffix: forged.NameSuffix(), SourceVolumeID: "qv1:forged.signature",
+	})
+
+	for name, req := range map[string]*csi.ListSnapshotsRequest{
+		"unfiltered":   {},
+		"by source":    {SourceVolumeId: volID},
+		"by id":        {SnapshotId: s2},
+		"by id+source": {SnapshotId: s2, SourceVolumeId: volID},
+	} {
+		resp, err := d.ListSnapshots(context.Background(), req)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		entries := resp.GetEntries()
+		if name == "by id" || name == "by id+source" {
+			if len(entries) != 1 || entries[0].GetSnapshot().GetSnapshotId() != s2 ||
+				entries[0].GetSnapshot().GetSourceVolumeId() != volID {
+				t.Fatalf("%s: entries=%v", name, entries)
+			}
+			continue
+		}
+		if len(entries) != 2 || entries[0].GetSnapshot().GetSnapshotId() != s1 ||
+			entries[1].GetSnapshot().GetSnapshotId() != s2 {
+			t.Fatalf("%s: entries=%v", name, entries)
+		}
+		for _, entry := range entries {
+			if entry.GetSnapshot().GetSourceVolumeId() != volID {
+				t.Fatalf("%s: source_volume_id=%q, want %q", name, entry.GetSnapshot().GetSourceVolumeId(), volID)
+			}
+		}
+	}
+	for name, snap := range map[string]*qumulo.Snapshot{
+		"unpublished":  unpublished,
+		"compensating": compensating,
+		"forged":       forged,
+	} {
+		resp, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SnapshotId: handleFor(snap)})
+		if err != nil || len(resp.GetEntries()) != 0 {
+			t.Fatalf("%s snapshot ID-only query: entries=%v err=%v", name, resp.GetEntries(), err)
+		}
+		resp, err = d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SourceVolumeId: volID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range resp.GetEntries() {
+			if entry.GetSnapshot().GetSnapshotId() == handleFor(snap) {
+				t.Fatalf("%s snapshot was listed by source filter", name)
+			}
+		}
+	}
+}
+
+func TestListSnapshotsPaginationSkipsUnpublishedAndFiltersBySource(t *testing.T) {
+	d, backend, cfg := snapshotTestDriver(t)
+	volA := createTestVolume(t, d)
+	s1 := createTestSnapshot(t, d, "snap-1", volA)
+	// Interleave a valid-looking unpublished snapshot between published IDs.
+	unpublished := fakeSnapshot(2, "file-1", snapshotNameSuffix("hidden"))
+	backend.snapshots = append(backend.snapshots, unpublished)
+	backend.snapshotSeq = 2
+	s2 := createTestSnapshot(t, d, "snap-2", volA)
+	s3 := createTestSnapshot(t, d, "snap-3", volA)
+
+	hA, err := decodeVolumeHandle(volA, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hB := hA
+	hB.DirectoryID, hB.FSPath = "file-2", "/k8s-volumes/nfs/other"
+	hB.ResourceID, hB.ResourceName = "nfs-2", "/k8s/other"
+	volB, err := hB.encode(cfg.HandleKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sB := createTestSnapshot(t, d, "snap-b", volB)
+
+	page1, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SourceVolumeId: volA, MaxEntries: 1})
+	if err != nil || len(page1.GetEntries()) != 1 || page1.GetEntries()[0].GetSnapshot().GetSnapshotId() != s1 ||
+		page1.GetNextToken() != "1" {
+		t.Fatalf("filtered page 1: %v err=%v", page1, err)
+	}
+	page2, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SourceVolumeId: volA, MaxEntries: 1, StartingToken: page1.GetNextToken()})
+	if err != nil || len(page2.GetEntries()) != 1 || page2.GetEntries()[0].GetSnapshot().GetSnapshotId() != s2 ||
+		page2.GetNextToken() != "3" {
+		t.Fatalf("filtered page 2: %v err=%v", page2, err)
+	}
+	page3, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SourceVolumeId: volA, MaxEntries: 1, StartingToken: page2.GetNextToken()})
+	if err != nil || len(page3.GetEntries()) != 1 || page3.GetEntries()[0].GetSnapshot().GetSnapshotId() != s3 ||
+		page3.GetNextToken() != "" {
+		t.Fatalf("filtered page 3: %v err=%v", page3, err)
+	}
+	filteredB, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SourceVolumeId: volB})
+	if err != nil || len(filteredB.GetEntries()) != 1 {
+		t.Fatalf("source B: %v err=%v", filteredB, err)
+	}
+	if snap := filteredB.GetEntries()[0].GetSnapshot(); snap.GetSnapshotId() != sB || snap.GetSourceVolumeId() != volB {
+		t.Fatalf("source B entry: %#v", snap)
+	}
+	all, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{MaxEntries: 10})
+	if err != nil || len(all.GetEntries()) != 4 {
+		t.Fatalf("all published: %v err=%v", all, err)
+	}
+	for _, entry := range all.GetEntries() {
+		if entry.GetSnapshot().GetSourceVolumeId() == "" {
+			t.Fatalf("unfiltered entry missing source_volume_id: %#v", entry.GetSnapshot())
+		}
+	}
+}
+
+func TestListSnapshotsQumuloBackendRequiresCommittedPublicationRecord(t *testing.T) {
+	f := newSharedFake(t)
+	d := f.replica()
+	src, err := f.create(d, "pvc-src", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcHandle := src.GetVolume().GetVolumeId()
+	srcVolume, err := decodeVolumeHandle(srcHandle, f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := f.snapshot(d, "snap-1", srcHandle)
+	// A snapshot created directly in Core has the right name shape but no
+	// durable publication decision record.
+	if _, err := f.conn.CreateSnapshot(context.Background(), srcVolume.DirectoryID, snapshotNameSuffix("unpublished")); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{Secrets: f.secrets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.GetEntries()) != 1 {
+		t.Fatalf("entries=%v, want only the published snapshot", resp.GetEntries())
+	}
+	entry := resp.GetEntries()[0].GetSnapshot()
+	if entry.GetSnapshotId() != published || entry.GetSourceVolumeId() != srcHandle {
+		t.Fatalf("published entry: %#v", entry)
+	}
+	byID, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SnapshotId: published, Secrets: f.secrets})
+	if err != nil || len(byID.GetEntries()) != 1 || byID.GetEntries()[0].GetSnapshot().GetSourceVolumeId() != srcHandle {
+		t.Fatalf("SnapshotId-only query: %v err=%v", byID, err)
+	}
+}
+
 func TestListSnapshotsBackendFailureIsNotAnEmptyList(t *testing.T) {
 	d, backend, _, _, _, _ := listSnapshotsFixture(t)
 	backend.snapshotListErr = &qumulo.APIError{StatusCode: 503}
 	if _, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{}); status.Code(err) != codes.Unavailable {
 		t.Fatalf("failed listing reported as empty: code=%s err=%v", status.Code(err), err)
 	}
+}
+
+type fakeSnapshotPublicationKey struct {
+	backend    *fakeBackend
+	snapshotID string
+}
+
+var fakeSnapshotPublications sync.Map
+
+func (f *fakeBackend) SnapshotPublications(_ context.Context, snapshots []qumulo.Snapshot) (map[string]snapshotPublication, error) {
+	out := make(map[string]snapshotPublication)
+	for i := range snapshots {
+		snap := &snapshots[i]
+		value, ok := fakeSnapshotPublications.Load(fakeSnapshotPublicationKey{backend: f, snapshotID: snap.IDString()})
+		if !ok {
+			continue
+		}
+		pub, ok := value.(snapshotPublication)
+		if !ok || pub.Version != snapshotPublicationSchema || pub.SnapshotID != snap.IDString() ||
+			pub.SourceDirectoryID != snap.SourceFileID || pub.NameSuffix != snap.NameSuffix() ||
+			strings.TrimSpace(pub.SourceVolumeID) == "" {
+			continue
+		}
+		f.restoreMu.Lock()
+		discarded := f.snapshotDecisions[snap.IDString()]
+		f.restoreMu.Unlock()
+		if discarded {
+			continue
+		}
+		out[snap.IDString()] = pub
+	}
+	return out, nil
+}
+
+func (f *fakeBackend) RecordSnapshotPublication(_ context.Context, _ volumeHandle, snap *qumulo.Snapshot, sourceVolumeID string) error {
+	if snap == nil || snap.ID <= 0 || strings.TrimSpace(sourceVolumeID) == "" {
+		return errSnapshotIdentity
+	}
+	f.restoreMu.Lock()
+	discarded := f.snapshotDecisions[snap.IDString()]
+	f.restoreMu.Unlock()
+	if discarded {
+		return errSnapshotIdentity
+	}
+	fakeSnapshotPublications.Store(fakeSnapshotPublicationKey{backend: f, snapshotID: snap.IDString()}, snapshotPublication{
+		Version:           snapshotPublicationSchema,
+		SnapshotID:        snap.IDString(),
+		SourceDirectoryID: snap.SourceFileID,
+		NameSuffix:        snap.NameSuffix(),
+		SourceVolumeID:    sourceVolumeID,
+	})
+	return nil
 }
 
 func (f *fakeBackend) DecideSnapshot(_ context.Context, _ volumeHandle, id string, discard bool) error {
