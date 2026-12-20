@@ -51,6 +51,8 @@ qumulo:
   # Keep false outside a disposable lab. True disables REST TLS verification
   # for the driver process only; it is never inherited from a BucketClass.
   insecureSkipTLSVerify: false
+  # Set only after a disposable bucket rejects stale If-Match on this Core build.
+  policyIfMatchVerified: false
   # Opt in to bucket-policy writes without a usable ETag
   # (QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES). Only safe with a single
   # coordinated writer: the render FAILS when this is true and

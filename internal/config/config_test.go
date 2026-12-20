@@ -666,6 +666,7 @@ func clearSwitchEnv(t *testing.T) {
 
 func TestLoadFromEnv_ReadsEveryPackagedSwitch(t *testing.T) {
 	clearSwitchEnv(t)
+	t.Setenv(EnvPolicyIfMatchVerified, "true")
 	t.Setenv(EnvAllowUnconditionalPolicyWrites, "true")
 	t.Setenv(EnvAllowTokenPasswordOverlap, "TRUE")
 	t.Setenv(EnvCredentialsSecretName, "qumulo-cosi-creds")
@@ -674,7 +675,7 @@ func TestLoadFromEnv_ReadsEveryPackagedSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !d.AllowUnconditionalPolicyWrites || !d.AllowTokenPasswordOverlap || d.CredentialsSecretName != "qumulo-cosi-creds" || d.CredentialsSecretNamespace != "qumulo-admin" {
+	if !d.PolicyIfMatchVerified || !d.AllowUnconditionalPolicyWrites || !d.AllowTokenPasswordOverlap || d.CredentialsSecretName != "qumulo-cosi-creds" || d.CredentialsSecretNamespace != "qumulo-admin" {
 		t.Fatalf("switches not applied: %+v", d)
 	}
 	if d.DriverCredentialsSecretNamespace() != "qumulo-admin" {
@@ -686,7 +687,7 @@ func TestLoadFromEnv_ReadsEveryPackagedSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.AllowUnconditionalPolicyWrites || d.AllowTokenPasswordOverlap || d.CredentialsSecretName != "" {
+	if d.PolicyIfMatchVerified || d.AllowUnconditionalPolicyWrites || d.AllowTokenPasswordOverlap || d.CredentialsSecretName != "" {
 		t.Fatalf("defaults must be off: %+v", d)
 	}
 }

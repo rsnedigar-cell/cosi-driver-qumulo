@@ -56,6 +56,7 @@ func toStatus(err error) error {
 		errors.Is(err, qumulo.ErrS3Disabled),
 		errors.Is(err, qumulo.ErrVersionBelowFloor),
 		errors.Is(err, qumulo.ErrPolicyMalformed),
+		errors.Is(err, qumulo.ErrGrantRecord),
 		errors.Is(err, qumulo.ErrConditionalWriteUnavailable),
 		errors.Is(err, qumulo.ErrDeletionUnverified),
 		errors.Is(err, qumulo.ErrACLMalformed):

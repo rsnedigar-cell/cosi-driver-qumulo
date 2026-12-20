@@ -13,7 +13,7 @@ import (
 // ownershipMarkerPrefix versions the durable ownership record the driver
 // stores in the top-level "Id" element of every bucket policy it creates.
 //
-// The marker is the only durable proof that this driver created a bucket.
+// The marker replaces the registration receipt once creation completes.
 // A bucket name plus root path is NOT proof: Core's create_fs_path reuses an
 // existing directory, and an operator can register a bucket at exactly the
 // name and path the driver would derive. The marker also records the
@@ -149,13 +149,8 @@ func parseOwnershipMarker(s string) (ownershipMarker, bool) {
 	return m, true
 }
 
-// pendingCreates remembers creates this process has issued whose ownership
-// marker is not yet durable. It is what lets a same-process retry adopt a
-// bucket whose POST response was lost. It is not durable: after a restart
-// only the on-cluster create intent (see createIntentDirName), written
-// before the POST for exactly the same bucket name and spec fingerprint,
-// lets a retry adopt an unmarked bucket. Without either record an unmarked
-// bucket is never adopted (fail closed).
+// pendingCreates rejects conflicting specs in this process. An attempt
+// alone never authorizes adoption of either a root or a bucket.
 type pendingCreates struct {
 	mu      sync.Mutex
 	entries map[string]string

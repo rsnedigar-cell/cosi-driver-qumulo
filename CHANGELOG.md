@@ -4,6 +4,24 @@
 
 ### Upgrade notes (read before upgrading)
 
+- **Qualify the COSI policy writer before upgrade.** Managed creates and
+  grants now fail closed by default. After testing stale-write rejection
+  set `QUMULO_POLICY_IF_MATCH_VERIFIED=true` or Helm
+  `qumulo.policyIfMatchVerified=true`. The explicit single-writer option
+  requires excluding all other policy editors. See
+  [policy qualification](docs/install.md#qualify-policy-writes).
+- **Protect COSI lifecycle state.** Reserve the hidden record directories
+  in the base paths for the driver. Grant retries reuse a credential
+  encrypted under the driver base path. Supply a stable random `grant.key`
+  in the COSI Secret before first use to separate replay from REST token
+  rotation. See [replay and recovery](docs/install.md#protect-grant-replay-records).
+  A legacy account without an ownership record cannot be adopted by name.
+  Finish outstanding grants before upgrade and avoid mixed COSI writers.
+- **CSI rollback.** Newly issued signed `qv1` IDs decode on 0.2.0 with
+  the same signing key. Keep a current controller for operations on bound
+  exports and shares. Earlier preview IDs with `boundDirectory` still
+  need a current decoder. See [mixed versions](docs/csi.md#mixed-versions-and-rollback).
+
 - **CSI credentials Secret rename:** the CSI controller now requires its
   own Secret, `qumulo-csi-creds` (separate from COSI's
   `qumulo-cosi-creds`). The Kustomize/Helm CSI controller will not start
@@ -60,17 +78,22 @@
   deletion, and verifies real revoke/delete teardown (never
   force-finalizes). `--preflight` now also asserts the Helm opt-in wiring,
   the single-replica render guard, and the e2e manifest names.
-- **COSI durable create intent and failed-create rollback** (documented
-  in [docs/install.md](docs/install.md#recovering-an-interrupted-cosi-bucket-create)):
-  an empty intent directory under
-  `<basePath>/.qumulo-cosi-create-intents/` records an in-progress bucket
-  create so a restart can resume it for the exact same bucket and spec;
-  it is normally cleaned up automatically and is safe to leave if stale.
-  A create whose ownership marker cannot be made durable is rolled back
-  (unregister, then delete the still-empty root by file ID). Also
-  documented: the CSI residual where an empty volume directory left by a
-  lost mkdir response or a restart after failed cleanup must be removed
-  manually before a retry can provision the same name.
+- **COSI creation receipts.** Exclusive directory creation and acknowledged
+  bucket registration leave independent records bound to the spec and
+  immutable root ID. The registration receipt includes Core creation time.
+  See [interrupted creation](docs/install.md#recovering-an-interrupted-cosi-bucket-create).
+
+### Fixed
+
+- An absent bucket can resume only a previously authorized purge. Retained
+  data survives repeated conflicting delete requests and driver restarts.
+- A registration conflict or legacy intent alone cannot establish ownership.
+- Grant persists and verifies the same credential before delivery and never
+  retires existing keys. Explicit revoke cleans up the account and record.
+- Grant and revoke preserve restricted statements. Policy writes verify the
+  complete document and envelope and reject missing or altered content.
+- The role helper reads piped JSON with Python or jq and compares exact
+  privilege values. Run `./hack/create-driver-role_test.sh` offline.
 
 ### Changed
 

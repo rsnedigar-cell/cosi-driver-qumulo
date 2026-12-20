@@ -99,6 +99,11 @@ func (c *Connection) ListAccessKeysByOwner(ctx context.Context, username, authID
 	if authID != "" {
 		keys, err := c.ListAccessKeys(ctx, authID)
 		if err == nil {
+			for _, k := range keys {
+				if k.Owner.AuthID != authID || k.AccessKeyID == "" {
+					return nil, fmt.Errorf("%w: key listing did not confirm the requested owner", ErrGrantRecord)
+				}
+			}
 			return keys, nil
 		}
 		if api, ok := AsAPIError(err); !ok || api.StatusCode < 400 || api.StatusCode >= 500 {

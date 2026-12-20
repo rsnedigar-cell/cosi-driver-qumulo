@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
@@ -34,12 +35,14 @@ type Server struct {
 	Users           map[string]*userState
 	Quota           map[string]int64
 	Files           map[string]string // path → file id
+	FileData        map[string][]byte // regular-file ID to contents
 	ACLs            map[string]*qumulo.ACL
 	Modes           map[string]string
 	Exports         map[string]*fileProtocolResource
 	Shares          map[string]*fileProtocolResource
 	fileProtocolSeq int64
 	fileSeq         uint64
+	bucketSeq       int64
 	TreeJobs        []string // submitted job history
 
 	// TreeDeletePolls controls how many RUNNING responses a newly submitted
@@ -103,6 +106,7 @@ func New() *Server {
 		Users:          map[string]*userState{},
 		Quota:          map[string]int64{},
 		Files:          map[string]string{},
+		FileData:       map[string][]byte{},
 		ACLs:           map[string]*qumulo.ACL{},
 		Modes:          map[string]string{},
 		Exports:        map[string]*fileProtocolResource{},
@@ -219,11 +223,22 @@ func (s *Server) buckets(w http.ResponseWriter, r *http.Request) {
 			if path == "" {
 				path = "/" + in.Name
 			}
+			if existing, exists := s.lookupFile(path); exists {
+				s.Files[path] = existing
+			} else {
+				if in.CreateFSPath != nil && !*in.CreateFSPath {
+					writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "missing bucket root")
+					return
+				}
+				s.Files[path] = "fid-" + in.Name
+			}
+			s.bucketSeq++
 			b := &bucketState{
 				Bucket: qumulo.Bucket{
-					Name:       in.Name,
-					Path:       path,
-					Versioning: "Unversioned",
+					Name:         in.Name,
+					CreationTime: time.Unix(1700000000, s.bucketSeq).UTC().Format(time.RFC3339Nano),
+					Path:         path,
+					Versioning:   "Unversioned",
 				},
 				Policy:  qumulo.EmptyPolicy(),
 				ETag:    1,
@@ -236,7 +251,6 @@ func (s *Server) buckets(w http.ResponseWriter, r *http.Request) {
 				b.Policy = qumulo.EmptyPolicy()
 			}
 			s.Buckets[in.Name] = b
-			s.Files[path] = "fid-" + in.Name
 			writeJSON(w, 200, b.Bucket)
 		default:
 			w.WriteHeader(405)
@@ -504,8 +518,8 @@ func (s *Server) groups(w http.ResponseWriter, r *http.Request) {
 
 func parseFileRef(r *http.Request) (path, suffix string) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/files/")
-	for _, suf := range []string{"/info/attributes", "/info/acl", "/entries/", "/entries"} {
-		if i := strings.Index(rest, suf); i >= 0 {
+	for _, suf := range []string{"/info/attributes", "/info/acl", "/entries/", "/entries", "/data"} {
+		if i := strings.LastIndex(rest, suf); i >= 0 && i+len(suf) == len(rest) {
 			raw := rest[:i]
 			if dec, err := url.PathUnescape(raw); err == nil {
 				raw = dec
@@ -562,7 +576,38 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "no file")
 		return
 	}
+	fileType := "FS_FILE_TYPE_DIRECTORY"
+	if _, regular := s.FileData[id]; regular {
+		fileType = "FS_FILE_TYPE_FILE"
+	}
 	switch suffix {
+	case "/data":
+		if fileType != "FS_FILE_TYPE_FILE" {
+			w.WriteHeader(400)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			if r.Header.Get("Accept") != "application/octet-stream" {
+				w.WriteHeader(http.StatusNotAcceptable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(s.FileData[id])
+		case http.MethodPut:
+			if r.Header.Get("Accept") != "application/json" {
+				w.WriteHeader(http.StatusNotAcceptable)
+				return
+			}
+			if r.Header.Get("Content-Type") != "application/octet-stream" {
+				w.WriteHeader(415)
+				return
+			}
+			s.FileData[id], _ = io.ReadAll(r.Body)
+			writeJSON(w, http.StatusOK, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: fileType})
+		default:
+			w.WriteHeader(405)
+		}
 	case "/info/attributes":
 		switch r.Method {
 		case http.MethodGet:
@@ -570,7 +615,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			if mode == "" {
 				mode = "0755"
 			}
-			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: "FS_FILE_TYPE_DIRECTORY", Mode: mode})
+			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: fileType, Mode: mode})
 		case http.MethodPatch:
 			var in struct {
 				Mode string `json:"mode"`
@@ -640,8 +685,12 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			Name   string `json:"name"`
 			Action string `json:"action"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Action != "CREATE_DIRECTORY" || in.Name == "" || in.Name == "." || in.Name == ".." || strings.ContainsAny(in.Name, "/\\\x00\r\n") {
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || (in.Action != "CREATE_DIRECTORY" && in.Action != "CREATE_FILE") || in.Name == "" || in.Name == "." || in.Name == ".." || strings.ContainsAny(in.Name, "/\\\x00\r\n") {
 			writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "invalid directory request")
+			return
+		}
+		if in.Action == "CREATE_FILE" && r.Header.Get("Content-Type") != "application/json" {
+			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "file create requires JSON")
 			return
 		}
 		child := path.Join(p, in.Name)
@@ -665,7 +714,12 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.Files[child] = childID
-		writeJSON(w, http.StatusOK, qumulo.FileAttributes{ID: childID, Path: child, Name: in.Name, Type: "FS_FILE_TYPE_DIRECTORY"})
+		childType := "FS_FILE_TYPE_DIRECTORY"
+		if in.Action == "CREATE_FILE" {
+			childType = "FS_FILE_TYPE_FILE"
+			s.FileData[childID] = nil
+		}
+		writeJSON(w, http.StatusOK, qumulo.FileAttributes{ID: childID, Path: child, Name: in.Name, Type: childType})
 	case "":
 		if r.Method != http.MethodDelete {
 			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p})
@@ -682,6 +736,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		delete(s.Files, p)
+		delete(s.FileData, id)
 		delete(s.Modes, p)
 		delete(s.ACLs, p)
 		w.WriteHeader(http.StatusOK)

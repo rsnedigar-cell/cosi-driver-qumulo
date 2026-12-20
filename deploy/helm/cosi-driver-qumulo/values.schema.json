@@ -165,6 +165,9 @@
         "insecureSkipTLSVerify": {
           "type": "boolean"
         },
+        "policyIfMatchVerified": {
+          "type": "boolean"
+        },
         "allowUnconditionalPolicyWrites": {
           "type": "boolean"
         },

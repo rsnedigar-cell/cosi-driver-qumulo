@@ -205,13 +205,59 @@ warn-and-prefer-token — rotate it to one method, or set Helm
 [parameters.md](parameters.md#driver-credentials-secret) and the
 [CHANGELOG](../CHANGELOG.md) upgrade notes.
 
+### Protect grant replay records
+
+For new deployments, include a stable random `grant.key` in the COSI
+credentials Secret before the first grant. Generate at least 32 random bytes
+with a secret manager, store them as base64 text and add
+`--from-file=grant.key=/secure/path/grant.key` to the Secret creation
+command. Back it up and keep it unchanged across pods and REST credential
+rotations. The driver stores each one-time S3 credential in an authenticated,
+encrypted file under `$QUMULO_BASE_PATH/.qumulo-cosi-grants/`. Only the
+driver and trusted administrators should have access to the parent and
+its contents. Grant the driver directory creation, file read/write and
+unlink rights there. Keep all lifecycle directories outside user exports,
+shares and buckets, including imported buckets.
+
+Without `grant.key`, the configured token or password supplies the key
+material. Changing that credential or introducing a different wrapping key
+then prevents replay of earlier records. Restore the original material to
+finish an interrupted grant. Existing workload keys remain active. Revocation
+using the immutable account ID can still clean up without the encryption key.
+Rotate workload credentials by creating a separate BucketAccess, switching
+consumers and revoking the old access. Avoid mixing COSI versions during
+rollout or rollback because older versions can rotate delivered keys.
+
+### Qualify policy writes
+
+Core 7.11.0's OpenAPI does not guarantee policy `If-Match` enforcement.
+**Managed creates and Grant are blocked by default.** Policy changes during
+revoke also require a configured writer. Before upgrading, test a disposable
+private bucket on the target Core build. Save the GET body and validator.
+PUT a harmless change with that exact validator, verify the complete document
+and a changed strong ETag, then try another change using the stale validator.
+Require a conflict and an unchanged document. Also check missing and
+unsupported headers and preservation of the policy Id, conditions and other
+statements. Never probe with a stale PUT on a production bucket.
+
+After a successful test, set `QUMULO_POLICY_IF_MATCH_VERIFIED=true` in
+Kustomize or `qumulo.policyIfMatchVerified=true` in Helm. This setting
+records operator verification. Requalify after a Core upgrade. If validators
+are unavailable, the separate `QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES`
+or Helm `qumulo.allowUnconditionalPolicyWrites` option requires one
+coordinated writer, including during rollouts. Stop competing controllers
+and external editors first. Keep both settings off if neither guarantee is
+available. A rejected conditional PUT is never retried without its validator.
+Investigate any read-back mismatch against a known-good policy before
+resuming operations.
+
 ## 7. Install the driver
 
 ### Kustomize (default)
 
 Point the manifest at your ECR image, replace `qumulo.example.internal` in
 `deploy/kustomize/deployment.yaml` with the REST hostname reachable by the
-pod, then apply:
+pod, configure the qualified policy writer described above, then apply:
 
 ```bash
 # requires the kustomize CLI (or edit deploy/kustomize/deployment.yaml by hand)
@@ -229,13 +275,16 @@ You should see **2/2** containers ready (sidecar + driver).
 
 ### Helm
 
+This example assumes the stale-write test passed.
+
 ```bash
 helm install qumulo-cosi deploy/helm/cosi-driver-qumulo \
   --namespace qumulo-cosi \
   --create-namespace \
   --set image.repository="${ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com/cosi-driver-qumulo" \
   --set image.tag=0.2.0 \
-  --set qumulo.endpoint="qumulo.apps.internal"
+  --set qumulo.endpoint="qumulo.apps.internal" \
+  --set qumulo.policyIfMatchVerified=true
 ```
 
 Helm does not create the credentials Secret. Complete step 6 first.
@@ -391,30 +440,37 @@ Configure path-style addressing for the profile
 
 ### Recovering an interrupted COSI bucket create
 
-Before the bucket POST, the driver records a durable create intent as an
-empty directory `<basePath>/.qumulo-cosi-create-intents/<bucket>.<spec fingerprint>`
-(`<basePath>` defaults to `/k8s-buckets`). It lets a restarted driver adopt
-an unmarked bucket only for the exact same bucket name and spec. The intent
-is removed automatically once the bucket's ownership marker is durable, or
-if a failed create is fully rolled back (the bucket this call registered is
-unregistered and its then-empty root is deleted by file ID; a non-empty root
-is always kept). Stale intents can survive — for example when a retry finds
-the marker already present, or a claim is abandoned after a non-definitive
-POST failure — but they are empty directories, are safe to leave, and are
-only ever consulted for that exact name and fingerprint.
+The driver exclusively creates the final root directory and registers it
+with `create_fs_path=false`. Empty directories in
+`<basePath>/.qumulo-cosi-create-intents/` record separate evidence of the
+mkdir and a successful registration. The registration record binds the
+exact request, original root file ID and Core creation time. After a restart
+only that receipt or a matching policy Id allows completion. Normal success
+cleans both receipts. A failed policy write can roll back the registration
+created by that call and unlink its still-empty root by file ID. A nonempty
+root keeps its own receipt for a retry.
 
-Recording is best-effort: if the driver's role cannot create directories in
-the base path it logs `cannot record a durable create intent … the claim
-needs operator recovery` and same-process recovery still works, but a
-restart before the create completes leaves an unmarked bucket the driver
-will refuse with `AlreadyExists`. To recover, first verify from the driver
-logs and the Qumulo side that the registered bucket and its root at
-`<basePath>/<bucket>` are that interrupted create (no foreign ownership
-marker or policy Id, no other owner) — never adopt a bucket you cannot prove
-is the driver's. Then unregister/remove that unmarked bucket and its empty
-root (and any matching stale intent directory), and retry the claim so the
-create starts clean. If the intent could not be recorded, fix the role's
-base-path permissions so future creates are restart-safe.
+A conflict, a lost POST response, or a crash before a receipt is durable
+can leave an unmarked resource. Old spec-only intents never authorize
+adoption. Check Core audit history, directory IDs, creation times and
+ownership before intervening. Preserve competing registrations and data.
+For a confirmed abandoned create, unregister only that bucket, preserve any
+nonempty directory and retry with a clean path. Never fabricate receipts.
+Use the same checks for an unverified same-name local user. Previously
+issued account IDs containing an auth ID remain usable for revoke.
+Legacy revoke without an auth ID requires an authenticated grant record
+matching the bucket, current identity and key prefix. Older accounts
+without that evidence need operator review.
+
+### Recovering a purge
+
+Purge requires a matching ownership marker and a deletion decision that
+permits purge. The driver records authorization under
+`<basePath>/.qumulo-cosi-purges/` before unregistering. A restart can
+resume the original tree by file ID even without a delete context. An
+absent bucket without this record retains its root, including interrupted
+purges from older releases. Audit these manually before any cleanup.
+A missing or malformed ownership marker also defaults to retention.
 
 ## Uninstall
 

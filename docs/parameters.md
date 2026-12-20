@@ -25,7 +25,7 @@ Accepted forms: `qumulo.apps.internal`, `https://qumulo.apps.internal`,
 | `basePath` | `/k8s-buckets` | Directory that holds bucket root dirs. |
 | `bucketPrefix` | `""` | Optional prefix for derived bucket names (counts against the 63-character S3 limit). Deterministic per class; changing it on a class with live claims makes retried creates resolve to new names, so treat it as fixed once set. |
 | `deleteRootDir` | `true` | `DELETE ?delete-root-dir=`. |
-| `purgeOnDelete` | `false` | Resolves the bucket's **real** root from the cluster, unregisters, then `tree-delete`s that directory. Refuses buckets rooted at `/`. Dangerous; opt-in. |
+| `purgeOnDelete` | `false` | Resolves the bucket's **real** root from the cluster, unregisters, then `tree-delete`s that directory. Refuses buckets rooted at `/`. Requires authorization at creation. A later delete context cannot escalate retention. See [purge recovery](install.md#recovering-a-purge). |
 | `quotaLimit` | unset | Bytes; directory quota on the bucket root. |
 | `versioning` | unset | `Enabled` / `Suspended` / `Unversioned`. Requires Core ≥ 7.1. Leave unset for a first bring-up. |
 | `objectLockEnabled` | `false` | Compliance mode only. Driver enables versioning first. Requires Core ≥ 7.2. |
@@ -46,10 +46,9 @@ default.
 
 `authenticationType` must be `Key`. `IAM` is rejected with `UNIMPLEMENTED`.
 
-A grant writes three things: an access key for a dedicated local user, a
-bucket-policy statement whose principal is the user's `auth_id`, and an
-inheritable ACE on the bucket root directory. All three were verified live
-end-to-end (SigV4 PUT/GET/DELETE) on Core 7.9.2.2.
+Each grant has a dedicated local user, an auth-ID policy statement, an
+inheritable directory ACE and a credential encrypted for replay. See
+[grant storage and rotation](install.md#protect-grant-replay-records).
 
 ## Driver credentials Secret
 
@@ -66,6 +65,7 @@ environment fallback. The same key aliases are accepted everywhere:
 | `username` | with `password` | Fallback session login. Alias: `user`. |
 | `user` | with `password` | Alias for `username`. |
 | `password` | with `username` | Fallback session login. |
+| `grant.key` | recommended | Stable random text, at least 32 bytes, in the COSI Secret. Keep it through REST credential rotation. |
 | `ca.crt` | no | PEM bundle for REST TLS. Alias: `ca.pem`. A mounted `ca.crt` is auto-detected — no `QUMULO_CA_FILE` needed. |
 
 If aliases for the same value are present with different values, the
@@ -89,6 +89,7 @@ separate (`qumulo-cosi-creds` vs `qumulo-csi-creds`).
 
 | Env var | Helm value | Default | Effect |
 |---|---|---|---|
+| `QUMULO_POLICY_IF_MATCH_VERIFIED` | `qumulo.policyIfMatchVerified` | `false` | Enable conditional policy writes after [qualification](install.md#qualify-policy-writes). One qualified or exclusive writer mode is required. |
 | `QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES` | `qumulo.allowUnconditionalPolicyWrites` | `false` | Allow bucket-policy writes when Core returns no usable ETag. Single coordinated writer only — Helm refuses to render it with `replicaCount != 1`. |
 | `QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP` | `qumulo.allowTokenPasswordOverlap` | `false` | Transition only: tolerate a token+password credential source and use the token. |
 | `QUMULO_CREDENTIALS_SECRET_NAME` / `QUMULO_CREDENTIALS_SECRET_NAMESPACE` | `qumulo.credentialsSecretName` / `qumulo.credentialsSecretNamespace` | unset | Driver-level credentials Secret used by every RPC including revoke/delete. Requires a custom deployment with a ServiceAccount token mounted into the driver container. |
@@ -100,7 +101,7 @@ The sidecar serializes driver credentials into `BucketInfo.spec.secretS3`:
 | Key | Value |
 |---|---|
 | `accessKeyID` | Qumulo S3 access key |
-| `accessSecretKey` | shown once at grant time |
+| `accessSecretKey` | returned identically on a verified replay |
 | `endpoint` | `https://<host>:9000` |
 | `region` | class `region` |
 

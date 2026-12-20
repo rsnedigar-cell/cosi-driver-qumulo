@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
@@ -69,14 +70,8 @@ func IsManagedSID(sid string) bool {
 	return qumulo.IsDriverPolicySID(sid)
 }
 
-// UpsertStatement ensures exactly one statement identified by sid grants mode
-// to authID. An existing equivalent statement is left byte-for-byte intact
-// (so retries issue no write); otherwise every statement with that sid is
-// collapsed into one replacement. Statements with other sids, including
-// operator-managed ones and their Conditions, are never touched.
-//
-// authID is the grantee's numeric auth id — principals must never be
-// name-based (see qumulo.QumuloPrincipal).
+// UpsertStatement accepts only a single, unrestricted grant of a known
+// driver mode to the same identity. A matching SID alone is not ownership.
 func UpsertStatement(p *qumulo.Policy, sid, authID, mode, _ string) error {
 	if p == nil {
 		return fmt.Errorf("nil policy")
@@ -96,38 +91,59 @@ func UpsertStatement(p *qumulo.Policy, sid, authID, mode, _ string) error {
 		Principal: qumulo.QumuloPrincipal(authID),
 		Action:    actions,
 	}
-	matches := 0
-	equivalent := false
-	for _, s := range p.Statement {
+	index := -1
+	for i, s := range p.Statement {
 		if s.Sid != sid {
 			continue
 		}
-		matches++
-		equivalent = statementGrants(s, authID, actions)
+		if index >= 0 || GrantAuthID(s) != authID {
+			return fmt.Errorf("%w: conflicting or restricted statement with Sid %q", qumulo.ErrPolicyMalformed, sid)
+		}
+		index = i
 	}
-	if matches == 1 && equivalent {
+	if index >= 0 && statementGrants(p.Statement[index], authID, actions) {
 		return nil
 	}
 	if p.Version == "" {
 		p.Version = "2012-10-17"
 	}
-	dst := make([]qumulo.PolicyStatement, 0, len(p.Statement)+1)
-	placed := false
-	for _, s := range p.Statement {
-		if s.Sid != sid {
-			dst = append(dst, s)
-			continue
-		}
-		if !placed {
-			dst = append(dst, stmt)
-			placed = true
-		}
+	if index >= 0 {
+		p.Statement[index] = stmt
+	} else {
+		p.Statement = append(p.Statement, stmt)
 	}
-	if !placed {
-		dst = append(dst, stmt)
-	}
-	p.Statement = dst
 	return nil
+}
+
+// GrantAuthID recognizes exactly the unconditional statements we generate.
+// Denies, mixed principals, partial action sets and extensions are protected
+// on both grant and revoke.
+func GrantAuthID(s qumulo.PolicyStatement) string {
+	var principal map[string]json.RawMessage
+	if json.Unmarshal(s.Principal, &principal) != nil || len(principal) != 1 {
+		return ""
+	}
+	values, ok := principalValues(principal["Qumulo"])
+	if !ok || len(values) != 1 {
+		return ""
+	}
+	id, ok := strings.CutPrefix(values[0], "auth_id:")
+	if !ok || id == "" {
+		return ""
+	}
+	for _, actions := range Actions {
+		if statementGrants(s, id, actions) {
+			return id
+		}
+	}
+	return ""
+}
+
+// GrantMatchesMode checks a replay against the entire original grant. A
+// fresh RPC cannot broaden a read-only restriction with the same SID.
+func GrantMatchesMode(s qumulo.PolicyStatement, authID, mode string) bool {
+	actions, err := ActionsFor(mode)
+	return err == nil && statementGrants(s, authID, actions)
 }
 
 // statementGrants reports whether s is exactly the driver grant for authID
@@ -187,17 +203,7 @@ func principalValues(raw json.RawMessage) ([]string, bool) {
 
 // RemoveStatement drops the statement with sid. Missing is a no-op.
 func RemoveStatement(p *qumulo.Policy, sid string) {
-	if p == nil {
-		return
-	}
-	dst := p.Statement[:0]
-	for _, s := range p.Statement {
-		if s.Sid == sid {
-			continue
-		}
-		dst = append(dst, s)
-	}
-	p.Statement = dst
+	RemoveStatementForAuthID(p, sid, "")
 }
 
 // RemoveStatementForAuthID drops sid only when it still belongs to authID.
@@ -210,29 +216,11 @@ func RemoveStatementForAuthID(p *qumulo.Policy, sid, authID string) {
 	}
 	dst := p.Statement[:0]
 	for _, s := range p.Statement {
-		if s.Sid != sid || (authID != "" && !principalHasAuthID(s.Principal, authID)) {
+		if owner := GrantAuthID(s); s.Sid != sid || owner == "" || (authID != "" && owner != authID) {
 			dst = append(dst, s)
 		}
 	}
 	p.Statement = dst
-}
-
-func principalHasAuthID(raw json.RawMessage, authID string) bool {
-	var principal map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &principal); err != nil {
-		return false
-	}
-	want := "auth_id:" + authID
-	values, ok := principalValues(principal["Qumulo"])
-	if !ok {
-		return false
-	}
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
 }
 
 // EqualActions is a test helper.

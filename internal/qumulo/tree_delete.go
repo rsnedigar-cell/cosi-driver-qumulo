@@ -63,8 +63,8 @@ func (c *Connection) treeDelete(ctx context.Context, fileID string, pollInterval
 
 	if api, ok := AsAPIError(err); ok {
 		if api.IsNotFound() {
-			// The target disappeared between the preflight GET and POST.
-			return nil
+			// A missing job endpoint is not proof that the target vanished.
+			return c.verifyFileIDGone(ctx, fileID)
 		}
 		if api.IsAlreadyExists() {
 			// A concurrent or prior caller already submitted this file ID.

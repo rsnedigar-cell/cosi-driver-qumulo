@@ -35,7 +35,7 @@ security model are in **[docs/csi.md](docs/csi.md)**.
 2. On Qumulo: enable S3, create `/k8s-buckets`, mint an access token. See [docs/qumulo-setup.md](docs/qumulo-setup.md).
 3. Pull the 0.2.0 multi-architecture image, or build it and push it to your registry.
 4. Install COSI v0.2.2.
-5. Create the `qumulo-cosi-creds` Secret, then install this driver.
+5. Create the `qumulo-cosi-creds` Secret and [qualify policy writes](docs/install.md#qualify-policy-writes) before installing. Managed creates and Grant are blocked by default.
 6. Configure the driver process endpoint, then apply a `BucketClass` whose
    `parameters.endpoint` matches it (or omit the class endpoint to inherit it).
 7. Apply a `BucketClaim` + `BucketAccess`. Mount the issued Secret and speak path-style SigV4.
@@ -45,11 +45,11 @@ security model are in **[docs/csi.md](docs/csi.md)**.
 kubectl apply -k github.com/kubernetes-sigs/container-object-storage-interface?ref=v0.2.2
 
 # Driver (after the credentials Secret exists — see docs/install.md)
-# First replace qumulo.example.internal in deploy/kustomize/deployment.yaml.
+# Set the endpoint and qualified policy writer in deploy/kustomize/deployment.yaml.
 kubectl apply -k deploy/kustomize
-# or
+# Or, after verifying stale If-Match rejection on this Core build
 helm install qumulo-cosi deploy/helm/cosi-driver-qumulo -n qumulo-cosi \
-  --create-namespace --set qumulo.endpoint=qumulo.example.internal
+  --create-namespace --set qumulo.endpoint=qumulo.example.internal --set qumulo.policyIfMatchVerified=true
 ```
 
 For NFS and SMB, either apply [`deploy/csi`](deploy/csi) or enable the CSI
@@ -70,7 +70,7 @@ BucketAccess →  sidecar ──Grant──►  local user + access key + bucket
                  Secret (BucketInfo) ──►  application pod
 ```
 
-Each `BucketAccess` gets an isolated local user (`cosi-<hash>`), a rotated key pair (the secret is shown once), a bucket-policy statement for that user, and a filesystem ACE on the bucket directory. Buckets are created `private: true`.
+Each `BucketAccess` gets an isolated local user (`cosi-<hash>`), a key pair encrypted for safe replay, a bucket-policy statement for that user, and a filesystem ACE on the bucket directory. Buckets are created `private: true`.
 
 The CSI controller creates a directory, a non-shrinking directory quota by
 default, and either an NFS export or SMB share. Linux node plug-ins mount that
