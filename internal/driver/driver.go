@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -40,6 +41,25 @@ type Driver struct {
 	secrets config.SecretReader
 	metrics *Metrics
 	pending *pendingCreates
+
+	// mu guards leadershipCtx/leadershipSet and the legacy bucket bindings.
+	// It is never held across a backend call.
+	mu sync.RWMutex
+	// leadershipCtx is the Lease-scoped parent set by SetLeadershipContext
+	// when leader election is active. leadershipSet distinguishes "no
+	// leadership context was ever provided" (detached cleanups keep their
+	// historical 30s bound) from an explicitly provided context.
+	leadershipCtx context.Context
+	leadershipSet bool
+	// LegacyBucketBindings maps a COSI request name to the bucket name a
+	// v0.2.0 driver created for it, for buckets whose derived name has since
+	// changed. Prefer SetLegacyBucketBindings / SetLegacyBucketBinding,
+	// which validate and copy; this field is kept as the simple operator
+	// facing form and is consulted (under mu) by create retries.
+	LegacyBucketBindings map[string]string
+	// legacyBindings holds the richer verified bindings (including the
+	// verified root path) produced by the migration helper in migration.go.
+	legacyBindings map[string]LegacyBucketBinding
 }
 
 func New(cfg config.Driver, secrets config.SecretReader, log *slog.Logger, metrics *Metrics) *Driver {
@@ -156,7 +176,45 @@ func (d *Driver) bindClassToDriverEndpoint(class config.Class) (config.Class, er
 	return class, nil
 }
 
+// resolveCreateBucketTarget returns the bucket name and root path a create
+// for requestName must reconcile against. A verified legacy binding (see
+// migration.go) wins over the currently derived name so a retry after an
+// upgrade from v0.2.0 resolves to the migrated bucket; when the binding
+// carries the verified root path that path wins over the path derived from
+// the class base path, so a legacy root outside the current base path is
+// still matched exactly. Everything downstream (spec fingerprint, ownership
+// marker checks) is identical for a bound name: the binding redirects
+// resolution, it does not confer ownership.
+func (d *Driver) resolveCreateBucketTarget(class config.Class, requestName string) (name, wantPath string, err error) {
+	if binding, ok := d.legacyBucketBinding(requestName); ok {
+		legacy := strings.TrimSpace(binding.BucketName)
+		if verr := naming.ValidateBucketName(legacy); verr != nil {
+			return "", "", status.Errorf(codes.FailedPrecondition, "legacy bucket binding for request %q names an invalid bucket: %v", requestName, verr)
+		}
+		if binding.RootPath != "" {
+			wantPath = strings.TrimRight(strings.TrimSpace(binding.RootPath), "/")
+			if wantPath == "" {
+				wantPath = "/"
+			}
+			if !strings.HasPrefix(wantPath, "/") {
+				return "", "", status.Errorf(codes.FailedPrecondition, "legacy bucket binding for request %q has a non-absolute root path %q", requestName, binding.RootPath)
+			}
+		} else {
+			wantPath = naming.RootPath(class.BasePath, legacy)
+		}
+		d.log.Info("resolving bucket create via verified legacy bucket binding", "requestName", requestName, "bucket", legacy, "path", wantPath)
+		return legacy, wantPath, nil
+	}
+	derived, derr := naming.BucketName(class.BucketPrefix, requestName)
+	if derr != nil {
+		return "", "", status.Error(codes.InvalidArgument, derr.Error())
+	}
+	return derived, naming.RootPath(class.BasePath, derived), nil
+}
+
 func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateBucketRequest) (*cosi.DriverCreateBucketResponse, error) {
+	ctx, leadershipCancel := d.bindLeadershipContext(ctx)
+	defer leadershipCancel()
 	if req.GetName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "bucket name is required")
 	}
@@ -173,9 +231,17 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 		return d.importExistingBucket(ctx, conn, class)
 	}
 
-	name, err := naming.BucketName(class.BucketPrefix, req.GetName())
+	// Consult the operator-verified legacy binding BEFORE deriving a new
+	// bucket name. A bucket created by v0.2.0 may have a name (and root
+	// path) that the current naming algorithm no longer derives from this
+	// request name; without the binding a post-upgrade retry would allocate
+	// an empty replacement bucket and strand the migrated data. The binding
+	// only redirects name/path resolution: DriverCreateBucket still proves
+	// ownership through the stamped marker (reconcileExisting) exactly as
+	// for a derived name, and refuses a bucket whose marker does not match.
+	name, wantPath, err := d.resolveCreateBucketTarget(class, req.GetName())
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, err
 	}
 	if err := conn.RequirePolicyWriter(); err != nil {
 		return nil, toStatus(err)
@@ -183,8 +249,6 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 	if err := d.ensureFeatures(ctx, conn, class); err != nil {
 		return nil, toStatus(err)
 	}
-
-	wantPath := naming.RootPath(class.BasePath, name)
 	spec := newBucketSpec(name, wantPath, class)
 	fingerprint := spec.Fingerprint()
 	key := pendingKey(conn.ClusterKey(), name)
@@ -271,7 +335,7 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 	}
 	// Persist the affirmative POST result even if the sidecar timed out.
 	// finishCreate checks the live registration and root again before PUT.
-	cctx, cancel := accessKeyCleanupContext(ctx)
+	cctx, cancel := d.cleanupContext(ctx)
 	err = recordReceipt(cctx, conn, registrationReceipt(spec, attrs.ID, created.CreationTime))
 	cancel()
 	if err != nil {
@@ -474,7 +538,7 @@ func (d *Driver) finishCreate(ctx context.Context, conn *qumulo.Connection, clas
 // Discard registration evidence after unregister. Keep the root receipt
 // until the original directory is verifiably gone so a retry can reuse it.
 func (d *Driver) rollbackCreate(ctx context.Context, conn *qumulo.Connection, spec bucketSpec, key, rootID, creationTime string) {
-	cctx, cancel := accessKeyCleanupContext(ctx)
+	cctx, cancel := d.cleanupContext(ctx)
 	defer cancel()
 	log := d.log.With("bucket", spec.Name, "path", spec.Path, "rootFileID", rootID)
 
@@ -609,6 +673,8 @@ func s3BucketInfo(class config.Class) *cosi.Protocol {
 }
 
 func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteBucketRequest) (*cosi.DriverDeleteBucketResponse, error) {
+	ctx, leadershipCancel := d.bindLeadershipContext(ctx)
+	defer leadershipCancel()
 	if req.GetBucketId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "bucket_id is required")
 	}
@@ -829,6 +895,8 @@ func validatePurgeRoot(root string) error {
 }
 
 func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGrantBucketAccessRequest) (*cosi.DriverGrantBucketAccessResponse, error) {
+	ctx, leadershipCancel := d.bindLeadershipContext(ctx)
+	defer leadershipCancel()
 	if req.GetBucketId() == "" || req.GetName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "bucket_id and name are required")
 	}
@@ -969,6 +1037,8 @@ func verifiedBucketRoot(ctx context.Context, conn *qumulo.Connection, id naming.
 }
 
 func (d *Driver) DriverRevokeBucketAccess(ctx context.Context, req *cosi.DriverRevokeBucketAccessRequest) (*cosi.DriverRevokeBucketAccessResponse, error) {
+	ctx, leadershipCancel := d.bindLeadershipContext(ctx)
+	defer leadershipCancel()
 	if req.GetBucketId() == "" || req.GetAccountId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "bucket_id and account_id are required")
 	}
@@ -1197,9 +1267,242 @@ func (d *Driver) revokeLegacy(ctx context.Context, conn *qumulo.Connection, buck
 	return &cosi.DriverRevokeBucketAccessResponse{}, nil
 }
 
+// accessKeyCleanupTimeout bounds a detached cleanup when no leadership
+// context is in play (leader election disabled, or a direct call): a caller
+// disconnect must not abort persisting a completed mutation, but cleanup
+// still cannot linger forever.
 const accessKeyCleanupTimeout = 30 * time.Second
 
+// leadershipCleanupTimeout bounds a detached cleanup while this replica
+// holds the Lease. It is deliberately far shorter than the Lease duration a
+// standby needs to take over: when the Lease is lost the cleanup context is
+// cancelled immediately (see mergeLeadershipContext), and even if the Lease
+// context somehow never cancels, a rollback or receipt write started by a
+// former leader stops within this bound instead of racing its successor.
+const leadershipCleanupTimeout = 5 * time.Second
+
+// DefaultLeadershipCleanupTimeout is leadershipCleanupTimeout, exported for
+// callers and tests that need to reason about the bound.
+const DefaultLeadershipCleanupTimeout = leadershipCleanupTimeout
+
+// leadershipContextKey carries the Lease-scoped context inside an RPC
+// context, so helpers that only receive a context (accessKeyCleanupContext
+// callers in grants.go/intent.go) can still tie detached work to leadership
+// without a Driver receiver.
+type leadershipContextKey struct{}
+
+func leadershipContextFrom(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if v, ok := ctx.Value(leadershipContextKey{}).(context.Context); ok {
+		return v
+	}
+	return nil
+}
+
+// leadershipBoundContext reports leadership cancellation synchronously from
+// Err while delegating values, deadline and Done to an underlying context
+// derived from the RPC context (see mergeLeadershipContext for whether the
+// RPC cancellation is severed). The underlying context is also cancelled
+// (via context.AfterFunc) when leadership ends, so Done closes promptly;
+// Err additionally reflects the underlying context's own error.
+type leadershipBoundContext struct {
+	context.Context
+	leadership context.Context
+}
+
+func (c *leadershipBoundContext) Err() error {
+	if c.leadership != nil {
+		if err := c.leadership.Err(); err != nil {
+			return err
+		}
+	}
+	return c.Context.Err()
+}
+
+func (c *leadershipBoundContext) Deadline() (time.Time, bool) {
+	deadline, ok := c.Context.Deadline()
+	if c.leadership != nil {
+		if ld, lok := c.leadership.Deadline(); lok && (!ok || ld.Before(deadline)) {
+			return ld, true
+		}
+	}
+	return deadline, ok
+}
+
+func (c *leadershipBoundContext) Value(key any) any {
+	if v := c.Context.Value(key); v != nil {
+		return v
+	}
+	if c.leadership != nil {
+		return c.leadership.Value(key)
+	}
+	return nil
+}
+
+// mergeLeadershipContext returns a context that preserves ctx's values and
+// is cancelled the moment leadership ends. When detach is true ctx's own
+// cancellation is severed (a disconnecting client must not abort work the
+// driver still owes, as in cleanupContext); when detach is false both ctx
+// cancellation and leadership cancellation cancel the result (as in
+// bindLeadershipContext for ordinary RPC work). When timeout > 0 the result
+// additionally expires after timeout, shortened to the leadership context's
+// remaining lifetime when that is sooner (min(timeout, remaining)). The
+// returned context carries leadership itself as a value so a second cleanup
+// derivation from it keeps the same bound.
+func mergeLeadershipContext(ctx, leadership context.Context, timeout time.Duration, detach bool) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	parent := ctx
+	if detach {
+		parent = context.WithoutCancel(ctx)
+	}
+	if leadership == nil {
+		if timeout > 0 {
+			return context.WithTimeout(parent, timeout)
+		}
+		if detach {
+			return parent, func() {}
+		}
+		return ctx, func() {}
+	}
+	effective := timeout
+	expired := false
+	if dl, ok := leadership.Deadline(); ok {
+		remaining := time.Until(dl)
+		switch {
+		case remaining <= 0:
+			expired = true
+		case effective <= 0 || remaining < effective:
+			effective = remaining
+		}
+	}
+	var base context.Context
+	var cancelBase context.CancelFunc
+	if expired {
+		base, cancelBase = context.WithCancel(parent)
+		cancelBase()
+	} else if effective > 0 {
+		base, cancelBase = context.WithTimeout(parent, effective)
+	} else {
+		base, cancelBase = context.WithCancel(parent)
+	}
+	base = context.WithValue(base, leadershipContextKey{}, leadership)
+	bound := &leadershipBoundContext{Context: base, leadership: leadership}
+	if leadership.Err() != nil {
+		cancelBase()
+		return bound, cancelBase
+	}
+	var stop func() bool
+	if leadership.Done() != nil {
+		stop = context.AfterFunc(leadership, cancelBase)
+	}
+	return bound, func() {
+		if stop != nil {
+			stop()
+		}
+		cancelBase()
+	}
+}
+
+// SetLeadershipContext installs the Lease-scoped parent context for this
+// driver. main.go calls it from OnStartedLeading with the leader-election
+// context, which client-go cancels when the Lease is lost. Passing nil
+// clears it (for example after the server stops), restoring the detached
+// no-leadership cleanup behavior. It is safe for concurrent use.
+func (d *Driver) SetLeadershipContext(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ctx == nil {
+		d.leadershipCtx = nil
+		d.leadershipSet = false
+		return
+	}
+	d.leadershipCtx = ctx
+	d.leadershipSet = true
+}
+
+// LeadershipContext returns the context installed by SetLeadershipContext,
+// or context.Background() when none is installed.
+func (d *Driver) LeadershipContext() context.Context {
+	if d == nil {
+		return context.Background()
+	}
+	if ctx := d.leadershipContext(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (d *Driver) leadershipContext() context.Context {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if !d.leadershipSet {
+		return nil
+	}
+	return d.leadershipCtx
+}
+
+func (d *Driver) resolvedLeadershipContext(ctx context.Context) context.Context {
+	if leadership := d.leadershipContext(); leadership != nil {
+		return leadership
+	}
+	return leadershipContextFrom(ctx)
+}
+
+// bindLeadershipContext ties an RPC context to leadership: values and the
+// caller's own cancellation are preserved, and losing the Lease additionally
+// cancels the bound context so in-flight mutations stop instead of
+// outliving the Lease. The returned cancel must be called when the RPC
+// finishes. Without a leadership context it is a no-op.
+func (d *Driver) bindLeadershipContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	leadership := d.resolvedLeadershipContext(ctx)
+	if leadership == nil {
+		return ctx, func() {}
+	}
+	return mergeLeadershipContext(ctx, leadership, 0, false)
+}
+
+// cleanupContext derives the detached context for rollbacks and for
+// persisting a mutation whose RPC may already have lost its caller. The
+// RPC context's cancellation is severed, but when a leadership context is
+// installed (or carried by ctx) the result is cancelled immediately on
+// Lease loss and expires after at most leadershipCleanupTimeout, shortened
+// to the leadership context's remaining lifetime when sooner.
+func (d *Driver) cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if leadership := d.resolvedLeadershipContext(ctx); leadership != nil {
+		return mergeLeadershipContext(ctx, leadership, leadershipCleanupTimeout, true)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), accessKeyCleanupTimeout)
+}
+
+// CleanupContext is the exported form of cleanupContext, for callers (and
+// tests) outside this package that need the same Lease-scoped bound.
+func (d *Driver) CleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return d.cleanupContext(ctx)
+}
+
 func accessKeyCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if leadership := leadershipContextFrom(ctx); leadership != nil {
+		return mergeLeadershipContext(ctx, leadership, leadershipCleanupTimeout, true)
+	}
 	return context.WithTimeout(context.WithoutCancel(ctx), accessKeyCleanupTimeout)
 }
 

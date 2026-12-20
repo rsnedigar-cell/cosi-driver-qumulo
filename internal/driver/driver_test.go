@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -1234,6 +1235,272 @@ func TestVersionParse(t *testing.T) {
 	}
 	if err := qumulo.CheckFloor("Qumulo Core 5.2.0", "5.3.3"); err == nil {
 		t.Fatal("expected floor error")
+	}
+}
+
+type leadershipCleanupTestKey struct{}
+
+// Lease loss must cancel a detached cleanup context immediately: the whole
+// point of leadership-scoping cleanupContext is that a rollback or receipt
+// write started by a former leader cannot outlive the Lease it held.
+func TestCleanupContext_LeaseLossCancelsImmediately(t *testing.T) {
+	newDriver := func() *driver.Driver {
+		return driver.New(config.Driver{Name: naming.DriverName}, nil, testLogger(), driver.NewTestMetrics())
+	}
+
+	t.Run("lease loss cancels cleanup and deadline is bounded at 5s", func(t *testing.T) {
+		d := newDriver()
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		d.SetLeadershipContext(leaderCtx)
+
+		rpcCtx := context.WithValue(context.Background(), leadershipCleanupTestKey{}, "preserved")
+		cleanup, cancelCleanup := d.CleanupContext(rpcCtx)
+		defer cancelCleanup()
+
+		if err := cleanup.Err(); err != nil {
+			t.Fatalf("cleanup cancelled before lease loss: %v", err)
+		}
+		if got := cleanup.Value(leadershipCleanupTestKey{}); got != "preserved" {
+			t.Fatalf("cleanup context value = %v, want preserved", got)
+		}
+		deadline, ok := cleanup.Deadline()
+		if !ok {
+			t.Fatal("leadership cleanup has no deadline")
+		}
+		if remaining := time.Until(deadline); remaining <= 0 || remaining > 5*time.Second {
+			t.Fatalf("leadership cleanup remaining = %s, want within (0, 5s]", remaining)
+		}
+
+		cancelLeader()
+		if err := cleanup.Err(); err == nil {
+			t.Fatal("cleanup was not cancelled immediately on lease loss")
+		}
+		select {
+		case <-cleanup.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("cleanup Done channel did not close on lease loss")
+		}
+	})
+
+	t.Run("rpc cancellation alone does not cancel cleanup while leader", func(t *testing.T) {
+		d := newDriver()
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		defer cancelLeader()
+		d.SetLeadershipContext(leaderCtx)
+
+		rpcCtx, cancelRPC := context.WithCancel(context.WithValue(context.Background(), leadershipCleanupTestKey{}, "preserved"))
+		cleanup, cancelCleanup := d.CleanupContext(rpcCtx)
+		defer cancelCleanup()
+		cancelRPC()
+		if err := cleanup.Err(); err != nil {
+			t.Fatalf("cleanup must be detached from RPC cancellation while leader, got %v", err)
+		}
+		cancelLeader()
+		if err := cleanup.Err(); err == nil {
+			t.Fatal("cleanup must cancel when leadership ends even though RPC cancel alone did not")
+		}
+	})
+
+	t.Run("already lost lease yields cancelled cleanup", func(t *testing.T) {
+		d := newDriver()
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		d.SetLeadershipContext(leaderCtx)
+		cancelLeader()
+
+		cleanup, cancelCleanup := d.CleanupContext(context.Background())
+		defer cancelCleanup()
+		if err := cleanup.Err(); err == nil {
+			t.Fatal("cleanup from an already-cancelled leadership context must be cancelled")
+		}
+	})
+
+	t.Run("cleanup bounded by remaining leadership lifetime", func(t *testing.T) {
+		d := newDriver()
+		leaderCtx, cancelLeader := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancelLeader()
+		d.SetLeadershipContext(leaderCtx)
+
+		cleanup, cancelCleanup := d.CleanupContext(context.Background())
+		defer cancelCleanup()
+		deadline, ok := cleanup.Deadline()
+		if !ok {
+			t.Fatal("cleanup has no deadline")
+		}
+		if remaining := time.Until(deadline); remaining <= 0 || remaining > 2*time.Second {
+			t.Fatalf("cleanup remaining = %s, want min(5s, remaining leadership lifetime)", remaining)
+		}
+		select {
+		case <-cleanup.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("cleanup did not expire with the leadership lifetime")
+		}
+	})
+
+	t.Run("no leadership context keeps detached bounded cleanup", func(t *testing.T) {
+		d := newDriver()
+		parent, cancelParent := context.WithCancel(context.WithValue(context.Background(), leadershipCleanupTestKey{}, "preserved"))
+		cancelParent()
+		cleanup, cancelCleanup := d.CleanupContext(parent)
+		defer cancelCleanup()
+		if err := cleanup.Err(); err != nil {
+			t.Fatalf("no-leadership cleanup must stay detached from RPC cancellation: %v", err)
+		}
+		deadline, ok := cleanup.Deadline()
+		if !ok {
+			t.Fatal("cleanup has no deadline")
+		}
+		if remaining := time.Until(deadline); remaining <= 5*time.Second || remaining > 30*time.Second {
+			t.Fatalf("no-leadership cleanup remaining = %s, want the historical 30s bound", remaining)
+		}
+	})
+}
+
+// seedRenamedLegacyBucket registers a v0.2.0-shaped bucket (no marker) for a
+// request name whose current derived name differs, and returns a direct
+// connection plus the derived name. Params/class must match migrationClass
+// fingerprint components.
+func seedRenamedLegacyBucket(t *testing.T, fq *fakequmulo.Server, params map[string]string) (context.Context, *qumulo.Connection, string, string, string) {
+	t.Helper()
+	ctx := context.Background()
+	const requestName = "bc-photos.claim"
+	const legacyName = "legacy-photos"
+	const legacyRoot = "/k8s-buckets/legacy-photos"
+	derived, err := naming.BucketName("", requestName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if derived == legacyName {
+		t.Fatalf("setup: derived name %q unexpectedly equals legacy name", derived)
+	}
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{
+		Endpoint:              fq.URL,
+		Credentials:           qumulo.Credentials{Token: fq.Token},
+		TLS:                   qumulo.TLSConfig{InsecureSkipVerify: true},
+		PolicyIfMatchVerified: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createFS := true
+	if _, err := conn.CreateBucket(ctx, qumulo.CreateBucketRequest{Name: legacyName, Path: legacyRoot, CreateFSPath: &createFS}); err != nil {
+		t.Fatal(err)
+	}
+	params["versioning"] = "Enabled"
+	params["quotaLimit"] = "1024"
+	return ctx, conn, requestName, legacyName, derived
+}
+
+func renamedLegacyMigrationClass() config.Class {
+	// deleteRootDir defaults true in ParseClass, so this matches params
+	// with versioning/quota set and no purge/object-lock.
+	return config.Class{Versioning: "Enabled", DeleteRootDir: true, QuotaLimit: 1024}
+}
+
+// A renamed v0.2.0 bucket: after migration + verified binding, a create
+// retry for the same COSI request must resolve to the legacy bucket (same
+// data, reconciled properties) and must not allocate the newly derived
+// empty replacement.
+func TestCreateBucket_RenamedLegacyBucketResolvesViaVerifiedBinding(t *testing.T) {
+	d, fq, params := harness(t)
+	ctx, conn, requestName, legacyName, derived := seedRenamedLegacyBucket(t, fq, params)
+	const legacyRoot = "/k8s-buckets/legacy-photos"
+
+	binding, result, err := driver.MigrateLegacyBucketWithVerifiedBinding(ctx, conn, driver.LegacyBucketBindingOptions{
+		RequestName: requestName,
+		BucketName:  legacyName,
+		RootPath:    legacyRoot,
+		Class:       renamedLegacyMigrationClass(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result == nil || !result.Stamped || result.DerivedBucketName != derived || result.BucketName != legacyName {
+		t.Fatalf("migration result = %+v, want stamped legacy bucket with derived %q", result, derived)
+	}
+	if binding == nil || binding.BucketName != legacyName || binding.RootPath != legacyRoot || binding.DerivedBucketName != derived {
+		t.Fatalf("binding = %+v", binding)
+	}
+	if err := d.SetLegacyBucketBinding(*binding); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: requestName, Parameters: params})
+	if err != nil {
+		t.Fatalf("create retry for migrated legacy bucket failed: %v", err)
+	}
+	id, err := naming.ParseBucketID(resp.BucketId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.BucketName != legacyName || id.RootPath != legacyRoot {
+		t.Fatalf("retry resolved to %+v, want legacy bucket %q at %q", id, legacyName, legacyRoot)
+	}
+	if _, ok := fq.Buckets[derived]; ok {
+		t.Fatalf("retry allocated an empty replacement bucket %q", derived)
+	}
+	if len(fq.Buckets) != 1 {
+		t.Fatalf("buckets=%v, want only the migrated legacy bucket", fq.Buckets)
+	}
+	if fq.Buckets[legacyName].Versioning != "Enabled" {
+		t.Fatalf("retry did not reconcile onto the legacy bucket: versioning=%q", fq.Buckets[legacyName].Versioning)
+	}
+
+	again, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: requestName, Parameters: params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.BucketId != resp.BucketId || len(fq.Buckets) != 1 {
+		t.Fatalf("bound retry not idempotent: %q vs %q buckets=%d", again.GetBucketId(), resp.BucketId, len(fq.Buckets))
+	}
+}
+
+// The plain map form must resolve the same way, and a binding alone (before
+// the migration stamp) must not confer ownership: the retry fails closed
+// until the bucket is actually migrated.
+func TestCreateBucket_LegacyBindingMapFormRequiresMigrationStamp(t *testing.T) {
+	d, fq, params := harness(t)
+	ctx, conn, requestName, legacyName, derived := seedRenamedLegacyBucket(t, fq, params)
+	const legacyRoot = "/k8s-buckets/legacy-photos"
+
+	if err := d.SetLegacyBucketBindings(map[string]string{requestName: "Bad_Name"}); err == nil {
+		t.Fatal("invalid legacy bucket name must be rejected")
+	}
+	if _, ok := d.LegacyBucketBindingFor(requestName); ok {
+		t.Fatal("rejected binding was partially installed")
+	}
+	if err := d.SetLegacyBucketBindings(map[string]string{requestName: legacyName}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: requestName, Parameters: params})
+	if status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("unmigrated legacy bucket must fail closed, got %v", err)
+	}
+	if _, ok := fq.Buckets[derived]; ok || len(fq.Buckets) != 1 {
+		t.Fatalf("pre-migration retry mutated buckets: %v", fq.Buckets)
+	}
+	if fq.Buckets[legacyName].Versioning == "Enabled" {
+		t.Fatal("pre-migration retry adopted the unmarked bucket")
+	}
+
+	if _, err := driver.MigrateLegacyBucketOwnership(ctx, conn, driver.LegacyBucketMigrationOptions{
+		RequestName: requestName,
+		BucketName:  legacyName,
+		RootPath:    legacyRoot,
+		Class:       renamedLegacyMigrationClass(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := d.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{Name: requestName, Parameters: params})
+	if err != nil {
+		t.Fatalf("post-migration retry failed: %v", err)
+	}
+	id, _ := naming.ParseBucketID(resp.BucketId)
+	if id.BucketName != legacyName {
+		t.Fatalf("map-form retry resolved to %q, want %q", id.BucketName, legacyName)
+	}
+	if _, ok := fq.Buckets[derived]; ok || len(fq.Buckets) != 1 {
+		t.Fatalf("map-form retry allocated a replacement: %v", fq.Buckets)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/config"
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/naming"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 	fakequmulo "github.com/rsnedigar-cell/cosi-driver-qumulo/test/fake_qumulo"
 )
@@ -302,6 +303,141 @@ func TestMigrateLegacyBucketOwnership_RejectsInvalidOptions(t *testing.T) {
 	}
 	if got := fq.Buckets[name].Policy.ID(); got != "" {
 		t.Fatalf("invalid-option calls stamped policy Id %q", got)
+	}
+}
+
+// The renamed-bucket case: the current algorithm derives a different name
+// for the COSI request name than v0.2.0 registered, so stamping the marker
+// is not enough — the verified binding is what a create retry consults.
+func TestMigrateLegacyBucketWithVerifiedBinding_RenamedBucket(t *testing.T) {
+	const name, root, requestName = "legacy-photos", "/k8s-buckets/legacy-photos", "bc-photos.claim"
+	conn, fq := seedLegacyBucket(t, name, root)
+
+	derived, err := naming.BucketName("", requestName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if derived == name {
+		t.Fatalf("setup: derived name unexpectedly equals legacy name %q", name)
+	}
+
+	binding, res, err := MigrateLegacyBucketWithVerifiedBinding(context.Background(), conn, LegacyBucketBindingOptions{
+		RequestName: requestName,
+		BucketName:  name,
+		RootPath:    root,
+		Class:       migrationTestClass(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res == nil || !res.Stamped || res.RequestName != requestName || res.DerivedBucketName != derived {
+		t.Fatalf("result = %+v, want stamped with request/derived recorded", res)
+	}
+	if binding == nil || binding.RequestName != requestName || binding.BucketName != name || binding.RootPath != root || binding.DerivedBucketName != derived {
+		t.Fatalf("binding = %+v", binding)
+	}
+	if binding.RootFileID == "" || binding.RootFileID != res.RootFileID {
+		t.Fatalf("binding root file id = %+v, result %+v", binding, res)
+	}
+	// The stamped marker must be the one a legacy-name/legacy-path create
+	// retry reconciles against.
+	m, ok := parseOwnershipMarker(res.Marker)
+	if !ok || fq.Buckets[name].Policy.ID() != res.Marker {
+		t.Fatalf("marker on bucket = %q, result marker %q parse=%+v ok=%v", fq.Buckets[name].Policy.ID(), res.Marker, m, ok)
+	}
+	wantSpec := newBucketSpec(name, root, migrationTestClass())
+	if m.BucketName != name || m.RootFileID != binding.RootFileID || m.SpecHash != wantSpec.Fingerprint() {
+		t.Fatalf("marker = %+v, want bucket %s root %s hash %s", m, name, binding.RootFileID, wantSpec.Fingerprint())
+	}
+
+	// The binding installs on a Driver and resolves by request name.
+	d := New(config.Driver{}, nil, nil, NewTestMetrics())
+	if err := d.SetLegacyBucketBinding(*binding); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := d.LegacyBucketBindingFor(requestName)
+	if !ok || got.BucketName != name || got.RootPath != root || got.RootFileID != binding.RootFileID {
+		t.Fatalf("installed binding = %+v ok=%v", got, ok)
+	}
+	if _, ok := d.LegacyBucketBindingFor("bc-other"); ok {
+		t.Fatal("unrelated request resolved to a legacy binding")
+	}
+
+	// The plain map form resolves by request name too (root derived from
+	// class base path at create time).
+	d2 := New(config.Driver{}, nil, nil, NewTestMetrics())
+	if err := d2.SetLegacyBucketBindings(map[string]string{requestName: name}); err != nil {
+		t.Fatal(err)
+	}
+	gotMap, ok := d2.legacyBucketBinding(requestName)
+	if !ok || gotMap.BucketName != name || gotMap.LegacyBucketName() != name {
+		t.Fatalf("map binding = %+v ok=%v", gotMap, ok)
+	}
+	if err := ValidateLegacyBucketBinding(LegacyBucketBinding{RequestName: requestName, BucketName: "Bad_Name"}); err == nil {
+		t.Fatal("invalid bucket name passed binding validation")
+	}
+	if err := ValidateLegacyBucketBinding(LegacyBucketBinding{RequestName: requestName, BucketName: name, RootPath: "relative/path"}); err == nil {
+		t.Fatal("relative root path passed binding validation")
+	}
+}
+
+func TestMigrateLegacyBucketWithVerifiedBinding_DryRunDoesNotStamp(t *testing.T) {
+	const name, root, requestName = "legacy-photos", "/k8s-buckets/legacy-photos", "bc-photos.claim"
+	conn, fq := seedLegacyBucket(t, name, root)
+
+	binding, res, err := MigrateLegacyBucketWithVerifiedBinding(context.Background(), conn, LegacyBucketBindingOptions{
+		RequestName: requestName,
+		BucketName:  name,
+		RootPath:    root,
+		Class:       migrationTestClass(),
+		DryRun:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res == nil || !res.DryRun || res.Stamped || res.AlreadyMarked {
+		t.Fatalf("dry-run result = %+v", res)
+	}
+	if binding == nil || binding.BucketName != name || binding.RootPath != root {
+		t.Fatalf("dry-run binding = %+v", binding)
+	}
+	if got := fq.Buckets[name].Policy.ID(); got != "" {
+		t.Fatalf("dry-run helper stamped policy Id %q", got)
+	}
+}
+
+func TestMigrateLegacyBucketWithVerifiedBinding_RefusalsInstallNothing(t *testing.T) {
+	const name, root, requestName = "legacy-photos", "/k8s-buckets/legacy-photos", "bc-photos.claim"
+	conn, fq := seedLegacyBucket(t, name, root)
+	ctx := context.Background()
+
+	// Wrong expected root: ownership unproven, no binding, no stamp.
+	binding, res, err := MigrateLegacyBucketWithVerifiedBinding(ctx, conn, LegacyBucketBindingOptions{
+		RequestName: requestName,
+		BucketName:  name,
+		RootPath:    "/k8s-buckets/other-photos",
+		Class:       migrationTestClass(),
+	})
+	if err == nil || !errors.Is(err, errOwnershipUnproven) {
+		t.Fatalf("mismatched root: binding=%+v res=%+v err=%v, want ownership refusal", binding, res, err)
+	}
+	if binding != nil || res != nil {
+		t.Fatalf("refusal returned binding=%+v res=%+v", binding, res)
+	}
+
+	// Missing / underivable request names are rejected before any stamp.
+	for _, req := range []string{"", "  ", "ab"} {
+		if _, _, err := MigrateLegacyBucketWithVerifiedBinding(ctx, conn, LegacyBucketBindingOptions{
+			RequestName: req,
+			BucketName:  name,
+			RootPath:    root,
+			Class:       migrationTestClass(),
+		}); err == nil {
+			t.Fatalf("request %q unexpectedly produced a binding", req)
+		}
+	}
+	if got := fq.Buckets[name].Policy.ID(); got != "" {
+		t.Fatalf("refusals stamped policy Id %q", got)
 	}
 }
 

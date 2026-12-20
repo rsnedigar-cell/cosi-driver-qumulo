@@ -22,6 +22,65 @@ import (
 
 var version = "0.2.0"
 
+// EnvLegacyBucketBindings names the environment variable carrying
+// operator-verified v0.2.0 legacy bucket bindings as comma-separated
+// request=legacyBucket pairs (for example "bc-photos.claim=bc-photos"). A
+// binding is installed only for buckets the operator has migrated with
+// driver.MigrateLegacyBucketWithVerifiedBinding; it makes create retries
+// resolve to the migrated bucket instead of deriving an empty replacement.
+const EnvLegacyBucketBindings = "QUMULO_LEGACY_BUCKET_BINDINGS"
+
+// parseLegacyBucketBindings parses the EnvLegacyBucketBindings value.
+// Whitespace around pairs, names and the separator is ignored; empty input
+// yields no bindings. Malformed pairs, invalid legacy bucket names and
+// duplicate request names are errors so a typo fails startup instead of
+// silently stranding a migrated bucket.
+func parseLegacyBucketBindings(value string) (map[string]string, error) {
+	bindings := make(map[string]string)
+	for _, pair := range strings.Split(value, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		request, legacy, ok := strings.Cut(pair, "=")
+		request = strings.TrimSpace(request)
+		legacy = strings.TrimSpace(legacy)
+		if !ok || request == "" || legacy == "" {
+			return nil, fmt.Errorf("%s: malformed binding %q, want request=legacyBucket", EnvLegacyBucketBindings, pair)
+		}
+		if err := naming.ValidateBucketName(legacy); err != nil {
+			return nil, fmt.Errorf("%s: binding for request %q: %w", EnvLegacyBucketBindings, request, err)
+		}
+		if _, dup := bindings[request]; dup {
+			return nil, fmt.Errorf("%s: duplicate binding for request %q", EnvLegacyBucketBindings, request)
+		}
+		bindings[request] = legacy
+	}
+	return bindings, nil
+}
+
+// applyLegacyBucketBindings installs bindings parsed from value (see
+// EnvLegacyBucketBindings) on d. It reports configuration errors; the
+// caller decides whether they are fatal.
+func applyLegacyBucketBindings(d *driver.Driver, value string, log *slog.Logger) error {
+	bindings, err := parseLegacyBucketBindings(value)
+	if err != nil {
+		return err
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	if err := d.SetLegacyBucketBindings(bindings); err != nil {
+		return fmt.Errorf("%s: %w", EnvLegacyBucketBindings, err)
+	}
+	if log != nil {
+		for request, legacy := range bindings {
+			log.Info("installed verified legacy bucket binding", "env", EnvLegacyBucketBindings, "requestName", request, "bucket", legacy)
+		}
+	}
+	return nil
+}
+
 // loadConfig builds the driver configuration from the environment and then
 // the command line (flags override the environment), and validates the
 // result. Every switch the Helm chart and Kustomize base expose is read here:
@@ -135,6 +194,10 @@ func main() {
 	cancelPreflight()
 
 	d := driver.New(cfg, secrets, log, driver.NewMetrics())
+	if err := applyLegacyBucketBindings(d, os.Getenv(EnvLegacyBucketBindings), log); err != nil {
+		log.Error("invalid legacy bucket bindings", "err", err)
+		os.Exit(2)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if cfg.LeaderElectionEnabled {
@@ -192,7 +255,13 @@ func serveWithLeaderElection(ctx context.Context, stop context.CancelFunc, cfg c
 
 	elector, err := driver.NewLeaderElector(client, cfg, log,
 		func(leaderCtx context.Context) {
-			// Only the leader reaches here.
+			// Only the leader reaches here. Install the Lease-scoped
+			// context before serving so detached rollbacks/mutations are
+			// cancelled the moment the Lease is lost, instead of outliving
+			// it (client-go cancels leaderCtx on Lease loss); ListenAndServe
+			// additionally bounds its graceful drain on the same context.
+			d.SetLeadershipContext(leaderCtx)
+			defer d.SetLeadershipContext(nil)
 			err := driver.ListenAndServeWithOptions(leaderCtx, cfg.Address, "", d, log, driver.ServerOptions{Readiness: readiness})
 			if err != nil {
 				serverErrMu.Lock()

@@ -17,7 +17,9 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/config"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
@@ -334,6 +336,151 @@ func TestAPIErrorMetric_LabelsAreBounded(t *testing.T) {
 	m.ObserveAPIError(&qumulo.APIError{StatusCode: http.StatusBadRequest, ErrorClass: qumulo.ErrClassRESTInvalidRequest}, "")
 	if got := counterValue(t, m.qumuloClass.WithLabelValues("unknown", qumulo.ErrClassRESTInvalidRequest, "400")); got != 1 {
 		t.Fatalf("empty-method metric=%v, want 1", got)
+	}
+}
+
+// blockingGracefulServer stands in for a grpc.Server whose graceful drain
+// is stuck on an in-flight RPC: GracefulStop blocks until the test releases
+// it, Stop only records that the forced path was taken.
+type blockingGracefulServer struct {
+	release   chan struct{}
+	stopped   atomic.Bool
+	graceDone atomic.Bool
+}
+
+func (f *blockingGracefulServer) GracefulStop() {
+	<-f.release
+	f.graceDone.Store(true)
+}
+
+func (f *blockingGracefulServer) Stop() { f.stopped.Store(true) }
+
+func TestStopGRPCServer_BoundsGracefulStopWhenRPCStuck(t *testing.T) {
+	fake := &blockingGracefulServer{release: make(chan struct{})}
+	// Let the leaked graceful goroutine finish once the assertions pass.
+	defer close(fake.release)
+
+	start := time.Now()
+	stopGRPCServer(fake, 150*time.Millisecond)
+	elapsed := time.Since(start)
+
+	if !fake.stopped.Load() {
+		t.Fatal("bounded stop did not fall back to Stop()")
+	}
+	if fake.graceDone.Load() {
+		t.Fatal("stopGRPCServer waited for the stuck GracefulStop instead of bounding it")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("bounded stop took %s, want it bounded near the timeout", elapsed)
+	}
+}
+
+func TestStopGRPCServer_GracefulReturnsPromptlyWhenIdle(t *testing.T) {
+	fake := &blockingGracefulServer{release: make(chan struct{})}
+	close(fake.release) // GracefulStop returns immediately, as with no stuck RPCs.
+
+	start := time.Now()
+	stopGRPCServer(fake, 5*time.Second)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("idle graceful stop took %s, want prompt return", elapsed)
+	}
+	if fake.stopped.Load() {
+		t.Fatal("idle graceful stop must not force Stop()")
+	}
+}
+
+// blockingIdentityServer is a COSI Identity server whose only RPC blocks
+// until its context is cancelled, standing in for a mutation stuck on a
+// backend call when leadership is lost.
+type blockingIdentityServer struct {
+	cosi.UnimplementedIdentityServer
+	entered atomic.Bool
+}
+
+func (f *blockingIdentityServer) DriverGetInfo(ctx context.Context, _ *cosi.DriverGetInfoRequest) (*cosi.DriverGetInfoResponse, error) {
+	f.entered.Store(true)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A real gRPC server with a handler stuck in flight (the Lease-loss shape):
+// the bounded stop must force the server closed at the timeout instead of
+// waiting for the handler, and the stuck call must fail.
+func TestStopGRPCServer_RealServerHangingRPCIsForcedClosed(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := &blockingIdentityServer{}
+	s := grpc.NewServer()
+	cosi.RegisterIdentityServer(s, handler)
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- s.Serve(lis) }()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	callDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := cosi.NewIdentityClient(conn).DriverGetInfo(ctx, &cosi.DriverGetInfoRequest{})
+		callDone <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for !handler.entered.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("hanging RPC never entered the handler")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	start := time.Now()
+	stopGRPCServer(s, 200*time.Millisecond)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("stop with a hanging RPC took %s, want the 200ms bound to force it closed", elapsed)
+	}
+	select {
+	case err := <-callDone:
+		if err == nil {
+			t.Fatal("hanging RPC succeeded after forced stop, want an error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("hanging RPC did not fail after forced stop")
+	}
+	select {
+	case <-serveDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("grpc Serve did not return after forced stop")
+	}
+}
+
+func TestListenAndServe_CancelWithShortGracefulTimeoutReturnsPromptly(t *testing.T) {
+	d := New(config.Driver{}, nil, discardLogger(), NewTestMetrics())
+	checker := NewReadinessChecker(ReadinessOptions{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- ListenAndServeWithOptions(ctx, "tcp://"+freeTCPAddr(t), "", d, discardLogger(), ServerOptions{
+			Readiness:           checker,
+			GracefulStopTimeout: 200 * time.Millisecond,
+		})
+	}()
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServe after cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ListenAndServe did not return promptly after cancel with a short graceful timeout")
+	}
+	if !checker.IsShuttingDown() {
+		t.Fatal("checker must latch shutting-down on cancel")
 	}
 }
 

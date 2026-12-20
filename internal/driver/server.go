@@ -30,6 +30,17 @@ const DefaultReadinessCacheTTL = 5 * time.Second
 // DefaultReadinessProbeTimeout bounds a single cluster reachability check.
 const DefaultReadinessProbeTimeout = 3 * time.Second
 
+// DefaultGracefulStopTimeout bounds how long shutdown waits for in-flight
+// gRPC RPCs to drain gracefully before forcing the server closed. It is
+// deliberately far shorter than a Lease duration: when leadership is lost
+// (the ListenAndServe context is the leader-election context) a former
+// leader must stop serving mutations promptly so a standby that takes over
+// after Lease expiry never races it.
+const DefaultGracefulStopTimeout = 3 * time.Second
+
+// DefaultHTTPShutdownTimeout bounds /metrics + /readyz HTTP shutdown.
+const DefaultHTTPShutdownTimeout = 5 * time.Second
+
 // ReadinessProbeFunc reports whether the Qumulo cluster is reachable enough
 // for this driver to serve writes. It receives a timeout-bounded context.
 type ReadinessProbeFunc func(ctx context.Context) error
@@ -227,6 +238,100 @@ type ServerOptions struct {
 	// leader gate, no probe) is created and marked shutting down when the
 	// server stops.
 	Readiness *ReadinessChecker
+	// GracefulStopTimeout bounds the graceful gRPC drain on shutdown
+	// before the server is forced closed with Stop. Zero uses
+	// DefaultGracefulStopTimeout (3s).
+	GracefulStopTimeout time.Duration
+	// ShutdownTimeout, when set and GracefulStopTimeout is zero, is an
+	// alias for GracefulStopTimeout.
+	ShutdownTimeout time.Duration
+	// HTTPShutdownTimeout bounds metrics HTTP shutdown. Zero uses
+	// DefaultHTTPShutdownTimeout.
+	HTTPShutdownTimeout time.Duration
+}
+
+func (o ServerOptions) gracefulStopTimeout() time.Duration {
+	if o.GracefulStopTimeout > 0 {
+		return o.GracefulStopTimeout
+	}
+	if o.ShutdownTimeout > 0 {
+		return o.ShutdownTimeout
+	}
+	return DefaultGracefulStopTimeout
+}
+
+func (o ServerOptions) httpShutdownTimeout() time.Duration {
+	if o.HTTPShutdownTimeout > 0 {
+		return o.HTTPShutdownTimeout
+	}
+	return DefaultHTTPShutdownTimeout
+}
+
+// grpcGracefulServer is the subset of *grpc.Server shutdown needs.
+type grpcGracefulServer interface {
+	GracefulStop()
+	Stop()
+}
+
+// stopGRPCServer gracefully stops s, bounding the drain at timeout: if
+// in-flight RPCs have not finished by then the server is forced closed with
+// Stop (which cancels their contexts), and the wait for GracefulStop to
+// unwind is itself bounded so a handler that ignores cancellation cannot
+// hold shutdown — and therefore the Lease-loss exit path — open past the
+// timeout's grace. With no stuck RPCs it returns as soon as the drain
+// completes, well before the timeout.
+func stopGRPCServer(s grpcGracefulServer, timeout time.Duration) {
+	if s == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = DefaultGracefulStopTimeout
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.GracefulStop()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+	}
+	s.Stop()
+	// Stop closes transports and cancels RPC contexts, so the graceful
+	// drain should unwind promptly; bound this wait too.
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
+// StopGRPCServer is the exported form of stopGRPCServer for callers that
+// manage their own grpc.Server lifecycle.
+func StopGRPCServer(s *grpc.Server, timeout time.Duration) {
+	if s == nil {
+		return
+	}
+	stopGRPCServer(s, timeout)
+}
+
+// shutdownHTTPServer gracefully shuts an HTTP server down within timeout,
+// falling back to a forced Close so metrics shutdown cannot linger past a
+// Lease-loss exit either.
+func shutdownHTTPServer(srv *http.Server, timeout time.Duration) {
+	if srv == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = DefaultHTTPShutdownTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+	}
 }
 
 // ReadinessProbe performs a bounded cluster reachability check for this
@@ -356,19 +461,19 @@ func ListenAndServeWithOptions(ctx context.Context, addr, metricsAddr string, d 
 	select {
 	case <-ctx.Done():
 		// Flip /readyz to 503 first: kubelet must stop sending new work
-		// before we begin the graceful drain.
+		// before we begin the graceful drain. The context is the
+		// leader-election context when election is active, so this branch
+		// is Lease loss: the drain is bounded (default 3s) and then forced
+		// with Stop, so in-flight RPCs cannot linger past the Lease
+		// duration or race the standby that takes over.
 		checker.MarkShuttingDown()
-		s.GracefulStop()
-		if httpSrv != nil {
-			_ = httpSrv.Shutdown(context.Background())
-		}
+		stopGRPCServer(s, opts.gracefulStopTimeout())
+		shutdownHTTPServer(httpSrv, opts.httpShutdownTimeout())
 		return nil
 	case err := <-errCh:
 		checker.MarkShuttingDown()
-		s.GracefulStop()
-		if httpSrv != nil {
-			_ = httpSrv.Shutdown(context.Background())
-		}
+		stopGRPCServer(s, opts.gracefulStopTimeout())
+		shutdownHTTPServer(httpSrv, opts.httpShutdownTimeout())
 		return err
 	}
 }

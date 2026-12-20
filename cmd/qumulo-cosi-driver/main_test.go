@@ -162,6 +162,73 @@ func TestLoadConfigRejectsInvalidLeaderElection(t *testing.T) {
 	}
 }
 
+func TestParseLegacyBucketBindings(t *testing.T) {
+	valid := []struct {
+		value string
+		want  map[string]string
+	}{
+		{value: "", want: map[string]string{}},
+		{value: "  ", want: map[string]string{}},
+		{value: "bc-photos.claim=bc-photos", want: map[string]string{"bc-photos.claim": "bc-photos"}},
+		{value: " bc-a = legacy-a , bc-b=legacy-b ", want: map[string]string{"bc-a": "legacy-a", "bc-b": "legacy-b"}},
+	}
+	for _, tc := range valid {
+		got, err := parseLegacyBucketBindings(tc.value)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.value, err)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("%q: got %v, want %v", tc.value, got, tc.want)
+		}
+		for k, want := range tc.want {
+			if got[k] != want {
+				t.Fatalf("%q: got %v, want %v", tc.value, got, tc.want)
+			}
+		}
+	}
+	invalid := []string{
+		"bc-photos",
+		"=bc-photos",
+		"bc-photos=",
+		"bc-photos=Bad_Name",
+		"bc-photos=ab",
+		"bc-photos=one-bucket,bc-photos=other-bucket",
+	}
+	for _, value := range invalid {
+		if got, err := parseLegacyBucketBindings(value); err == nil {
+			t.Fatalf("%q unexpectedly parsed as %v", value, got)
+		}
+	}
+}
+
+func TestApplyLegacyBucketBindingsInstallsOnDriver(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	d := driver.New(config.Driver{}, nil, log, driver.NewTestMetrics())
+	if err := applyLegacyBucketBindings(d, "", log); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.LegacyBucketBindingFor("bc-photos.claim"); ok {
+		t.Fatal("empty value installed a binding")
+	}
+	if err := applyLegacyBucketBindings(d, "bc-photos.claim=bc-photos", log); err != nil {
+		t.Fatal(err)
+	}
+	binding, ok := d.LegacyBucketBindingFor("bc-photos.claim")
+	if !ok || binding.BucketName != "bc-photos" || binding.LegacyBucketName() != "bc-photos" {
+		t.Fatalf("binding = %+v ok=%v", binding, ok)
+	}
+	if err := applyLegacyBucketBindings(d, "bc-other=Bad_Name", log); err == nil {
+		t.Fatal("invalid binding value must fail")
+	}
+	if _, ok := d.LegacyBucketBindingFor("bc-other"); ok {
+		t.Fatal("failed apply installed a binding")
+	}
+	// The earlier good binding survives a later bad apply untouched.
+	if _, ok := d.LegacyBucketBindingFor("bc-photos.claim"); !ok {
+		t.Fatal("failed apply clobbered an existing binding")
+	}
+}
+
 func testMainFreeAddr(t *testing.T) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -279,4 +346,61 @@ func TestServeWithLeaderElection_StandbyThenLeader(t *testing.T) {
 		testMainPoll(t, "http://"+httpAddr+"/healthz", http.StatusOK, "ok")
 		testMainPoll(t, "http://"+httpAddr+"/metrics", http.StatusOK, "")
 	})
+}
+
+// OnStartedLeading must install the Lease-scoped context on the driver (so
+// cleanups tied to it cancel on Lease loss) and clear it when the leader
+// server exits.
+func TestServeWithLeaderElection_InstallsLeadershipContextOnDriver(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	client := fake.NewSimpleClientset()
+	orig := newKubernetesClient
+	defer func() { newKubernetesClient = orig }()
+	newKubernetesClient = func(string) (kubernetes.Interface, error) { return client, nil }
+
+	cfg := config.Driver{
+		Address:                 "tcp://" + testMainFreeAddr(t),
+		MetricsAddress:          testMainFreeAddr(t),
+		LeaderElectionEnabled:   true,
+		LeaderElectionNamespace: "test-ns",
+		LeaderElectionLeaseName: "cosi-driver-qumulo-leader",
+		LeaderElectionIdentity:  "pod-under-test",
+		LeaseDuration:           2 * time.Second,
+		RenewDeadline:           1 * time.Second,
+		RetryPeriod:             100 * time.Millisecond,
+	}
+	d := driver.New(cfg, nil, log, driver.NewTestMetrics())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serveWithLeaderElection(ctx, cancel, cfg, d, log) }()
+
+	testMainPoll(t, "http://"+cfg.MetricsAddress+"/readyz", http.StatusOK, "ok")
+	deadline := time.Now().Add(5 * time.Second)
+	for d.LeadershipContext().Done() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("leader context was never installed on the driver")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	leaderCtx := d.LeadershipContext()
+	if err := leaderCtx.Err(); err != nil {
+		t.Fatalf("installed leadership context already cancelled: %v", err)
+	}
+	cleanup, cleanupCancel := d.CleanupContext(context.Background())
+	defer cleanupCancel()
+	if deadline, ok := cleanup.Deadline(); !ok {
+		t.Fatal("leadership cleanup has no deadline")
+	} else if remaining := time.Until(deadline); remaining <= 0 || remaining > 5*time.Second {
+		t.Fatalf("leadership cleanup remaining = %s, want within (0, 5s]", remaining)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("serveWithLeaderElection did not return after cancel")
+	}
+	if d.LeadershipContext() != context.Background() {
+		t.Fatal("leadership context was not cleared after the leader server exited")
+	}
 }
