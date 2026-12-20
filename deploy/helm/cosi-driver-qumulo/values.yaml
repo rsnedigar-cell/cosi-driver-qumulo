@@ -6,6 +6,16 @@ cosi:
 
 replicaCount: 1
 
+# The COSI driver is a single writer. The Deployment uses strategy Recreate,
+# and leader election coordinates replicas if replicaCount is raised.
+# Rendering fails when replicaCount > 1 while leaderElection.enabled is false.
+leaderElection:
+  enabled: true
+  # Lease name in coordination.k8s.io.
+  leaseName: qumulo-cosi-driver-leader
+  # Empty uses .Release.Namespace.
+  namespace: ""
+
 image:
   repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
   tag: "0.2.0"
@@ -106,8 +116,23 @@ csi:
   # Both drivers reject a Secret combining both by default; the COSI
   # transition switch qumulo.allowTokenPasswordOverlap has no CSI equivalent.
   existingSecret: ""
+  # Handle-signing key Secret mounted ONLY on the CSI controller Deployment.
+  # Node pods never receive this key and cannot forge/verify-sign handles.
   handleKeySecret: qumulo-csi-handle-key
+  # Optional key ID reported with newly signed handles (QUMULO_CSI_HANDLE_KEY_ID).
+  handleKeyId: ""
+  # Optional previous verification key Secret mounted ONLY on the controller
+  # for dual-key rotation (QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE/_ID).
+  previousHandleKeySecret: ""
+  previousHandleKeyId: ""
+  # Process CA bundle for controller/node TLS. When caFile is set, it must be
+  # mounted from a dedicated CA-only ConfigMap or Secret configured below;
+  # node pods never mount the controller admin credentials Secret.
   caFile: ""
+  # Dedicated CA-only source (key ca.crt). Exactly one is required whenever
+  # csi.caFile is non-empty. Defaults are empty.
+  caConfigMapName: ""
+  caSecretName: ""
   insecureSkipTLSVerify: false
   rbac:
     create: true

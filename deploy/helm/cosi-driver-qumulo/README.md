@@ -31,9 +31,11 @@ helm install qumulo-cosi . \
 REST TLS verification is enabled by default. Include the CA that issued the
 Qumulo certificate as `ca.crt` in the credentials Secret — a mounted
 `ca.crt` is auto-detected for COSI, so no `qumulo.caFile` is needed (set it
-only for a CA mounted outside the Secret); for CSI use
-`--set csi.caFile=/etc/qumulo/ca.crt` (mounted from the CSI Secret), or use
-a publicly trusted certificate. The lab-only escape hatch is
+only for a CA mounted outside the Secret); for CSI set
+`csi.caFile=/etc/qumulo/ca.crt` together with a dedicated CA-only
+`csi.caConfigMapName` or `csi.caSecretName` (key `ca.crt`), or use a publicly
+trusted certificate. CSI node pods never mount the controller credentials
+Secret as a CA source. The lab-only escape hatch is
 `--set qumulo.insecureSkipTLSVerify=true` / `--set csi.insecureSkipTLSVerify=true`
 (driver level only — a BucketClass `insecureSkipTLSVerify` that differs
 from it is rejected); never use it outside a disposable lab.
@@ -93,9 +95,14 @@ configured together; it must not inherit the controller REST role.
 `qumulo.endpoint` is required for COSI and CSI. A BucketClass endpoint must
 match it, or the class may omit `endpoint` to inherit the process setting.
 
-Metrics and health checks are enabled on port `8081` by default. Change them
-together with `--set metrics.port=9090`, or disable the metrics Service and
-HTTP probes with `--set metrics.enabled=false`. For immutable deployments,
+The COSI Deployment uses strategy `Recreate` so rolling updates cannot overlap
+two writers. Leader election is enabled by default (`leaderElection.enabled`,
+`leaderElection.leaseName`, `leaderElection.namespace`) and rendering fails if
+`replicaCount > 1` while leader election is disabled.
+
+Metrics and health checks are enabled on port `8081` by default, with readiness
+at `/readyz`. Change them together with `--set metrics.port=9090`, or disable
+the metrics Service and HTTP probes with `--set metrics.enabled=false`. For immutable deployments,
 set `image.digest=sha256:...`; a digest takes precedence over `image.tag`.
 
 ## NFS and SMB CSI
@@ -143,10 +150,13 @@ short-lived Kubernetes API token. The Qumulo driver, liveness containers, and
 node pods receive no Kubernetes API token. SMB credentials are passed by
 kubelet only for the requested node publish operation.
 
-The handle-key Secret is deliberately separate from both credential Secrets.
-Every CSI controller and node replica must share it because it authenticates
-opaque volume IDs; back it up and restore the same key during disaster
-recovery. Rotating it without a migration would invalidate existing PVs.
+The handle-key Secret is deliberately separate from both credential Secrets
+and is mounted only on the CSI controller Deployment; node pods never receive
+it and cannot sign or forge volume/snapshot handles. Back it up and restore
+the same key during disaster recovery. Optional dual-key rotation uses
+`csi.handleKeyId` (`QUMULO_CSI_HANDLE_KEY_ID`),
+`csi.previousHandleKeySecret` (`QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE`), and
+`csi.previousHandleKeyId` (`QUMULO_CSI_HANDLE_PREVIOUS_KEY_ID`).
 
 The StorageClass trustee `LOCAL/k8s-smb` is a Qumulo REST identity for the
 share ACL; `LOCAL` is not the SMB client login domain. The mount Secret above

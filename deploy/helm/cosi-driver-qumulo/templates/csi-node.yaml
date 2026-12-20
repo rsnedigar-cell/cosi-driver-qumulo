@@ -1,4 +1,12 @@
 {{- if .Values.csi.enabled }}
+{{- if .Values.csi.caFile }}
+{{- if not (or .Values.csi.caConfigMapName .Values.csi.caSecretName) }}
+{{- fail "csi.caFile requires csi.caConfigMapName or csi.caSecretName; CSI node pods never mount the controller credentials Secret" }}
+{{- end }}
+{{- if and .Values.csi.caConfigMapName .Values.csi.caSecretName }}
+{{- fail "set only one of csi.caConfigMapName or csi.caSecretName" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -82,7 +90,6 @@ spec:
             - {{ printf "--base-path=%s" .Values.csi.basePath | quote }}
             - {{ printf "--version-floor=%s" .Values.qumulo.versionFloor | quote }}
             - {{ printf "--kubelet-root=%s" .Values.csi.node.kubeletPath | quote }}
-            - --handle-key-file=/etc/qumulo/handle-key/key
             - {{ printf "--allowed-networks=%s" (required "csi.allowedNetworks must contain at least one restricted client network" (join "," .Values.csi.allowedNetworks)) | quote }}
             {{- with .Values.csi.dataServer }}
             - {{ printf "--data-server=%s" . | quote }}
@@ -132,9 +139,6 @@ spec:
               mountPropagation: Bidirectional
             - name: state
               mountPath: /var/lib/qumulo-csi
-            - name: handle-key
-              mountPath: /etc/qumulo/handle-key
-              readOnly: true
             {{- if .Values.csi.caFile }}
             - name: qumulo-ca
               mountPath: {{ .Values.csi.caFile }}
@@ -158,17 +162,21 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
-        - name: handle-key
-          secret:
-            secretName: {{ .Values.csi.handleKeySecret }}
-            defaultMode: 0400
         {{- if .Values.csi.caFile }}
         - name: qumulo-ca
-          secret:
-            secretName: {{ include "cosi-driver-qumulo.csiCredentialsSecret" . }}
+          {{- if .Values.csi.caConfigMapName }}
+          configMap:
+            name: {{ .Values.csi.caConfigMapName }}
             items:
               - key: ca.crt
                 path: ca.crt
+          {{- else }}
+          secret:
+            secretName: {{ .Values.csi.caSecretName }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+          {{- end }}
         {{- end }}
       {{- with .Values.csi.node.nodeSelector }}
       nodeSelector:

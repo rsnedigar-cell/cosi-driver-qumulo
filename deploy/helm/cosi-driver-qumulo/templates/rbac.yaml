@@ -23,6 +23,8 @@ metadata:
   labels:
     {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
 rules:
+  # Shared by the objectstorage sidecar and the COSI driver's optional
+  # single-writer leader election (QUMULO_LEADER_ELECTION_*).
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]

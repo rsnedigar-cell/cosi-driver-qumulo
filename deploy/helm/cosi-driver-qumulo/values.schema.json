@@ -4,6 +4,7 @@
   "required": [
     "cosi",
     "replicaCount",
+    "leaderElection",
     "image",
     "sidecar",
     "driverName",
@@ -232,7 +233,12 @@
         "controller",
         "node",
         "storageClasses",
-        "snapshots"
+        "snapshots",
+        "caConfigMapName",
+        "caSecretName",
+        "handleKeyId",
+        "previousHandleKeySecret",
+        "previousHandleKeyId"
       ],
       "properties": {
         "enabled": {
@@ -282,14 +288,23 @@
         },
         "snapshots": {
           "type": "object",
-          "required": ["enabled", "image", "restoreTimeout"],
+          "required": [
+            "enabled",
+            "image",
+            "restoreTimeout"
+          ],
           "additionalProperties": false,
           "properties": {
-            "enabled": { "type": "boolean" },
-            "image": { "type": "string", "minLength": 1 },
+            "enabled": {
+              "type": "boolean"
+            },
+            "image": {
+              "type": "string",
+              "minLength": 1
+            },
             "restoreTimeout": {
               "type": "string",
-              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*$"
             }
           }
         },
@@ -348,11 +363,11 @@
             },
             "provisionerTimeout": {
               "type": "string",
-              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*$"
             },
             "snapshotterTimeout": {
               "type": "string",
-              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*$"
             },
             "provisionerImage": {
               "type": "string",
@@ -601,6 +616,21 @@
             }
           },
           "additionalProperties": false
+        },
+        "handleKeyId": {
+          "type": "string"
+        },
+        "previousHandleKeySecret": {
+          "type": "string"
+        },
+        "previousHandleKeyId": {
+          "type": "string"
+        },
+        "caConfigMapName": {
+          "type": "string"
+        },
+        "caSecretName": {
+          "type": "string"
         }
       },
       "additionalProperties": false
@@ -637,6 +667,27 @@
     },
     "imagePullSecrets": {
       "type": "array"
+    },
+    "leaderElection": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "leaseName",
+        "namespace"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "leaseName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "namespace": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     }
   },
   "allOf": [
@@ -722,6 +773,57 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "csi"
+        ],
+        "properties": {
+          "csi": {
+            "required": [
+              "enabled",
+              "caFile"
+            ],
+            "properties": {
+              "enabled": {
+                "const": true
+              },
+              "caFile": {
+                "minLength": 1
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "csi": {
+            "anyOf": [
+              {
+                "required": [
+                  "caConfigMapName"
+                ],
+                "properties": {
+                  "caConfigMapName": {
+                    "minLength": 1
+                  }
+                }
+              },
+              {
+                "required": [
+                  "caSecretName"
+                ],
+                "properties": {
+                  "caSecretName": {
+                    "minLength": 1
+                  }
+                }
+              }
+            ]
           }
         }
       }

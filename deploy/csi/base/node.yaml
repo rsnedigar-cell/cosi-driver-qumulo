@@ -93,7 +93,6 @@ spec:
             - --base-path=$(QUMULO_CSI_BASE_PATH)
             - --version-floor=$(QUMULO_VERSION_FLOOR)
             - --kubelet-root=/var/lib/kubelet
-            - --handle-key-file=/etc/qumulo/handle-key/key
             - --allowed-networks=$(QUMULO_CSI_ALLOWED_NETWORKS)
           env:
             - name: NODE_ID
@@ -139,9 +138,6 @@ spec:
               mountPropagation: Bidirectional
             - name: state
               mountPath: /var/lib/qumulo-csi
-            - name: handle-key
-              mountPath: /etc/qumulo/handle-key
-              readOnly: true
       volumes:
         - name: socket
           hostPath:
@@ -159,8 +155,4 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
-        - name: handle-key
-          secret:
-            secretName: qumulo-csi-handle-key
-            defaultMode: 0400
       terminationGracePeriodSeconds: 30

@@ -1,6 +1,9 @@
 {{- if and .Values.qumulo.allowUnconditionalPolicyWrites (ne (.Values.replicaCount | int) 1) }}
 {{- fail "qumulo.allowUnconditionalPolicyWrites=true performs bucket-policy writes without an ETag and requires exactly one COSI driver replica; set replicaCount=1 (or disable the opt-in)" }}
 {{- end }}
+{{- if and (gt (.Values.replicaCount | int) 1) (not .Values.leaderElection.enabled) }}
+{{- fail "replicaCount > 1 requires leaderElection.enabled=true so multiple COSI writers cannot overlap; enable leader election or set replicaCount=1" }}
+{{- end }}
 {{- if .Values.cosi.enabled }}
 apiVersion: apps/v1
 kind: Deployment
@@ -10,6 +13,8 @@ metadata:
     {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "cosi-driver-qumulo.selectorLabels" . | nindent 6 }}
@@ -92,6 +97,12 @@ spec:
               value: {{ .Values.qumulo.allowUnconditionalPolicyWrites | quote }}
             - name: QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP
               value: {{ .Values.qumulo.allowTokenPasswordOverlap | quote }}
+            - name: QUMULO_LEADER_ELECTION
+              value: {{ .Values.leaderElection.enabled | quote }}
+            - name: QUMULO_LEADER_ELECTION_LEASE_NAME
+              value: {{ .Values.leaderElection.leaseName | quote }}
+            - name: QUMULO_LEADER_ELECTION_NAMESPACE
+              value: {{ default .Release.Namespace .Values.leaderElection.namespace | quote }}
             {{- if .Values.qumulo.credentialsSecretName }}
             - name: QUMULO_CREDENTIALS_SECRET_NAME
               value: {{ .Values.qumulo.credentialsSecretName | quote }}
@@ -113,7 +124,7 @@ spec:
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: metrics
             initialDelaySeconds: 2
             periodSeconds: 10

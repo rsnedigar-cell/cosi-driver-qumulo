@@ -11,6 +11,7 @@ metadata:
   name: qumulo-cosi-driver
   namespace: qumulo-cosi
 rules:
+  # Sidecar leader election and COSI single-writer leader election.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
