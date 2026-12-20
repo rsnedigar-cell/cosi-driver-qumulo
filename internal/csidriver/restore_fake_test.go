@@ -577,3 +577,74 @@ func TestSharedFakeRestartedControllerResumesFailedRestore(t *testing.T) {
 		t.Fatal("a tree delete was submitted")
 	}
 }
+
+type pausedValidationBackend struct {
+	*qumuloBackend
+	reached, resume chan struct{}
+	calls           int
+	failure         error
+}
+
+func (b *pausedValidationBackend) ValidateVolume(ctx context.Context, h volumeHandle) error {
+	b.calls++
+	if b.calls == 2 {
+		close(b.reached)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-b.resume:
+			return b.failure
+		}
+	}
+	return b.qumuloBackend.ValidateVolume(ctx, h)
+}
+
+func TestSnapshotRetrySurvivesCreatorsValidationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure error
+		code    codes.Code
+	}{
+		{"transient", &qumulo.APIError{StatusCode: 503}, codes.Unavailable},
+		{"deletion claim", errSourceDeleting, codes.NotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSharedFake(t)
+			a, b := f.replica(), f.replica()
+			src, err := f.create(a, "pvc-src", "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pause := &pausedValidationBackend{reached: make(chan struct{}), resume: make(chan struct{}), failure: tc.failure}
+			a.connector = wrappingConnector{inner: a.connector, wrap: func(q *qumuloBackend) storageBackend { pause.qumuloBackend = q; return pause }}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			req := &csi.CreateSnapshotRequest{Name: "two-controllers", SourceVolumeId: src.Volume.VolumeId, Secrets: f.secrets}
+			result := make(chan error, 1)
+			go func() { _, err := a.CreateSnapshot(ctx, req); result <- err }()
+			select {
+			case <-pause.reached:
+			case err := <-result:
+				t.Fatalf("creator returned early: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			returned := f.snapshot(b, req.Name, req.SourceVolumeId)
+			close(pause.resume)
+			if err := <-result; status.Code(err) != tc.code {
+				t.Fatalf("creator: %v", err)
+			}
+			if again := f.snapshot(f.replica(), req.Name, req.SourceVolumeId); again != returned {
+				t.Fatal("creator removed a published snapshot")
+			}
+			h, err := decodeSnapshotHandle(returned, f.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := pause.GetSnapshot(ctx, h.SnapshotID)
+			if err != nil || checkSnapshotIdentity(got, h.SnapshotID, h.SourceDirectory, h.NameSuffix) != nil {
+				t.Fatalf("returned snapshot missing or deleting: %v", err)
+			}
+		})
+	}
+}

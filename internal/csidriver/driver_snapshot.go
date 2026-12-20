@@ -302,12 +302,21 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	// A DeleteVolume on another controller may have claimed the volume after
 	// the first validation. Never report a snapshot of a volume being deleted.
 	if err := backend.ValidateVolume(ctx, h); err != nil {
-		if created {
+		// Only an exact deletion tombstone is positive evidence. Even the
+		// POST winner cannot compensate after another controller committed
+		// publication. A timeout, missing object or conflict preserves data.
+		if created && errors.Is(err, errSourceDeleting) {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreCleanupTimeout)
-			if delErr := backend.DeleteSnapshot(cleanupCtx, snap.IDString()); delErr != nil {
-				d.log.Warn("could not remove snapshot of a volume being deleted", "snapshot", snap.IDString(), "err", delErr)
+			defer cancel()
+			id := snap.IDString()
+			if decisionErr := backend.DecideSnapshot(cleanupCtx, h, id, true); decisionErr == nil {
+				current, getErr := backend.GetSnapshot(cleanupCtx, id)
+				if getErr == nil && checkSnapshotIdentity(current, id, h.DirectoryID, suffix) == nil {
+					if delErr := backend.DeleteSnapshot(cleanupCtx, id); delErr != nil {
+						d.log.Warn("could not remove snapshot of a volume being deleted", "snapshot", id, "err", delErr)
+					}
+				}
 			}
-			cancel()
 		}
 		return nil, toGRPCError(err)
 	}
@@ -320,6 +329,9 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	}.encode(d.cfg.HandleKey)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if err := backend.DecideSnapshot(ctx, h, snap.IDString(), false); err != nil {
+		return nil, toGRPCError(err)
 	}
 	return &csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
 		SnapshotId:     encoded,

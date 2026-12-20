@@ -18,6 +18,7 @@ import (
 )
 
 var (
+	errSourceDeleting        = fmt.Errorf("%w: exact volume deletion claim observed", errVolumeNotFound)
 	errVolumeConflict        = errors.New("volume name is already in use with different parameters")
 	errVolumeNotFound        = errors.New("volume no longer exists")
 	errVolumeIdentityChanged = errors.New("volume resource identity changed")
@@ -155,6 +156,8 @@ type storageBackend interface {
 	TreeDelete(context.Context, string) error
 	EnsureSnapshotFeature(context.Context) error
 	CreateSnapshot(context.Context, string, string) (*qumulo.Snapshot, error)
+	// DecideSnapshot arbitrates publication against compensating deletion.
+	DecideSnapshot(ctx context.Context, h volumeHandle, snapshotID string, discard bool) error
 	// ListSnapshots lists snapshots of one source directory, or of every
 	// source when the ID is empty. An error never means "no snapshots".
 	ListSnapshots(context.Context, string) ([]qumulo.Snapshot, error)
@@ -551,7 +554,7 @@ func (b *qumuloBackend) readVolumeClaim(ctx context.Context, h volumeHandle) (st
 		return "", fmt.Errorf("%w: unsupported volume protocol", errVolumeNotFound)
 	}
 	if description == volumeDeletionDescription(h) {
-		return "", fmt.Errorf("%w: %s deletion is in progress", errVolumeNotFound, protocolResourceName(h.Protocol))
+		return "", errSourceDeleting
 	}
 	return description, nil
 }

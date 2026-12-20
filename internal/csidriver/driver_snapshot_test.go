@@ -309,7 +309,7 @@ type postCreateDeletionBackend struct {
 func (b *postCreateDeletionBackend) ValidateVolume(ctx context.Context, h volumeHandle) error {
 	b.validations++
 	if b.validations > 1 {
-		return fmt.Errorf("%w: NFS export deletion is in progress", errVolumeNotFound)
+		return errSourceDeleting
 	}
 	return b.fakeBackend.ValidateVolume(ctx, h)
 }
@@ -846,4 +846,17 @@ func TestListSnapshotsIsNotServed(t *testing.T) {
 			t.Fatalf("ListSnapshots(%v): %v", req, err)
 		}
 	}
+}
+
+func (f *fakeBackend) DecideSnapshot(_ context.Context, _ volumeHandle, id string, discard bool) error {
+	f.restoreMu.Lock()
+	defer f.restoreMu.Unlock()
+	if f.snapshotDecisions == nil {
+		f.snapshotDecisions = make(map[string]bool)
+	}
+	if previous, ok := f.snapshotDecisions[id]; ok && (previous || discard) {
+		return errSnapshotIdentity
+	}
+	f.snapshotDecisions[id] = discard
+	return nil
 }

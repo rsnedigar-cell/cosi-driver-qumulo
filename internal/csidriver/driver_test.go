@@ -59,11 +59,12 @@ type fakeBackend struct {
 	spec           string
 	claimedID      string
 
-	snapshots       []*qumulo.Snapshot
-	snapshotSeq     int
-	snapshotFeature error
-	snapshotListErr error
-	snapshotUsage   int64
+	snapshots         []*qumulo.Snapshot
+	snapshotSeq       int
+	snapshotDecisions map[string]bool
+	snapshotFeature   error
+	snapshotListErr   error
+	snapshotUsage     int64
 	// snapshotSpecials is reported as total_symlinks by SnapshotAggregates.
 	snapshotSpecials int64
 	// deleteSnapshotLeavesInDelete simulates Core accepting a deletion (202)
