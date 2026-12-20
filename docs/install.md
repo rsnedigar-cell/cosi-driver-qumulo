@@ -462,9 +462,12 @@ For a confirmed abandoned create, unregister only that bucket, preserve any
 nonempty directory and retry with a clean path. Never fabricate receipts.
 Use the same checks for an unverified same-name local user. Previously
 issued account IDs containing an auth ID remain usable for revoke.
-Legacy revoke without an auth ID requires an authenticated grant record
-matching the bucket, current identity and key prefix. Older accounts
-without that evidence need operator review.
+Legacy revoke without an auth ID uses the authenticated grant record
+when one exists: it must match the current identity and key prefix, and a
+mismatch fails closed. A 0.1.0-era account has no grant record and no
+creation receipt; its revoke converges with the name-scoped cleanup 0.1.0
+performed. An account that has a creation receipt but no readable grant
+record fails closed and needs operator review.
 
 ### Recovering a purge
 

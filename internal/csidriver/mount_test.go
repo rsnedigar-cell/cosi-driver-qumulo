@@ -337,3 +337,27 @@ func TestRequestedMountOptionSMBNoServerIno(t *testing.T) {
 		})
 	}
 }
+
+func TestNConnectAndMFSymlinksMountOptions(t *testing.T) {
+	cases := []struct {
+		proto   protocol
+		flag    string
+		allowed bool
+	}{
+		{protocolNFS, "nconnect=1", true}, {protocolNFS, "nconnect=8", true}, {protocolNFS, "nconnect=16", true},
+		{protocolNFS, "nconnect=0", false}, {protocolNFS, "nconnect=-1", false}, {protocolNFS, "nconnect=17", false},
+		{protocolNFS, "nconnect=abc", false}, {protocolNFS, "nconnect=", false}, {protocolNFS, "nconnect", false},
+		{protocolNFS, "nconnect=01", false}, {protocolNFS, "nconnect=1.5", false}, {protocolNFS, "nconnect=+2", false},
+		{protocolSMB, "nconnect=4", false},
+		{protocolSMB, "mfsymlinks", true}, {protocolSMB, "mfsymlinks=true", false},
+		{protocolNFS, "mfsymlinks", false},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.proto)+"/"+tc.flag, func(t *testing.T) {
+			err := validateProtocolMountFlags(tc.proto, []string{tc.flag})
+			if (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%t err=%v", tc.allowed, err)
+			}
+		})
+	}
+}

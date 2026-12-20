@@ -82,7 +82,8 @@ func sanitizedMountFlags(flags []string) ([]string, error) {
 // validateAllowedMountOption is a deliberately closed set of helper options.
 // Protocol-specific checks below narrow this union before a mount is attempted.
 func validateAllowedMountOption(key, value string, hasValue bool) error {
-	flags := map[string]bool{"noexec": true, "exec": true, "noatime": true, "atime": true, "nodiratime": true, "sync": true, "async": true, "nodev": true, "nosuid": true, "hard": true, "noserverino": true}
+	// mfsymlinks is an SMB/CIFS boolean flag (protocol check below).
+	flags := map[string]bool{"mfsymlinks": true, "noexec": true, "exec": true, "noatime": true, "atime": true, "nodiratime": true, "sync": true, "async": true, "nodev": true, "nosuid": true, "hard": true, "noserverino": true}
 	if flags[key] && !hasValue {
 		return nil
 	}
@@ -96,6 +97,14 @@ func validateAllowedMountOption(key, value string, hasValue bool) error {
 	case "file_mode", "dir_mode":
 		if hasValue && len(value) == 4 && value[0] == '0' {
 			if _, err := strconv.ParseUint(value, 8, 12); err == nil {
+				return nil
+			}
+		}
+	case "nconnect":
+		// Linux NFS accepts nconnect=1..16 only. Require plain decimal
+		// digits so signs, spaces and exponents are rejected.
+		if hasValue && value != "" && len(value) <= 2 && (len(value) == 1 || value[0] != '0') && strings.Trim(value, "0123456789") == "" {
+			if n, err := strconv.Atoi(value); err == nil && n >= 1 && n <= 16 {
 				return nil
 			}
 		}
@@ -119,11 +128,11 @@ func validateProtocolMountFlags(proto protocol, flags []string) error {
 	for _, option := range clean {
 		key, _ := mountOptionKey(option)
 		switch key {
-		case "lookupcache", "hard":
+		case "lookupcache", "hard", "nconnect":
 			if proto != protocolNFS {
 				return fmt.Errorf("mount option %q requires NFS", key)
 			}
-		case "cache", "uid", "gid", "file_mode", "dir_mode", "noserverino":
+		case "cache", "uid", "gid", "file_mode", "dir_mode", "noserverino", "mfsymlinks":
 			if proto != protocolSMB {
 				return fmt.Errorf("mount option %q requires SMB", key)
 			}

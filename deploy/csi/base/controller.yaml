@@ -162,11 +162,13 @@ spec:
             - configMapRef:
                 name: qumulo-csi-config
           env:
-            # Mounted ca.crt from qumulo-csi-creds (production form in
-            # docs/csi.md). QUMULO_INSECURE_SKIP_TLS_VERIFY stays "false"
-            # in configmap.yaml; "true" is for disposable labs only.
-            - name: QUMULO_CA_FILE
-              value: "/etc/qumulo/credentials/ca.crt"
+            # A mounted ca.crt in qumulo-csi-creds is auto-detected; do NOT
+            # hard-code QUMULO_CA_FILE here (a token-only Secret without
+            # ca.crt, or QUMULO_INSECURE_SKIP_TLS_VERIFY=true in a lab, must
+            # still work; see docs/csi.md). Add QUMULO_CA_FILE only when the
+            # CA bundle lives outside the credentials Secret.
+            # QUMULO_INSECURE_SKIP_TLS_VERIFY stays "false" in
+            # configmap.yaml; "true" is for disposable labs only.
           livenessProbe:
             exec:
               command:

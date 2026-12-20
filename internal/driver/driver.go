@@ -1128,7 +1128,23 @@ func (d *Driver) revokeLegacy(ctx context.Context, conn *qumulo.Connection, buck
 			if err != nil {
 				return nil, toStatus(err)
 			}
-			if saved == nil || saved.Owner.AuthID != user.ID || naming.AccessKeyPrefix(saved.AccessKeyID) != aid.AccessKeyPfx {
+			if saved == nil {
+				// Accounts granted by 0.1.0 predate grant records and
+				// creation receipts. Every account this driver creates
+				// gets a receipt directory named by its auth ID before
+				// it is used, so a current identity without either
+				// record is a genuine 0.1.0-era account and converges
+				// with the name-scoped cleanup 0.1.0 performed. A
+				// receipt without a readable record means a newer
+				// grant whose delivery cannot be verified: fail closed.
+				proof, perr := receiptID(ctx, conn, d.grantDir(aid.Username, user.ID))
+				if perr != nil {
+					return nil, toStatus(perr)
+				}
+				if proof != "" {
+					return nil, status.Error(codes.FailedPrecondition, "cannot verify legacy account against a grant record")
+				}
+			} else if saved.Owner.AuthID != user.ID || naming.AccessKeyPrefix(saved.AccessKeyID) != aid.AccessKeyPfx {
 				return nil, status.Error(codes.FailedPrecondition, "cannot verify legacy account against a grant record")
 			}
 		}
