@@ -1,4 +1,7 @@
 {{- if .Values.cosi.enabled }}
+{{- if and .Values.leaderElection.namespace (ne .Values.leaderElection.namespace .Release.Namespace) }}
+{{- fail (printf "leaderElection.namespace %q must be empty or equal .Release.Namespace %q: the COSI v0.2.2 sidecar always elects its Lease in the pod namespace and the driver shares that same Lease; a cross-namespace Lease would create two independent elections" .Values.leaderElection.namespace .Release.Namespace) }}
+{{- end }}
 {{- if .Values.serviceAccount.create }}
 apiVersion: v1
 kind: ServiceAccount
@@ -20,6 +23,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "cosi-driver-qumulo.fullname" . }}
+  namespace: {{ default .Release.Namespace .Values.leaderElection.namespace }}
   labels:
     {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
 rules:
@@ -33,6 +37,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "cosi-driver-qumulo.fullname" . }}
+  namespace: {{ default .Release.Namespace .Values.leaderElection.namespace }}
   labels:
     {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
 roleRef:

@@ -204,6 +204,10 @@ spec:
               value: {{ .Values.csi.insecureSkipTLSVerify | quote }}
             - name: QUMULO_CSI_HANDLE_KEY_ID
               value: {{ .Values.csi.handleKeyId | quote }}
+            # Controller HTTP metrics/readiness listener. Bind non-loopback so
+            # kubelet's httpGet /readyz readinessProbe can reach it.
+            - name: QUMULO_CSI_METRICS_ADDRESS
+              value: {{ printf ":%v" .Values.csi.controller.metricsPort | quote }}
             {{- if .Values.csi.previousHandleKeySecret }}
             - name: QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE
               value: /etc/qumulo/handle-key-previous/key
@@ -224,6 +228,10 @@ spec:
             - name: QUMULO_CSI_RESTORE_TIMEOUT
               value: {{ .Values.csi.snapshots.restoreTimeout | quote }}
             {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.csi.controller.metricsPort }}
+              protocol: TCP
           livenessProbe:
             exec:
               command:
@@ -239,15 +247,9 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 5
           readinessProbe:
-            exec:
-              command:
-                - wget
-                - -q
-                - -T
-                - "3"
-                - -O
-                - /dev/null
-                - http://127.0.0.1:9808/healthz
+            httpGet:
+              path: /readyz
+              port: {{ .Values.csi.controller.metricsPort }}
             initialDelaySeconds: 3
             periodSeconds: 10
             timeoutSeconds: 3

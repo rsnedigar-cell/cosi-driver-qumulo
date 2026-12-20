@@ -1,10 +1,13 @@
 {{- if and .Values.qumulo.allowUnconditionalPolicyWrites (ne (.Values.replicaCount | int) 1) }}
 {{- fail "qumulo.allowUnconditionalPolicyWrites=true performs bucket-policy writes without an ETag and requires exactly one COSI driver replica; set replicaCount=1 (or disable the opt-in)" }}
 {{- end }}
-{{- if and (gt (.Values.replicaCount | int) 1) (not .Values.leaderElection.enabled) }}
-{{- fail "replicaCount > 1 requires leaderElection.enabled=true so multiple COSI writers cannot overlap; enable leader election or set replicaCount=1" }}
-{{- end }}
 {{- if .Values.cosi.enabled }}
+{{- if ne (.Values.replicaCount | int) 1 }}
+{{- fail "the COSI Deployment must run exactly one replica with strategy Recreate: the v0.2.2 objectstorage-sidecar unconditionally elects its own Lease and the driver shares that single Lease; set replicaCount=1" }}
+{{- end }}
+{{- if and .Values.leaderElection.enabled (ne .Values.leaderElection.leaseName (include "cosi-driver-qumulo.sidecarLeaseName" .)) }}
+{{- fail (printf "leaderElection.leaseName %q must match the v0.2.2 sidecar Lease %q (derived from driverName) so the sidecar and driver share one Lease instead of two independent Leases" .Values.leaderElection.leaseName (include "cosi-driver-qumulo.sidecarLeaseName" .)) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -24,6 +27,10 @@ spec:
         {{- include "cosi-driver-qumulo.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "cosi-driver-qumulo.serviceAccountName" . }}
+      # Both containers need an explicitly projected API token: the sidecar
+      # always elects its fixed single Lease, and the driver shares that Lease
+      # when leaderElection.enabled=true (mounting kube-api-access into the
+      # driver below). Automatic token automount stays disabled.
       automountServiceAccountToken: false
       securityContext:
         fsGroup: 65532
@@ -73,6 +80,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Holder identity shared with the sidecar (os.Hostname = pod name)
+            # so both electors participate in the same single Lease.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: QUMULO_ENDPOINT
               value: {{ .Values.qumulo.endpoint | quote }}
             - name: QUMULO_REST_PORT
@@ -137,6 +150,13 @@ spec:
             - name: credentials
               mountPath: /etc/qumulo/credentials
               readOnly: true
+            {{- if .Values.leaderElection.enabled }}
+            # Required for the driver's shared Lease election (the pod disables
+            # automatic service-account token mounts).
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

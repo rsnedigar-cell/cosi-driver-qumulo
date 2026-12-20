@@ -107,6 +107,10 @@ spec:
               value: {{ .Values.csi.caFile | quote }}
             - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
               value: {{ .Values.csi.insecureSkipTLSVerify | quote }}
+            {{- if .Values.csi.handleVerifyPubKeySecret }}
+            - name: QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE
+              value: /etc/qumulo/handle-verify-pubkey/pubkey
+            {{- end }}
           livenessProbe:
             httpGet:
               host: 127.0.0.1
@@ -145,6 +149,11 @@ spec:
               subPath: ca.crt
               readOnly: true
             {{- end }}
+            {{- if .Values.csi.handleVerifyPubKeySecret }}
+            - name: handle-verify-pubkey
+              mountPath: /etc/qumulo/handle-verify-pubkey
+              readOnly: true
+            {{- end }}
       volumes:
         - name: socket
           hostPath:
@@ -177,6 +186,15 @@ spec:
               - key: ca.crt
                 path: ca.crt
           {{- end }}
+        {{- end }}
+        {{- if .Values.csi.handleVerifyPubKeySecret }}
+        - name: handle-verify-pubkey
+          secret:
+            secretName: {{ .Values.csi.handleVerifyPubKeySecret }}
+            defaultMode: 0440
+            items:
+              - key: pubkey
+                path: pubkey
         {{- end }}
       {{- with .Values.csi.node.nodeSelector }}
       nodeSelector:

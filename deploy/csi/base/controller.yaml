@@ -145,7 +145,7 @@ spec:
             - name: socket
               mountPath: /csi
         - name: qumulo-csi-controller
-          image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0-csi
+          image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-dev-csi
           imagePullPolicy: IfNotPresent
           command: ["/qumulo-csi-driver"]
           args:
@@ -169,6 +169,14 @@ spec:
             # CA bundle lives outside the credentials Secret.
             # QUMULO_INSECURE_SKIP_TLS_VERIFY stays "false" in
             # configmap.yaml; "true" is for disposable labs only.
+            # Controller HTTP metrics/readiness listener. Bind non-loopback
+            # so kubelet's httpGet /readyz readinessProbe can reach it.
+            - name: QUMULO_CSI_METRICS_ADDRESS
+              value: ":9091"
+          ports:
+            - name: metrics
+              containerPort: 9091
+              protocol: TCP
           livenessProbe:
             exec:
               command:
@@ -184,15 +192,9 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 5
           readinessProbe:
-            exec:
-              command:
-                - wget
-                - -q
-                - -T
-                - "3"
-                - -O
-                - /dev/null
-                - http://127.0.0.1:9808/healthz
+            httpGet:
+              path: /readyz
+              port: 9091
             initialDelaySeconds: 3
             periodSeconds: 10
             timeoutSeconds: 3

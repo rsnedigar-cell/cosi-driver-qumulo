@@ -121,3 +121,15 @@ does not apply to digest references). */ -}}
 {{- printf "%s:%s-csi" .Values.image.repository .Values.image.tag -}}
 {{- end -}}
 {{- end -}}
+
+{{- /* v0.2.2 objectstorage-sidecar elects a Lease named
+sanitize(driverName + "/cosi") in the pod namespace. Mirror that sanitize()
+so the driver can share the same single Lease. */ -}}
+{{- define "cosi-driver-qumulo.sidecarLeaseName" -}}
+{{- $raw := printf "%s/cosi" .Values.driverName -}}
+{{- $san := regexReplaceAll "[^a-zA-Z0-9-]" $raw "-" | lower -}}
+{{- if hasSuffix "-" $san -}}
+{{- $san = printf "%sX" $san -}}
+{{- end -}}
+{{- $san -}}
+{{- end -}}

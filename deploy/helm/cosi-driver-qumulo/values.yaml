@@ -6,19 +6,31 @@ cosi:
 
 replicaCount: 1
 
-# The COSI driver is a single writer. The Deployment uses strategy Recreate,
-# and leader election coordinates replicas if replicaCount is raised.
-# Rendering fails when replicaCount > 1 while leaderElection.enabled is false.
+# The COSI driver is a single writer. The Deployment always uses strategy
+# Recreate, runs exactly one replica (rendering fails otherwise), and sits in
+# the same pod as the v0.2.2 objectstorage sidecar. That sidecar has no flag to
+# disable its built-in Lease election, so the driver is aligned to the SAME
+# single Lease (leaderElection.leaseName) and pod identity (POD_NAME) instead
+# of running a second independent Lease that could elect a different pod.
+# leaderElection.enabled remains configurable; when false only the sidecar's
+# Lease coordinates writers, and the driver container does not mount an API
+# token.
 leaderElection:
   enabled: true
-  # Lease name in coordination.k8s.io.
-  leaseName: qumulo-cosi-driver-leader
-  # Empty uses .Release.Namespace.
+  # Must match the v0.2.2 sidecar's fixed Lease name:
+  # sanitize(driverName + "/cosi") in the pod namespace. For the default
+  # driverName s3.qumulo.com this is s3-qumulo-com-cosi. Rendering fails on a
+  # mismatch while leaderElection.enabled is true so two independent Leases
+  # can never be elected.
+  leaseName: s3-qumulo-com-cosi
+  # Empty uses .Release.Namespace. A different namespace fails rendering
+  # because the sidecar always elects its Lease in the pod namespace and the
+  # driver must share that same Lease.
   namespace: ""
 
 image:
   repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
-  tag: "0.2.0"
+  tag: "1.0.0-dev"
   # When set, the immutable digest takes precedence over tag.
   digest: ""
   pullPolicy: IfNotPresent
@@ -27,8 +39,10 @@ image:
 imagePullSecrets: []
 
 sidecar:
-  # v0.2.2 is the last v1alpha1 sidecar. Its controller always uses a
-  # namespace-scoped Lease, so replicaCount may be increased for HA.
+  # v0.2.2 is the last v1alpha1 sidecar. Its controller unconditionally
+  # elects a namespace-scoped Lease named after the driver (there is no
+  # --leader-election flag), so COSI stays at one Recreate replica and the
+  # driver shares that single Lease rather than adding a second election.
   image: registry.k8s.io/sig-storage/objectstorage-sidecar:v0.2.2@sha256:c7166a73a303c43c8c1dca3e81aacf2fa85e98b46bcab0b64249cde19fa67979
   resources:
     requests:
@@ -76,11 +90,13 @@ qumulo:
   allowTokenPasswordOverlap: false
   # Optional driver-level credentials Secret read by EVERY COSI RPC,
   # including IDs-only revoke/delete (QUMULO_CREDENTIALS_SECRET_NAME /
-  # _NAMESPACE). Empty uses the mounted existingSecret below. Requires a
-  # custom deployment that mounts a ServiceAccount token into the driver
-  # container (the stock chart deliberately does not); a BucketClass may
-  # only repeat this same reference. No CSI equivalent exists: the CSI
-  # controller always reads its mounted csi.existingSecret.
+  # _NAMESPACE). Empty uses the mounted existingSecret below. The stock
+  # chart mounts the projected ServiceAccount token into the driver
+  # container whenever leaderElection.enabled=true (the default); with
+  # leaderElection disabled a custom deployment must supply a token or
+  # kubeconfig. A BucketClass may only repeat this same reference. No CSI
+  # equivalent exists: the CSI controller always reads its mounted
+  # csi.existingSecret.
   credentialsSecretName: ""
   credentialsSecretNamespace: ""
   # Create this Secret before installing. The chart does not mint credentials.
@@ -117,8 +133,14 @@ csi:
   # transition switch qumulo.allowTokenPasswordOverlap has no CSI equivalent.
   existingSecret: ""
   # Handle-signing key Secret mounted ONLY on the CSI controller Deployment.
-  # Node pods never receive this key and cannot forge/verify-sign handles.
+  # Node pods never receive this key and cannot forge or sign handles.
   handleKeySecret: qumulo-csi-handle-key
+  # Optional public-key Secret mounted ONLY on CSI node pods so nodes can
+  # verify controller-signed handles without holding the signing key
+  # (QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE=/etc/qumulo/handle-verify-pubkey/pubkey).
+  # The Secret must contain the key `pubkey`. Empty disables node-side public
+  # key verification.
+  handleVerifyPubKeySecret: ""
   # Optional key ID reported with newly signed handles (QUMULO_CSI_HANDLE_KEY_ID).
   handleKeyId: ""
   # Optional previous verification key Secret mounted ONLY on the controller
@@ -164,6 +186,10 @@ csi:
     # only how long one CreateVolume RPC waits before the provisioner
     # retries and joins. Same 120s default as the Kustomize base/overlay.
     provisionerTimeout: "120s"
+    # CSI controller HTTP metrics/readiness listener (QUMULO_CSI_METRICS_ADDRESS
+    # bound on this port). The controller readinessProbe uses httpGet /readyz
+    # on this port; liveness stays on the csi-livenessprobe sidecar /healthz.
+    metricsPort: 9091
     # Snapshotter RPC timeout (--timeout on csi-snapshotter); bounds
     # snapshot create/delete RPCs (ListSnapshots is not advertised).
     # Restore copies run under

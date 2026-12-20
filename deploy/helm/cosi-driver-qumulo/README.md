@@ -1,8 +1,10 @@
 # Helm chart: cosi-driver-qumulo
 
 Installs the Qumulo COSI driver (`s3.qumulo.com`) and the official COSI
-v1alpha1 sidecar. The sidecar uses a Kubernetes Lease automatically, so
-`replicaCount` can be increased for active/passive high availability.
+v1alpha1 sidecar. The v0.2.2 sidecar always elects its own Kubernetes Lease
+and has no flag to disable it, so COSI runs as one `Recreate` replica and the
+driver shares that same single Lease (never two independent Leases). The
+Deployment render fails if `replicaCount` is not 1.
 
 This chart does **not** install the COSI CRDs or controller, and it does **not**
 create the Qumulo credentials Secret.
@@ -24,7 +26,7 @@ kubectl create secret generic qumulo-cosi-creds \
 helm install qumulo-cosi . \
   --namespace qumulo-cosi \
   --set image.repository=ACCOUNT.dkr.ecr.REGION.amazonaws.com/cosi-driver-qumulo \
-  --set image.tag=0.2.0 \
+  --set image.tag=1.0.0-dev \
   --set qumulo.endpoint=qumulo.example.internal
 ```
 
@@ -51,9 +53,11 @@ Other COSI driver options include `qumulo.allowUnconditionalPolicyWrites`
 `qumulo.allowTokenPasswordOverlap` (transition-only tolerance for a
 token+password Secret — both drivers reject that combination by default),
 and `qumulo.credentialsSecretName`/`qumulo.credentialsSecretNamespace`
-(driver-level credentials Secret for every RPC; requires a custom
-deployment mounting a ServiceAccount token into the driver container). CSI
-has no equivalents for these three.
+(driver-level credentials Secret for every RPC; the stock chart mounts the
+projected ServiceAccount token into the driver container whenever
+`leaderElection.enabled=true`, while disabling leader election requires a
+custom deployment to supply a token or kubeconfig). CSI has no equivalents
+for these three.
 
 CSI uses its own credentials Secret (`qumulo-csi-creds` by default, override
 with `csi.existingSecret`), separate from the COSI Secret. Set
@@ -95,10 +99,16 @@ configured together; it must not inherit the controller REST role.
 `qumulo.endpoint` is required for COSI and CSI. A BucketClass endpoint must
 match it, or the class may omit `endpoint` to inherit the process setting.
 
-The COSI Deployment uses strategy `Recreate` so rolling updates cannot overlap
-two writers. Leader election is enabled by default (`leaderElection.enabled`,
-`leaderElection.leaseName`, `leaderElection.namespace`) and rendering fails if
-`replicaCount > 1` while leader election is disabled.
+The COSI Deployment uses strategy `Recreate` and exactly one replica so rolling
+updates cannot overlap two writers. Because the v0.2.2 sidecar always elects a
+fixed Lease named from the driver (`s3-qumulo-com-cosi` by default), the driver
+shares that same Lease name and pod identity when `leaderElection.enabled=true`
+(the default); no second independent Lease is created. Rendering fails if
+`leaderElection.leaseName` does not match the sidecar Lease, if
+`leaderElection.namespace` differs from the release namespace, or if
+`replicaCount` is not 1. When leader election is enabled the driver container
+receives the explicitly projected service-account token volume (automatic
+service-account token mounts remain disabled).
 
 Metrics and health checks are enabled on port `8081` by default, with readiness
 at `/readyz`. Change them together with `--set metrics.port=9090`, or disable
@@ -126,7 +136,7 @@ openssl rand -base64 32 | kubectl create secret generic qumulo-csi-handle-key \
 helm upgrade --install qumulo-cosi . \
   --namespace qumulo-cosi \
   --set image.repository=ACCOUNT.dkr.ecr.REGION.amazonaws.com/cosi-driver-qumulo \
-  --set image.tag=0.2.0 \
+  --set image.tag=1.0.0-dev \
   --set csi.enabled=true \
   --set qumulo.endpoint=qumulo.example.com \
   --set csi.dataServer=qumulo-data.example.com \
@@ -152,11 +162,18 @@ kubelet only for the requested node publish operation.
 
 The handle-key Secret is deliberately separate from both credential Secrets
 and is mounted only on the CSI controller Deployment; node pods never receive
-it and cannot sign or forge volume/snapshot handles. Back it up and restore
-the same key during disaster recovery. Optional dual-key rotation uses
-`csi.handleKeyId` (`QUMULO_CSI_HANDLE_KEY_ID`),
+the signing key and cannot sign or forge volume/snapshot handles. Back it up
+and restore the same key during disaster recovery. Optional dual-key rotation
+uses `csi.handleKeyId` (`QUMULO_CSI_HANDLE_KEY_ID`),
 `csi.previousHandleKeySecret` (`QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE`), and
-`csi.previousHandleKeyId` (`QUMULO_CSI_HANDLE_PREVIOUS_KEY_ID`).
+`csi.previousHandleKeyId` (`QUMULO_CSI_HANDLE_PREVIOUS_KEY_ID`). Set
+`csi.handleVerifyPubKeySecret` to mount an optional public-key Secret (key
+`pubkey`) only on CSI node pods and expose it as
+`QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE=/etc/qumulo/handle-verify-pubkey/pubkey`
+so nodes can verify controller-signed handles without signing capability.
+The CSI controller HTTP listener serves `/readyz` on
+`csi.controller.metricsPort` (default `9091`); its readinessProbe uses that
+endpoint while liveness remains the `csi-livenessprobe` sidecar `/healthz`.
 
 The StorageClass trustee `LOCAL/k8s-smb` is a Qumulo REST identity for the
 share ACL; `LOCAL` is not the SMB client login domain. The mount Secret above
