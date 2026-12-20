@@ -140,7 +140,7 @@ csi:
   # (QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE=/etc/qumulo/handle-verify-pubkey/pubkey).
   # The Secret must contain the key `pubkey`. Empty disables node-side public
   # key verification.
-  handleVerifyPubKeySecret: ""
+  handleVerifyPubKeySecret: "qumulo-csi-handle-verify-pubkey"
   # Optional key ID reported with newly signed handles (QUMULO_CSI_HANDLE_KEY_ID).
   handleKeyId: ""
   # Optional previous verification key Secret mounted ONLY on the controller

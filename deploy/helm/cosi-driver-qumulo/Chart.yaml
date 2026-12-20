@@ -2,7 +2,7 @@ apiVersion: v2
 name: cosi-driver-qumulo
 description: Kubernetes COSI and NFS/SMB CSI drivers for Qumulo
 type: application
-version: 0.2.0
+version: 1.0.0-dev
 appVersion: "1.0.0-dev"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/rsnedigar-cell/cosi-driver-qumulo

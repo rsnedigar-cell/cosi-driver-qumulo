@@ -871,7 +871,7 @@ func decodeNodeVolumeHandle(volumeID string, volumeContext map[string]string, cf
 	if err == nil {
 		return h, nil
 	}
-	if cfg.Mode != "node" || !cfg.AllowUnverifiedNodeHandles {
+	if cfg.Mode != "node" || !cfg.AllowUnverifiedNodeHandles || len(cfg.HandleKey) > 0 || len(cfg.HandleVerifyPubKey) > 0 {
 		return volumeHandle{}, err
 	}
 	if strings.HasPrefix(volumeID, volumeHandlePrefix) {

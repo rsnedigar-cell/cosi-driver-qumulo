@@ -536,7 +536,10 @@ func (d *Driver) ControllerGetCapabilities(context.Context, *csi.ControllerGetCa
 	// signed handle) cannot be reconstructed from Core state, so a listing
 	// could not populate the required source_volume_id of every entry.
 	if d.cfg.SnapshotsEnabled {
-		caps = append(caps, controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT))
+		caps = append(caps,
+			controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT),
+			controllerCapability(csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS),
+		)
 	}
 	return &csi.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
 }

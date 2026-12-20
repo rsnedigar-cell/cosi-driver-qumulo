@@ -798,7 +798,11 @@ func configuredRESTPort(endpoint, fallback string) (string, error) {
 		scheme = raw[:i+3]
 		hostPart = raw[i+3:]
 	}
-	raw = scheme + bracketBareIPv6Host(hostPart)
+	trimmedHost, hasSlash := strings.CutSuffix(hostPart, "/")
+	raw = scheme + bracketBareIPv6Host(trimmedHost)
+	if hasSlash {
+		raw += "/"
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" {
 		return "", fmt.Errorf("invalid Qumulo endpoint %q", endpoint)

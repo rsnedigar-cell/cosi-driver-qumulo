@@ -116,8 +116,8 @@ func TestSnapshotCapabilitiesAreGatedConsistently(t *testing.T) {
 			// ListSnapshots is implemented with durable publication records,
 			// but driver.go still owns capability advertisement and does not
 			// advertise LIST_SNAPSHOTS yet.
-			if hasControllerCapability(resp, csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS) {
-				t.Fatal("LIST_SNAPSHOTS advertised")
+			if hasControllerCapability(resp, csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS) != enabled {
+				t.Fatalf("LIST_SNAPSHOTS advertised=%v with snapshots enabled=%v", !enabled, enabled)
 			}
 			for _, kind := range []csi.ControllerServiceCapability_RPC_Type{
 				csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
