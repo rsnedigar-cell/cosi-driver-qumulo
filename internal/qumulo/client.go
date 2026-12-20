@@ -389,6 +389,9 @@ func nextPageAfter(next *string, seen map[string]struct{}) (after string, hasNex
 		return "", false, nil
 	}
 	nextURI := strings.TrimSpace(*next)
+	if nextURI == "" {
+		return "", false, nil
+	}
 	u, err := url.Parse(nextURI)
 	if err != nil {
 		return "", false, fmt.Errorf("parse paging.next URI %q: %w", nextURI, err)
