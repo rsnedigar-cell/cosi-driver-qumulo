@@ -511,14 +511,19 @@ func TestRestoreTreeResumesIntoOwnedStagingWithoutDeleting(t *testing.T) {
 	// A previous attempt also left a destination file larger than the source.
 	m.dst[m.dstPaths["/vols/r/a.txt"]].size = 9999
 	fail = false
-	if err := restoreSnapshotTree(context.Background(), m, testRestoreRequest(), smallLimits()); err != nil {
-		t.Fatalf("resume: %v", err)
+	if err := restoreSnapshotTree(context.Background(), m, testRestoreRequest(), smallLimits()); !errors.Is(err, errRestoreIncomplete) {
+		t.Fatalf("reused interrupted attempt: %v", err)
 	}
-	if got := m.dst[m.dstPaths["/vols/r/a.txt"]].size; got != 10 {
-		t.Fatalf("resumed file has %d bytes, want 10", got)
+	if got := m.dst[m.dstPaths["/vols/r/a.txt"]].size; got != 9999 || indexOf(m.events, "truncate:/vols/r/a.txt") >= 0 {
+		t.Fatalf("prior attempt changed: %d", got)
 	}
-	if indexOf(m.events, "truncate:/vols/r/a.txt") < 0 {
-		t.Fatal("oversized resumed file was not truncated")
+	fresh := newMemRestoreFS("/vols/r")
+	buildSampleTree(fresh)
+	if err := restoreSnapshotTree(context.Background(), fresh, testRestoreRequest(), smallLimits()); err != nil {
+		t.Fatalf("resume in fresh attempt: %v", err)
+	}
+	if got := fresh.dst[fresh.dstPaths["/vols/r/a.txt"]].size; got != 10 {
+		t.Fatalf("restored file has %d bytes, want 10", got)
 	}
 	for _, e := range m.events {
 		if strings.HasPrefix(e, "delete") {

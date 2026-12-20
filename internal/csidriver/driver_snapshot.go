@@ -106,11 +106,34 @@ func (d *Driver) restoreIntoClaim(ctx context.Context, backend storageBackend, h
 	if opts.QuotaEnabled {
 		limit = capacity
 	}
+	// Every acquisition allocates fresh identities. Even a request Core
+	// accepted before a lease expired can only touch that attempt.
+	attempt, err := backend.NewRestoreAttempt(ctx, h)
+	if err == nil && opts.QuotaEnabled && capacity > 0 {
+		var actual int64
+		actual, err = backend.EnsureQuota(ctx, attempt.ID, capacity)
+		if err == nil && opts.CapacityLimit > 0 && actual > opts.CapacityLimit {
+			err = errVolumeConflict
+		}
+	}
+	if err == nil {
+		var configured *qumulo.FileAttributes
+		configured, err = backend.SetDirectoryMode(ctx, attempt.Path, attempt.ID, opts.DirectoryMode)
+		if err == nil && (configured == nil || configured.ID != attempt.ID || configured.Mode != opts.DirectoryMode) {
+			err = errVolumeIdentityChanged
+		}
+	}
+	if err != nil {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreCleanupTimeout)
+		defer cancel()
+		_ = backend.TransitionRestoreClaim(releaseCtx, h, owned, restoreClaimState{Lease: owned.Lease + 1})
+		return toGRPCError(err)
+	}
 	req := restoreRequest{
 		SnapshotID:        src.SnapshotID,
 		SourceDirectoryID: src.SourceDirectory,
-		DestinationID:     h.DirectoryID,
-		DestinationPath:   h.FSPath,
+		DestinationID:     attempt.ID,
+		DestinationPath:   attempt.Path,
 		CapacityLimit:     limit,
 	}
 	job := d.startRestoreJob(key, backend, h, opts, req, owned, ownedAt)
@@ -142,6 +165,9 @@ func (d *Driver) abandonRestore(ctx context.Context, backend storageBackend, h v
 		d.log.Warn("cleanup of unrecoverable snapshot restore failed; deletion marker kept", "path", h.FSPath, "err", err)
 		return
 	}
+	if h.ResourceID == "" {
+		return
+	} // private staging has no export or share
 	if err := backend.DeleteVolumeResource(cleanupCtx, h, true); err != nil {
 		d.log.Warn("cleanup of unrecoverable snapshot restore left its export/share", "path", h.FSPath, "err", err)
 	}

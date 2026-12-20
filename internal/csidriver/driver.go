@@ -218,9 +218,27 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			// failure may be transient: keep any staging for a later retry.
 			return nil, toGRPCError(sourceErr)
 		}
-		if !claimed {
-			opts.RestorePending = true
+		// A pending description from the preview implementation already
+		// exposes the destination. Never resume writes into such a tree.
+		if opts.LegacyPending {
+			return nil, status.Error(codes.FailedPrecondition, "isolate and remove the legacy pending export or share before retrying")
 		}
+		claim, err := backend.BeginRestore(ctx, opts)
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+		if err := d.restoreIntoClaim(ctx, backend, claim, opts, *sourceSnap, capacity, sourceErr); err != nil {
+			return nil, err
+		}
+		installed, err := backend.InstallRestore(ctx, claim, opts.FSPath)
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+		if installed == nil || installed.ID == "" {
+			return nil, toGRPCError(errVolumeIdentityChanged)
+		}
+		opts.OriginalDirectoryID, opts.RestorePending = installed.ID, false
+		claimed = true
 	}
 	var attrs *qumulo.FileAttributes
 	if !claimed {
@@ -332,9 +350,9 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		SMBEncrypted:    opts.SMBRequireEncryption,
 		BoundDirectory:  true,
 	}
-	if sourceSnap != nil && !restoreDone {
-		if err := d.restoreIntoClaim(ctx, backend, handle, opts, *sourceSnap, capacity, sourceErr); err != nil {
-			return nil, err
+	if sourceSnap != nil {
+		if err := backend.SealRestore(ctx, handle); err != nil {
+			return nil, toGRPCError(err)
 		}
 	}
 	// Revalidate immediately before returning so a concurrent HA replica that
@@ -396,6 +414,9 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 				}
 				return nil, toGRPCError(err)
 			}
+			if err := backend.CleanupRestoreStaging(ctx, h); err != nil {
+				return nil, toGRPCError(err)
+			}
 			if err := backend.DeleteVolumeResource(ctx, h, true); err != nil {
 				return nil, toGRPCError(err)
 			}
@@ -432,6 +453,9 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 		}
 	}
 	if err := backend.TreeDelete(ctx, attrs.ID); err != nil {
+		return nil, toGRPCError(err)
+	}
+	if err := backend.CleanupRestoreStaging(ctx, h); err != nil {
 		return nil, toGRPCError(err)
 	}
 	if err := backend.DeleteVolumeResource(ctx, h, true); err != nil {

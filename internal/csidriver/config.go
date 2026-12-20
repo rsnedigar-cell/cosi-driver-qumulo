@@ -272,6 +272,7 @@ type volumeOptions struct {
 	// RestorePending reports, or requests, a claim whose restored content is
 	// not yet verified. Such a claim is never returned as a usable volume.
 	RestorePending bool
+	LegacyPending  bool // preview build already exported unverified data
 }
 
 var modePattern = regexp.MustCompile(`^0[0-7]{3}$`)

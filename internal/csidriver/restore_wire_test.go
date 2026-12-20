@@ -79,6 +79,8 @@ func TestQumuloRestoreFSWireContract(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			patches = append(patches, body)
 			io.WriteString(w, `{"id":"200"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/files/2/entries/":
+			io.WriteString(w, `{"id":"200","type":"FS_FILE_TYPE_FILE","size":"0"}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/files/1/entries/":
 			w.WriteHeader(http.StatusConflict)
 			io.WriteString(w, `{"error_class":"fs_entry_exists_error","description":"exists"}`)
@@ -110,8 +112,11 @@ func TestQumuloRestoreFSWireContract(t *testing.T) {
 		t.Fatalf("aggregates=%+v err=%v", agg, err)
 	}
 
-	if err := copyRestoreFile(ctx, fs, restoreRequest{SnapshotID: "7"}, defaultRestoreLimits(), "1", "/vols/r/a",
-		restoreEntry{Name: "a", Type: restoreFileTypeFile, ID: "101", Mode: "0644", Owner: "500", Size: 12}); err != nil {
+	entry := restoreEntry{Name: "a", Type: restoreFileTypeFile, ID: "101", Mode: "0644", Owner: "500", Size: 12}
+	if err := copyRestoreFile(ctx, fs, restoreRequest{SnapshotID: "7"}, defaultRestoreLimits(), "1", "/vols/r/a", entry); !errors.Is(err, errRestoreIncomplete) || len(patches) != 0 || len(copyBodies) != 0 {
+		t.Fatalf("touched pre-existing file: %v", err)
+	}
+	if err := copyRestoreFile(ctx, fs, restoreRequest{SnapshotID: "7"}, defaultRestoreLimits(), "2", "/vols/new/a", entry); err != nil {
 		t.Fatalf("copy: %v", err)
 	}
 	if len(copyBodies) != 3 {
@@ -130,9 +135,8 @@ func TestQumuloRestoreFSWireContract(t *testing.T) {
 	if third["source_offset"] != "9" || third["length"] != "3" || third["source_stream_id"] != "1" || third["source_etag"] != "e-77" {
 		t.Fatalf("second continuation request %v", third)
 	}
-	// The pre-existing (resumed) file was larger than the source: truncate
-	// first, then apply mode/owner after the verified copy.
-	if len(patches) != 2 || patches[0]["size"] != "12" || patches[1]["mode"] != "0644" || patches[1]["owner"] != "500" {
+	// Only the newly created file receives a permissions patch.
+	if len(patches) != 1 || patches[0]["mode"] != "0644" || patches[0]["owner"] != "500" || patches[0]["size"] != "" {
 		t.Fatalf("attribute patches %v", patches)
 	}
 }

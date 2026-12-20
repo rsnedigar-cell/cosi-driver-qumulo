@@ -45,13 +45,15 @@ type sharedFake struct {
 	conn    *qumulo.Connection
 	secrets map[string]string
 
-	mu         sync.Mutex
-	aggregates map[string]string // "<directory id>@<snapshot id>" → JSON
-	holdSource string            // hold the first copy-chunk of this source file ID
-	held       bool
-	heldReady  chan struct{}
-	release    chan struct{}
-	dropped    atomic.Bool // the held request was cancelled before delivery
+	mu              sync.Mutex
+	aggregates      map[string]string // "<directory id>@<snapshot id>" → JSON
+	holdSource      string            // hold the first copy-chunk of this source file ID
+	held            bool
+	heldReady       chan struct{}
+	release         chan struct{}
+	late            chan int // simulate a backend which accepted a write before cancellation
+	heldDestination string
+	dropped         atomic.Bool // the held request was cancelled before delivery
 }
 
 func newSharedFake(t *testing.T) *sharedFake {
@@ -87,7 +89,19 @@ func newSharedFake(t *testing.T) *sharedFake {
 			}
 			f.mu.Unlock()
 			if hold {
+				f.heldDestination = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/files/"), "/copy-chunk")
 				close(f.heldReady)
+				if f.late != nil {
+					// Core accepted this operation. Losing the client cannot
+					// recall it. Execute the identical request after release.
+					accepted := r.Clone(context.WithoutCancel(r.Context()))
+					accepted.Body = io.NopCloser(bytes.NewReader(raw))
+					<-f.release
+					recorder := httptest.NewRecorder()
+					rp.ServeHTTP(recorder, accepted)
+					f.late <- recorder.Code
+					return
+				}
 				select {
 				case <-f.release:
 				case <-r.Context().Done():
@@ -644,6 +658,122 @@ func TestSnapshotRetrySurvivesCreatorsValidationFailure(t *testing.T) {
 			got, err := pause.GetSnapshot(ctx, h.SnapshotID)
 			if err != nil || checkSnapshotIdentity(got, h.SnapshotID, h.SourceDirectory, h.NameSuffix) != nil {
 				t.Fatalf("returned snapshot missing or deleting: %v", err)
+			}
+		})
+	}
+}
+
+func TestAcceptedStaleCopyAfterPublicationCannotOverwriteApplicationData(t *testing.T) {
+	f := newSharedFake(t)
+	f.late = make(chan int, 1)
+	a, b := f.replica(), f.replica()
+	var failRenew atomic.Bool
+	a.connector = wrappingConnector{inner: a.connector, wrap: func(q *qumuloBackend) storageBackend {
+		return partitionedBackend{qumuloBackend: q, failRenew: &failRenew}
+	}}
+	snap, src, files := f.sourceWithSnapshot(b)
+	job := f.startHeldRestore(a, snap, src)
+	failRenew.Store(true)
+	waitJob(t, job)
+	if !errors.Is(job.err, errRestoreOwnershipLost) {
+		t.Fatalf("lost owner: %v", job.err)
+	}
+	ctx := context.Background()
+	if exports, err := f.conn.ListNFSExports(ctx); err != nil || len(exports) != 1 {
+		t.Fatalf("published an unfinished restore: %d exports, %v", len(exports), err)
+	}
+	if shares, err := f.conn.ListSMBShares(ctx, false); err != nil || len(shares) != 0 {
+		t.Fatalf("unfinished restore shared: %v", err)
+	}
+	if _, err := f.create(b, "pvc-restore", "", nil); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("plain request stole the restore: %v", err)
+	}
+	if _, err := f.create(b, "pvc-restore", snap, nil); status.Code(err) != codes.Aborted {
+		t.Fatalf("premature takeover: %v", err)
+	}
+	time.Sleep(testLease + testRenew)
+	restored, err := f.create(b, "pvc-restore", snap, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := f.volPath(restored)
+	f.assertRestored(dst, files)
+	stale, err := f.conn.FileAttributesByID(ctx, f.heldDestination)
+	if err != nil || !strings.HasPrefix(stale.Path, stagingPath(dst)+"/attempt-") || stale.ID == f.fileID(dst+"/b.bin") {
+		t.Fatalf("not isolated: %+v, %v", stale, err)
+	}
+	const application = "new application data"
+	f.srv.SeedFile(dst+"/b.bin", qumulo.FileTypeFile, []byte(application))
+	f.releaseHeld()
+	select {
+	case code := <-f.late:
+		if code != 200 {
+			t.Fatalf("backend never executed accepted write: %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("delayed copy did not finish")
+	}
+	if got, _ := f.body(stale.Path); got != files["b.bin"] {
+		t.Fatal("late write did not reach the old private file")
+	}
+	if got, _ := f.body(dst + "/b.bin"); got != application {
+		t.Fatal("late write replaced application data")
+	}
+}
+
+func TestRestoredVolume020CompatibilityAndProtocolIsolation(t *testing.T) {
+	for _, proto := range []string{"nfs", "smb"} {
+		t.Run(proto, func(t *testing.T) {
+			f := newSharedFake(t)
+			d := f.replica()
+			snap, _, files := f.sourceWithSnapshot(d)
+			params := map[string]string{"protocol": proto}
+			if proto == "smb" {
+				params["smbTrusteeAuthID"] = "42"
+			}
+			f.setKnobs(func(s *fakequmulo.Server) { s.FailCopy = true })
+			if _, err := f.create(d, "pvc-restored", snap, params); status.Code(err) != codes.Unavailable {
+				t.Fatalf("expected copy failure: %v", err)
+			}
+			if exports, err := f.conn.ListNFSExports(context.Background()); err != nil || len(exports) != 1 {
+				t.Fatalf("unfinished NFS access: %d %v", len(exports), err)
+			}
+			if shares, err := f.conn.ListSMBShares(context.Background(), false); err != nil || len(shares) != 0 {
+				t.Fatalf("unfinished SMB access: %d %v", len(shares), err)
+			}
+			f.setKnobs(func(s *fakequmulo.Server) { s.FailCopy = false })
+			resp, err := f.create(f.replica(), "pvc-restored", snap, params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := resp.Volume.VolumeId
+			current, err := decodeVolumeHandle(id, f.cfg)
+			if err != nil || !current.BoundDirectory || current.Capacity != 0 {
+				t.Fatalf("directory binding missing: %v", err)
+			}
+			old, err := decodeLegacy020Handle(id, f.cfg)
+			if err != nil || old.DirectoryID != current.DirectoryID || old.SpecFingerprint != current.SpecFingerprint || old.Capacity != 0 {
+				t.Fatalf("0.2.0 failed to read restored volume: %v", err)
+			}
+			f.assertRestored(current.FSPath, files)
+			source, err := decodeSnapshotHandle(snap, f.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source.SourceFSPath = "/k8s-volumes/nfs/" + volumeResourceName("pvc-src")
+			legacy, err := source.encodeLegacy(f.cfg.HandleKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := f.create(f.replica(), "pvc-restored", legacy, params)
+			if err != nil || again.GetVolume().GetVolumeId() != id || again.GetVolume().GetContentSource().GetSnapshot().GetSnapshotId() != legacy {
+				t.Fatalf("legacy source retry: %v", err)
+			}
+			if _, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: id, Secrets: f.secrets}); err != nil {
+				t.Fatal(err)
+			}
+			if f.fileID(current.FSPath) != "" || f.fileID(stagingPath(current.FSPath)) != "" {
+				t.Fatal("destructive delete left the volume or its private reservation")
 			}
 		})
 	}

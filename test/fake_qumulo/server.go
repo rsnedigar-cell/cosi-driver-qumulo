@@ -915,8 +915,10 @@ func (s *Server) fileEntries(w http.ResponseWriter, r *http.Request, parent, par
 			Name     string `json:"name"`
 			Action   string `json:"action"`
 			Verifier string `json:"verifier"`
+			OldPath  string `json:"old_path"`
+			Clobber  *bool  `json:"clobber"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || (in.Action != "CREATE_DIRECTORY" && in.Action != "CREATE_FILE") || in.Name == "" || in.Name == "." || in.Name == ".." || strings.ContainsAny(in.Name, "/\\\x00\r\n") {
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || (in.Action != "CREATE_DIRECTORY" && in.Action != "CREATE_FILE" && in.Action != "RENAME") || in.Name == "" || in.Name == "." || in.Name == ".." || strings.ContainsAny(in.Name, "/\\\x00\r\n") {
 			writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "invalid entry request")
 			return
 		}
@@ -936,6 +938,30 @@ func (s *Server) fileEntries(w http.ResponseWriter, r *http.Request, parent, par
 				return
 			}
 			writeErr(w, 409, qumulo.ErrClassFSEntryExists, "exists")
+			return
+		}
+		if in.Action == "RENAME" {
+			if in.Clobber == nil || *in.Clobber || !path.IsAbs(in.OldPath) || path.Clean(in.OldPath) != in.OldPath || strings.HasPrefix(child, in.OldPath+"/") {
+				writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid exclusive rename")
+				return
+			}
+			if _, ok := s.Files[in.OldPath]; !ok {
+				writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "source gone")
+				return
+			}
+			for old := range s.Files {
+				if old != in.OldPath && !strings.HasPrefix(old, in.OldPath+"/") {
+					continue
+				}
+				next := child + strings.TrimPrefix(old, in.OldPath)
+				moveFileKey(s.Files, old, next)
+				moveFileKey(s.FileBodies, old, next)
+				moveFileKey(s.FileTypes, old, next)
+				moveFileKey(s.fileVerifiers, old, next)
+				moveFileKey(s.Modes, old, next)
+				moveFileKey(s.ACLs, old, next)
+			}
+			writeJSON(w, 200, qumulo.FileAttributes{ID: s.Files[child], Path: child, Name: in.Name, Type: s.FileTypes[child]})
 			return
 		}
 		var id string
@@ -1422,3 +1448,10 @@ func randHex(n int) string {
 }
 
 var _ = io.EOF
+
+func moveFileKey[T any](values map[string]T, old, next string) {
+	if v, ok := values[old]; ok {
+		values[next] = v
+		delete(values, old)
+	}
+}

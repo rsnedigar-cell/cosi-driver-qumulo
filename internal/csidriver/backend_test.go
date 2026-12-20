@@ -388,6 +388,8 @@ func TestPendingDirectoryCleanupAndIdentity(t *testing.T) {
 			}
 		case r.URL.Path == "/v2/smb/shares/":
 			json.NewEncoder(w).Encode([]qumulo.SMBShare{})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/.csi-restore-"):
+			http.NotFound(w, r) // no private restore reservation
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/info/attributes"):
 			json.NewEncoder(w).Encode(qumulo.FileAttributes{ID: id})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/files/original":
@@ -451,6 +453,8 @@ func TestCreateClaimFailureRetryWithQumuloBackend(t *testing.T) {
 						http.NotFound(w, r)
 					case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v2/smb/shares/"):
 						http.NotFound(w, r)
+					case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/.csi-restore-"):
+						http.NotFound(w, r) // no private restore reservation
 					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/info/attributes"):
 						if strings.Contains(r.URL.Path, "/claim-") {
 							if directoryID == "" {

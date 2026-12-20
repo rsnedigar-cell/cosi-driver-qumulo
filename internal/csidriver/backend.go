@@ -37,11 +37,9 @@ var (
 	errRestoreOwnershipLost = errors.New("snapshot restore no longer owns its pending claim")
 )
 
-// restoreClaimPendingSuffix marks a CreateVolume claim whose restored content
-// has not been verified. It is appended to the immutable managed description
-// so the export/share remains the single durable claim for the request; the
-// claim is atomically rewritten to the plain managed description only after
-// the copy has been verified. A handle is never returned while it is present.
+// The pending suffix is used in private lease filenames and is recognized
+// in preview-build protocol descriptions solely for compatibility. Never
+// resume a preview restore that already exposes its pending directory.
 const restoreClaimPendingSuffix = "; restore=pending"
 
 // A pending claim that a restore job is working on additionally names the
@@ -53,7 +51,7 @@ const restoreClaimPendingSuffix = "; restore=pending"
 //	<managed description>; restore=pending; lease=<n>                (released)
 //
 // Every ownership change (takeover, renewal, release, publish, cleanup) is
-// an ETag-conditional rewrite of the exact previous description and every
+// a no-clobber rename of the exact private state file. Every
 // takeover, renewal and release increments the sequence number, so at most
 // one controller replica owns a pending claim at a time and no claim state
 // ever repeats. See restore_owner.go.
@@ -66,6 +64,7 @@ const (
 type restoreClaimState struct {
 	// Published reports the plain managed claim of a verified restore.
 	Published bool
+	Winner    string // immutable directory ID selected for installation
 	// Owner is the owning job's token; empty for an unowned pending claim.
 	Owner string
 	// Lease increases with every takeover, renewal and release.
@@ -168,6 +167,11 @@ type storageBackend interface {
 	// snapshot: its capacity (to reject undersized restores) and its symlink
 	// and special-file counts (to reject unrestorable trees) before staging.
 	SnapshotAggregates(ctx context.Context, directoryID, snapshotID string) (restoreAggregates, error)
+	BeginRestore(context.Context, volumeOptions) (volumeHandle, error)
+	NewRestoreAttempt(context.Context, volumeHandle) (*qumulo.FileAttributes, error)
+	InstallRestore(context.Context, volumeHandle, string) (*qumulo.FileAttributes, error)
+	SealRestore(context.Context, volumeHandle) error
+	CleanupRestoreStaging(context.Context, volumeHandle) error
 	// RestoreSnapshot copies a snapshot tree into an owned, pending restore
 	// destination with bounded memory and verification. Every destination
 	// write first passes req.Gate when it is set.
@@ -271,7 +275,7 @@ func (b *qumuloBackend) SetDirectoryMode(ctx context.Context, fsPath, id, mode s
 // directory or quota. A request cannot reuse a name for another protocol,
 // export prefix, or backing directory.
 func (b *qumuloBackend) CheckVolume(ctx context.Context, opts *volumeOptions) error {
-	opts.RestorePending = false
+	opts.RestorePending, opts.LegacyPending = false, false
 	description, err := managedDescription(*opts)
 	if err != nil {
 		return err
@@ -282,6 +286,9 @@ func (b *qumuloBackend) CheckVolume(ctx context.Context, opts *volumeOptions) er
 		return err
 	}
 	for _, export := range exports {
+		if opts.ContentSource != nil && restoreOverlap(opts.FSPath, export.FSPath) {
+			return fmt.Errorf("%w: restore overlaps an existing NFS export", errVolumeConflict)
+		}
 		managedName := managedVolumeName(export.Description)
 		if managedName != opts.ResourceName && export.ExportPath != opts.NFSExportPath && export.FSPath != opts.FSPath {
 			continue
@@ -300,6 +307,9 @@ func (b *qumuloBackend) CheckVolume(ctx context.Context, opts *volumeOptions) er
 		return err
 	}
 	for _, share := range shares {
+		if opts.ContentSource != nil && restoreOverlap(opts.FSPath, share.FSPath) {
+			return fmt.Errorf("%w: restore overlaps an existing SMB share", errVolumeConflict)
+		}
 		managedName := managedVolumeName(share.Description)
 		if managedName != opts.ResourceName && share.ShareName != opts.ResourceName && share.FSPath != opts.FSPath {
 			continue
@@ -313,6 +323,18 @@ func (b *qumuloBackend) CheckVolume(ctx context.Context, opts *volumeOptions) er
 		found = true
 	}
 	if !found {
+		root, err := b.conn.FileAttributes(ctx, stagingPath(opts.FSPath))
+		if err != nil {
+			if api, ok := qumulo.AsAPIError(err); ok && api.IsNotFound() {
+				return nil
+			}
+			return err
+		}
+		if opts.ContentSource == nil || !validFileIDToken(root.ID) {
+			return fmt.Errorf("%w: name reserved by restore staging", errVolumeConflict)
+		}
+		opts.OriginalDirectoryID = root.ID
+		opts.RestorePending = true
 		return nil
 	}
 
@@ -348,6 +370,7 @@ func applyClaimState(opts *volumeOptions, tail string) error {
 	}
 	opts.OriginalDirectoryID = directoryID
 	opts.RestorePending = pending
+	opts.LegacyPending = pending
 	return nil
 }
 
@@ -485,6 +508,9 @@ func (b *qumuloBackend) ValidateVolume(ctx context.Context, h volumeHandle) erro
 // restore state of the claim: published, unowned pending, or owned pending.
 // Any other description (including a deletion claim) is errVolumeNotFound.
 func (b *qumuloBackend) RestoreClaim(ctx context.Context, h volumeHandle) (restoreClaimState, error) {
+	if h.ResourceID == "" {
+		return b.privateState(ctx, h)
+	}
 	description, err := b.readVolumeClaim(ctx, h)
 	if err != nil {
 		return restoreClaimState{}, err
@@ -572,6 +598,12 @@ func (b *qumuloBackend) PrepareVolumeDeletion(ctx context.Context, h volumeHandl
 // target state already is success, so a lost response is safe to retry; any
 // third state is refused with errVolumeIdentityChanged without writing.
 func (b *qumuloBackend) TransitionRestoreClaim(ctx context.Context, h volumeHandle, from, to restoreClaimState) error {
+	if h.ResourceID == "" {
+		if from.Published || (to.Published && !validFileIDToken(to.Winner)) || (!to.Published && to.Lease <= from.Lease) {
+			return errVolumeIdentityChanged
+		}
+		return b.changePrivateState(ctx, h, from, stateFile(to))
+	}
 	if from.Published {
 		return fmt.Errorf("%w: a published restore claim cannot change owner", errVolumeIdentityChanged)
 	}
@@ -583,6 +615,9 @@ func (b *qumuloBackend) TransitionRestoreClaim(ctx context.Context, h volumeHand
 // owner) and the resource ETag, a published claim, or one another replica
 // has taken over, can never be claimed here.
 func (b *qumuloBackend) PrepareRestoreCleanup(ctx context.Context, h volumeHandle, from restoreClaimState) error {
+	if h.ResourceID == "" {
+		return b.changePrivateState(ctx, h, from, "discard")
+	}
 	if from.Published {
 		return fmt.Errorf("%w: refusing to clean up a published restore", errVolumeIdentityChanged)
 	}

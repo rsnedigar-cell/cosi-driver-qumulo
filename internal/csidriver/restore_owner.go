@@ -16,39 +16,13 @@ import (
 
 // Restore ownership across controller replicas.
 //
-// Both packages run two controller replicas, and a restore job is detached
-// from the RPC (and from sidecar leadership) that started it. A job that
-// outlives its leader must never write into a volume that another replica
-// has since restored and published. Three rules enforce that:
-//
-//  1. Ownership. Before a job starts, the controller makes the pending claim
-//     its own with an ETag-conditional rewrite to
-//     "…; restore=pending; owner=<this process's token>; lease=<n+1>". Only
-//     one replica can win that rewrite, and only the owner can publish
-//     (owned→published) or discard (owned→deletion) the claim, again with
-//     conditional rewrites of its exact owned state.
-//  2. Lease. While its job runs, the owner renews the claim every
-//     restoreRenewInterval (lease n → n+1). Every destination write first
-//     checks that the last successful renewal started less than
-//     restoreWriteWindow ago and that the claim has not been lost; once the
-//     window passes without a renewal the job cancels its in-flight requests
-//     and stops. A replica that finds the claim owned by another token takes
-//     it over only after it has itself observed the identical owned state,
-//     unchanged, for restoreLeaseDuration (its own monotonic clock; no
-//     cross-host clock comparison). restoreLeaseDuration exceeds the write
-//     window by more than the REST client's request timeout, so the old
-//     owner has stopped writing before a takeover can happen.
-//     A job that fails for any other reason releases the claim
-//     (owned → unowned, lease n+1) after all of its requests have returned,
-//     so any replica may resume it at once.
-//  3. Results. A job result is never trusted across an ownership change. A
-//     job that lost its claim reports errRestoreOwnershipLost, deletes
-//     nothing, and its result is dropped; the next CreateVolume re-reads the
-//     claim. A verified copy whose publish failed is republished only while
-//     the claim still carries this process's token.
-//
-// A replica that restarts gets a new token, so it takes over its own
-// abandoned claim through the same lease expiry as any other replica.
+// The lease limits duplicate work. Cancellation cannot recall requests
+// already accepted by Core. Each new job therefore writes only to a new
+// private tree. Publication consumes the exact lease marker and records
+// the winning tree ID before any protocol access is created. A paused or
+// partitioned job cannot change that selection, and its late writes never
+// target a successor's files. Foreign leases must be observed unchanged
+// for a full lease duration measured by the observer's monotonic clock.
 
 const (
 	defaultRestoreLeaseDuration = 2 * time.Minute
@@ -74,6 +48,7 @@ type restoreJob struct {
 	// copied reports that the tree was copied and verified and only
 	// publishing failed; owner is the claim state the job held at the end.
 	copied bool
+	winner string
 	owner  restoreClaimState
 }
 
@@ -256,8 +231,8 @@ func (d *Driver) acquireRestoreClaim(ctx context.Context, backend storageBackend
 }
 
 // publishRestore is the owner's conditional owned→published transition.
-func publishRestore(ctx context.Context, backend storageBackend, h volumeHandle, owned restoreClaimState) error {
-	published := restoreClaimState{Published: true}
+func publishRestore(ctx context.Context, backend storageBackend, h volumeHandle, owned restoreClaimState, winner string) error {
+	published := restoreClaimState{Published: true, Winner: winner}
 	err := backend.TransitionRestoreClaim(ctx, h, owned, published)
 	if err == nil || !errors.Is(err, errVolumeIdentityChanged) {
 		return err
@@ -380,7 +355,7 @@ func (l *restoreLease) stop() (restoreClaimState, error) {
 // failure, the discard) of an owned claim, in the background.
 func (d *Driver) startRestoreJob(key string, backend storageBackend, h volumeHandle, opts volumeOptions, req restoreRequest, owned restoreClaimState, ownedAt time.Time) *restoreJob {
 	jobCtx, cancel := context.WithTimeout(context.Background(), d.restoreTimeout())
-	job := &restoreJob{done: make(chan struct{}), cancel: cancel, owner: owned}
+	job := &restoreJob{done: make(chan struct{}), cancel: cancel, owner: owned, winner: req.DestinationID}
 	lease := newRestoreLease(backend, h, owned, ownedAt, d.restoreTiming(), cancel, d.log)
 	req.Gate = lease.check
 
@@ -410,7 +385,7 @@ func (d *Driver) startRestoreJob(key string, backend storageBackend, h volumeHan
 		defer finishCancel()
 		switch {
 		case err == nil:
-			if err = publishRestore(finishCtx, backend, h, final); err != nil {
+			if err = publishRestore(finishCtx, backend, h, final, job.winner); err != nil {
 				job.copied = !errors.Is(err, errRestoreOwnershipLost)
 			}
 		case lost != nil:
@@ -469,7 +444,7 @@ func (d *Driver) finishRestoreJob(ctx context.Context, backend storageBackend, k
 		if state.Owner != job.owner.Owner {
 			return false, nil
 		}
-		if err := publishRestore(ctx, backend, h, state); err != nil {
+		if err := publishRestore(ctx, backend, h, state, job.winner); err != nil {
 			if errors.Is(err, errRestoreOwnershipLost) {
 				return false, nil
 			}

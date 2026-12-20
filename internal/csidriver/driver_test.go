@@ -135,7 +135,9 @@ func (f *fakeBackend) EnsureOwnedDirectory(ctx context.Context, path, expectedID
 	return f.EnsureDirectory(ctx, path, "")
 }
 func (f *fakeBackend) SetDirectoryMode(ctx context.Context, path, id, mode string) (*qumulo.FileAttributes, error) {
-	return f.EnsureDirectory(ctx, path, mode)
+	a, err := f.EnsureDirectory(ctx, path, mode)
+	a.Mode = mode
+	return a, err
 }
 func (f *fakeBackend) EnsureQuota(_ context.Context, _ string, limit int64) (int64, error) {
 	if f.quota > limit {
@@ -1356,3 +1358,34 @@ func TestCreateVolumeRejectsSnapshotContentSource(t *testing.T) {
 		t.Fatalf("unsupported snapshot source: %v", err)
 	}
 }
+
+func (f *fakeBackend) BeginRestore(ctx context.Context, opts volumeOptions) (volumeHandle, error) {
+	if opts.OriginalDirectoryID == "" {
+		attrs, err := f.EnsureOwnedDirectory(ctx, stagingPath(opts.FSPath), "")
+		if err != nil {
+			return volumeHandle{}, err
+		}
+		opts.OriginalDirectoryID = attrs.ID
+		f.spec, _ = volumeSpecFingerprint(opts)
+		f.claimedID = attrs.ID
+		f.restoreMu.Lock()
+		f.restorePending = true
+		f.restoreOwner, f.restoreLease, f.restoreDeleting = "", 0, false
+		f.restoreMu.Unlock()
+	}
+	h, err := privateHandle(opts)
+	h.ResourceID = "fake-private-claim"
+	return h, err
+}
+func (f *fakeBackend) NewRestoreAttempt(_ context.Context, h volumeHandle) (*qumulo.FileAttributes, error) {
+	return &qumulo.FileAttributes{Path: h.FSPath + "/attempt-" + newRestoreOwnerToken(), ID: f.attrs.ID}, nil
+}
+func (f *fakeBackend) InstallRestore(ctx context.Context, h volumeHandle, final string) (*qumulo.FileAttributes, error) {
+	if pending, _, _, _ := f.restoreClaimSnapshot(); pending {
+		return nil, errRestoreIncomplete
+	}
+	return f.EnsureOwnedDirectory(ctx, final, h.DirectoryID)
+}
+func (f *fakeBackend) SealRestore(context.Context, volumeHandle) error { return nil }
+
+func (f *fakeBackend) CleanupRestoreStaging(context.Context, volumeHandle) error { return nil }

@@ -40,16 +40,9 @@ import (
 //     errRestoreUnsupported instead of being silently skipped. ACLs, extended
 //     attributes, named streams, timestamps and hard-link identity are not
 //     preserved (documented limitation).
-//   - Restartable into owned staging. The destination is only ever the
-//     pending claim's own directory. Entries left by an interrupted attempt of
-//     the same request are reused (files are truncated to the source size and
-//     recopied in full), so a retry converges on the same verified tree
-//     without ever deleting anything. Progress is not checkpointed: a retry
-//     after a controller restart recopies file contents.
-//   - Fenced writes. Every destination write (create, copy-chunk, attribute
-//     change) first passes restoreRequest.Gate, which the controller backs
-//     with the restore claim's ownership lease (restore_owner.go), so a job
-//     that no longer owns the claim stops writing.
+//   - Each job creates fresh objects by parent ID. A conflict aborts
+//     the copy without opening any pre-existing child. Only an entirely
+//     verified attempt may be selected for installation.
 
 const (
 	restoreFileTypeFile      = "FS_FILE_TYPE_FILE"
@@ -59,10 +52,9 @@ const (
 type restoreRequest struct {
 	SnapshotID        string
 	SourceDirectoryID string
-	// DestinationID is the file ID of the claimed volume directory.
+	// DestinationID is the exclusive root of one attempt.
 	DestinationID string
-	// DestinationPath is the volume directory path. It is used only to
-	// resolve entries a previous attempt of this restore already created.
+	// DestinationPath is used for diagnostics, never to reopen a child.
 	DestinationPath string
 	// CapacityLimit, when positive, bounds the logical bytes restored.
 	CapacityLimit int64
@@ -133,7 +125,6 @@ type restoreFS interface {
 	listPage(ctx context.Context, directoryID, snapshotID, after string, limit int) (restorePage, error)
 	createDirectory(ctx context.Context, parentID, name string) (restoreAttrs, error)
 	createFile(ctx context.Context, parentID, name string) (restoreAttrs, error)
-	lookup(ctx context.Context, fsPath string) (restoreAttrs, error)
 	attributes(ctx context.Context, fileID string) (restoreAttrs, error)
 	copyChunk(ctx context.Context, destinationID string, body copyChunkBody) (copyChunkBody, error)
 	setAttributes(ctx context.Context, fileID string, attrs map[string]string) error
@@ -305,17 +296,12 @@ func restoreSnapshotTree(ctx context.Context, fs restoreFS, req restoreRequest, 
 func ensureRestoreDirectory(ctx context.Context, fs restoreFS, parentID, fsPath, name string) (restoreAttrs, error) {
 	attrs, err := fs.createDirectory(ctx, parentID, name)
 	if err != nil {
-		if !isAlreadyExists(err) {
-			return restoreAttrs{}, fmt.Errorf("create restored directory %s: %w", fsPath, err)
+		if isAlreadyExists(err) {
+			return restoreAttrs{}, fmt.Errorf("%w: pre-existing directory %s", errRestoreIncomplete, fsPath)
 		}
-		// Left by an earlier attempt of this same restore into the owned,
-		// unpublished staging directory.
-		attrs, err = fs.lookup(ctx, fsPath)
-		if err != nil {
-			return restoreAttrs{}, fmt.Errorf("resolve restored directory %s: %w", fsPath, err)
-		}
+		return restoreAttrs{}, fmt.Errorf("create restored directory %s: %w", fsPath, err)
 	}
-	if !validFileIDToken(attrs.ID) || (attrs.Type != "" && attrs.Type != restoreFileTypeDirectory) {
+	if !validFileIDToken(attrs.ID) || attrs.Type != restoreFileTypeDirectory {
 		return restoreAttrs{}, fmt.Errorf("%w: %s is not a usable directory", errRestoreIncomplete, fsPath)
 	}
 	return attrs, nil
@@ -365,23 +351,12 @@ func copyRestoreFiles(ctx context.Context, fs restoreFS, req restoreRequest, lim
 func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim restoreLimits, parentID, fsPath string, entry restoreEntry) error {
 	attrs, err := fs.createFile(ctx, parentID, entry.Name)
 	if err != nil {
-		if !isAlreadyExists(err) {
-			return fmt.Errorf("create restored file %s: %w", fsPath, err)
+		if isAlreadyExists(err) {
+			return fmt.Errorf("%w: pre-existing file %s", errRestoreIncomplete, fsPath)
 		}
-		attrs, err = fs.lookup(ctx, fsPath)
-		if err != nil {
-			return fmt.Errorf("resolve restored file %s: %w", fsPath, err)
-		}
-		if attrs.Type != restoreFileTypeFile {
-			return fmt.Errorf("%w: %s already exists and is not a regular file", errRestoreIncomplete, fsPath)
-		}
-		if attrs.Size > entry.Size {
-			if err := fs.setAttributes(ctx, attrs.ID, map[string]string{"size": strconv.FormatInt(entry.Size, 10)}); err != nil {
-				return fmt.Errorf("truncate restored file %s: %w", fsPath, err)
-			}
-		}
+		return fmt.Errorf("create restored file %s: %w", fsPath, err)
 	}
-	if !validFileIDToken(attrs.ID) {
+	if !validFileIDToken(attrs.ID) || attrs.Type != restoreFileTypeFile || attrs.Size != 0 {
 		return fmt.Errorf("%w: %s has no usable file ID", errRestoreIncomplete, fsPath)
 	}
 	snapshot := json.RawMessage(req.SnapshotID)
@@ -671,14 +646,6 @@ func (q *qumuloRestoreFS) getAttributes(ctx context.Context, pth string) (restor
 		return restoreAttrs{}, fmt.Errorf("%w: Qumulo returned no size for %s", errRestoreIncomplete, out.ID)
 	}
 	return restoreAttrs{ID: out.ID, Type: out.Type, Size: out.Size.Value}, nil
-}
-
-func (q *qumuloRestoreFS) lookup(ctx context.Context, fsPath string) (restoreAttrs, error) {
-	clean, err := cleanRestorePath(fsPath)
-	if err != nil {
-		return restoreAttrs{}, err
-	}
-	return q.getAttributes(ctx, "/v1/files/"+strings.ReplaceAll(url.PathEscape(clean), "/", "%2F")+"/info/attributes")
 }
 
 func (q *qumuloRestoreFS) attributes(ctx context.Context, fileID string) (restoreAttrs, error) {
