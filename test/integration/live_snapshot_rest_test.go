@@ -169,11 +169,11 @@ func TestLiveSnapshotRestoreREST(t *testing.T) {
 			t.Errorf("delete snapshot: %v", err)
 		}
 	}()
-	list, err := driver.ListSnapshots(ctx, &csi.ListSnapshotsRequest{SourceVolumeId: source.GetVolumeId()})
-	if err != nil || len(list.GetEntries()) != 1 || list.GetEntries()[0].GetSnapshot().GetSnapshotId() != snapID {
-		t.Fatalf("ListSnapshots: %v %v", list, err)
+	snapAgain, err := driver.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-" + suffix, SourceVolumeId: source.GetVolumeId()})
+	if err != nil || snapAgain.GetSnapshot().GetSnapshotId() != snapID {
+		t.Fatalf("CreateSnapshot idempotent retry: %v %v", snapAgain, err)
 	}
-	t.Logf("snapshot %s created and listed", snapID)
+	t.Logf("snapshot %s created and idempotent retry verified", snapID)
 
 	writeFile(path.Join(sub.Path, "data.bin"), []byte("changed after snapshot"))
 	writeFile(path.Join(src, "small.txt"), []byte("changed"))
