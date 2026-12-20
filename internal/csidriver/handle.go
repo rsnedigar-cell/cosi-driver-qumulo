@@ -10,6 +10,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -46,11 +47,15 @@ type snapshotHandle struct {
 }
 
 // encode returns the compact qs2 snapshot ID.
-func (h snapshotHandle) encode(key []byte) (string, error) {
+func (h snapshotHandle) encode(key []byte, keyIDs ...string) (string, error) {
 	if len(key) < 32 {
 		return "", fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
 	}
 	if err := h.validateCommon(); err != nil {
+		return "", err
+	}
+	keyID := resolvedHandleKeyID(key, keyIDs)
+	if err := validateHandleKeyID(keyID); err != nil {
 		return "", err
 	}
 	digest, ok := strings.CutPrefix(h.NameSuffix, qumuloSnapshotPrefix)
@@ -58,7 +63,15 @@ func (h snapshotHandle) encode(key []byte) (string, error) {
 		return "", fmt.Errorf("snapshot name suffix cannot be encoded compactly")
 	}
 	body := h.SnapshotID + "." + h.SourceDirectory + "." + digest
-	id := snapshotHandleV2Prefix + body + "." + signSnapshotV2(h.Endpoint, h.RESTPort, body, key)
+	signBody := body
+	if keyID != "" {
+		signBody = body + "." + keyID
+	}
+	id := snapshotHandleV2Prefix + body
+	if keyID != "" {
+		id += "." + keyID
+	}
+	id += "." + signSnapshotV2(h.Endpoint, h.RESTPort, signBody, key)
 	if len(id) > maxCSIIdentifierBytes {
 		return "", fmt.Errorf("snapshot ID would exceed %d bytes", maxCSIIdentifierBytes)
 	}
@@ -67,11 +80,15 @@ func (h snapshotHandle) encode(key []byte) (string, error) {
 
 // encodeLegacy returns the qs1 signed-JSON form. It exists only so tests can
 // prove that IDs issued by earlier builds still decode.
-func (h snapshotHandle) encodeLegacy(key []byte) (string, error) {
+func (h snapshotHandle) encodeLegacy(key []byte, keyIDs ...string) (string, error) {
 	if len(key) < 32 {
 		return "", fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
 	}
 	if err := h.validateLegacy(); err != nil {
+		return "", err
+	}
+	keyID := resolvedHandleKeyID(key, keyIDs)
+	if err := validateHandleKeyID(keyID); err != nil {
 		return "", err
 	}
 	raw, err := json.Marshal(h)
@@ -79,7 +96,13 @@ func (h snapshotHandle) encodeLegacy(key []byte) (string, error) {
 		return "", fmt.Errorf("encode snapshot handle: %w", err)
 	}
 	payload := base64.RawURLEncoding.EncodeToString(raw)
-	return snapshotHandlePrefix + payload + "." + signPrefixedHandle(snapshotHandlePrefix, payload, key), nil
+	signPayload := payload
+	prefixPayload := payload
+	if keyID != "" {
+		signPayload = keyID + "." + payload
+		prefixPayload = keyID + "." + payload
+	}
+	return snapshotHandlePrefix + prefixPayload + "." + signPrefixedHandle(snapshotHandlePrefix, signPayload, key), nil
 }
 
 func signSnapshotV2(endpoint, restPort, body string, key []byte) string {
@@ -93,12 +116,139 @@ func signSnapshotV2(endpoint, restPort, body string, key []byte) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:snapshotV2MACBytes])
 }
 
-func handleKeys(cfg Config) [][]byte {
-	keys := make([][]byte, 0, 1+len(cfg.HandleVerificationKeys))
-	for _, key := range append([][]byte{cfg.HandleKey}, cfg.HandleVerificationKeys...) {
-		if len(key) >= 32 {
-			keys = append(keys, key)
+type handleKeyEntry struct {
+	id  string
+	key []byte
+}
+
+// handleKeyIDHints remembers the configured active key ID for callers that
+// only have the raw key bytes (for example existing driver code calling
+// handle.encode(cfg.HandleKey)). Signing still requires the key itself.
+var handleKeyIDHints sync.Map
+
+func rememberHandleKeyID(key []byte, keyID string) {
+	if len(key) < 32 {
+		return
+	}
+	handleKeyIDHints.Store(string(key), strings.TrimSpace(keyID))
+}
+
+func hintedHandleKeyID(key []byte) string {
+	if len(key) < 32 {
+		return ""
+	}
+	value, ok := handleKeyIDHints.Load(string(key))
+	if !ok {
+		return ""
+	}
+	id, _ := value.(string)
+	return id
+}
+
+func clearHandleKeyIDHints() {
+	handleKeyIDHints.Range(func(key, _ any) bool {
+		handleKeyIDHints.Delete(key)
+		return true
+	})
+}
+
+func resolvedHandleKeyID(key []byte, keyIDs []string) string {
+	if len(keyIDs) > 0 {
+		return strings.TrimSpace(keyIDs[0])
+	}
+	return hintedHandleKeyID(key)
+}
+
+func validateHandleKeyID(id string) error {
+	if id == "" {
+		return nil
+	}
+	if len(id) > 32 {
+		return fmt.Errorf("CSI handle key ID must be at most 32 bytes")
+	}
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
 		}
+		return fmt.Errorf("CSI handle key ID %q contains invalid characters", id)
+	}
+	return nil
+}
+
+// configuredHandleKeys returns the active signing key followed by every
+// verify-only key. The active key is always tried first when signing and is
+// the only key ever used to mint new handles.
+func configuredHandleKeys(cfg Config) []handleKeyEntry {
+	entries := make([]handleKeyEntry, 0, 2+len(cfg.HandleVerificationKeys))
+	seen := map[string]struct{}{}
+	add := func(id string, key []byte) {
+		if len(key) < 32 {
+			return
+		}
+		id = strings.TrimSpace(id)
+		identity := id + "\x00" + string(key)
+		if _, ok := seen[identity]; ok {
+			return
+		}
+		seen[identity] = struct{}{}
+		entries = append(entries, handleKeyEntry{id: id, key: append([]byte(nil), key...)})
+	}
+	add(cfg.HandleKeyID, cfg.HandleKey)
+	for i, key := range cfg.HandleVerificationKeys {
+		id := ""
+		if i < len(cfg.HandleVerificationKeyIDs) {
+			id = cfg.HandleVerificationKeyIDs[i]
+		}
+		add(id, key)
+	}
+	add(cfg.PreviousHandleKeyID, cfg.PreviousHandleKey)
+	for _, key := range cfg.PreviousHandleKeys {
+		add(cfg.PreviousHandleKeyID, key)
+	}
+	if len(cfg.HandleKey) >= 32 {
+		rememberHandleKeyID(cfg.HandleKey, cfg.HandleKeyID)
+	}
+	return entries
+}
+
+// verificationKeyCandidates selects which keys may verify a handle. Handles
+// minted without a key ID remain verifiable by every configured key. Handles
+// that carry a key ID are verified by a matching-ID key when IDs are in use;
+// if no configured key has an ID at all, the metadata is treated as a hint
+// and all key material is still tried for backward-compatible deployments.
+func verificationKeyCandidates(entries []handleKeyEntry, keyID string) []handleKeyEntry {
+	if keyID == "" {
+		return entries
+	}
+	matched := make([]handleKeyEntry, 0, 1)
+	for _, entry := range entries {
+		if entry.id == keyID {
+			matched = append(matched, entry)
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	// Retained keys loaded through legacy fields may have no key ID at all.
+	// They remain eligible for handles that carry key-ID metadata; keys with
+	// a conflicting configured ID are not tried.
+	legacy := make([]handleKeyEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.id == "" {
+			legacy = append(legacy, entry)
+		}
+	}
+	if len(legacy) > 0 {
+		return legacy
+	}
+	return nil
+}
+
+func handleKeys(cfg Config) [][]byte {
+	entries := configuredHandleKeys(cfg)
+	keys := make([][]byte, 0, len(entries))
+	for _, entry := range entries {
+		keys = append(keys, entry.key)
 	}
 	return keys
 }
@@ -107,7 +257,8 @@ func handleKeys(cfg Config) [][]byte {
 // ID with the active signing key or any retained verification key. Every
 // failure is a malformed or tampered ID; callers map it to InvalidArgument.
 func decodeSnapshotHandle(raw string, cfg Config) (snapshotHandle, error) {
-	if len(cfg.HandleKey) < 32 {
+	entries := configuredHandleKeys(cfg)
+	if len(entries) == 0 {
 		return snapshotHandle{}, fmt.Errorf("CSI handle signing key is unavailable")
 	}
 	switch {
@@ -132,28 +283,41 @@ func decodeSnapshotHandleV2(raw string, cfg Config) (snapshotHandle, error) {
 		return snapshotHandle{}, fmt.Errorf("snapshot REST port does not match this driver instance")
 	}
 	parts := strings.Split(strings.TrimPrefix(raw, snapshotHandleV2Prefix), ".")
-	if len(parts) != 4 {
+	var snapshotID, sourceDirectory, digest, keyID, signature string
+	switch len(parts) {
+	case 4:
+		snapshotID, sourceDirectory, digest, signature = parts[0], parts[1], parts[2], parts[3]
+	case 5:
+		snapshotID, sourceDirectory, digest, keyID, signature = parts[0], parts[1], parts[2], parts[3], parts[4]
+		if err := validateHandleKeyID(keyID); err != nil {
+			return snapshotHandle{}, fmt.Errorf("invalid snapshot ID format")
+		}
+	default:
 		return snapshotHandle{}, fmt.Errorf("invalid snapshot ID format")
 	}
-	body := parts[0] + "." + parts[1] + "." + parts[2]
+	body := snapshotID + "." + sourceDirectory + "." + digest
+	signBody := body
+	if keyID != "" {
+		signBody = body + "." + keyID
+	}
 	verified := false
-	for _, key := range handleKeys(cfg) {
-		if hmac.Equal([]byte(parts[3]), []byte(signSnapshotV2(cfg.Endpoint, port, body, key))) {
+	for _, candidate := range verificationKeyCandidates(configuredHandleKeys(cfg), keyID) {
+		if hmac.Equal([]byte(signature), []byte(signSnapshotV2(cfg.Endpoint, port, signBody, candidate.key))) {
 			verified = true
 		}
 	}
 	if !verified {
 		return snapshotHandle{}, fmt.Errorf("snapshot ID signature is invalid")
 	}
-	if !isLowerHex(parts[2], snapshotNameDigestHex) {
+	if !isLowerHex(digest, snapshotNameDigestHex) {
 		return snapshotHandle{}, fmt.Errorf("snapshot name suffix is invalid")
 	}
 	h := snapshotHandle{
 		Endpoint:        endpointHost(cfg.Endpoint),
 		RESTPort:        port,
-		SnapshotID:      parts[0],
-		SourceDirectory: parts[1],
-		NameSuffix:      qumuloSnapshotPrefix + parts[2],
+		SnapshotID:      snapshotID,
+		SourceDirectory: sourceDirectory,
+		NameSuffix:      qumuloSnapshotPrefix + digest,
 	}
 	if err := h.validateCommon(); err != nil {
 		return snapshotHandle{}, err
@@ -163,14 +327,30 @@ func decodeSnapshotHandleV2(raw string, cfg Config) (snapshotHandle, error) {
 
 func decodeSnapshotHandleV1(raw string, cfg Config) (snapshotHandle, error) {
 	encoded := strings.TrimPrefix(raw, snapshotHandlePrefix)
-	payloadPart, signature, ok := strings.Cut(encoded, ".")
+	parts := strings.Split(encoded, ".")
+	var keyID, payloadPart, signature string
+	switch len(parts) {
+	case 2:
+		payloadPart, signature = parts[0], parts[1]
+	case 3:
+		keyID, payloadPart, signature = parts[0], parts[1], parts[2]
+		if err := validateHandleKeyID(keyID); err != nil {
+			return snapshotHandle{}, fmt.Errorf("snapshot ID signature is invalid")
+		}
+	default:
+		return snapshotHandle{}, fmt.Errorf("snapshot ID signature is invalid")
+	}
+	signPayload := payloadPart
+	if keyID != "" {
+		signPayload = keyID + "." + payloadPart
+	}
 	verified := false
-	for _, key := range handleKeys(cfg) {
-		if hmac.Equal([]byte(signature), []byte(signPrefixedHandle(snapshotHandlePrefix, payloadPart, key))) {
+	for _, candidate := range verificationKeyCandidates(configuredHandleKeys(cfg), keyID) {
+		if hmac.Equal([]byte(signature), []byte(signPrefixedHandle(snapshotHandlePrefix, signPayload, candidate.key))) {
 			verified = true
 		}
 	}
-	if !ok || signature == "" || !verified {
+	if signature == "" || !verified {
 		return snapshotHandle{}, fmt.Errorf("snapshot ID signature is invalid")
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(payloadPart)
@@ -314,11 +494,15 @@ type volumeHandle struct {
 	BoundDirectory  bool     `json:"-"`
 }
 
-func (h volumeHandle) encode(key []byte) (string, error) {
+func (h volumeHandle) encode(key []byte, keyIDs ...string) (string, error) {
 	if len(key) < 32 {
 		return "", fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
 	}
 	if err := h.validate(); err != nil {
+		return "", err
+	}
+	keyID := resolvedHandleKeyID(key, keyIDs)
+	if err := validateHandleKeyID(keyID); err != nil {
 		return "", err
 	}
 	// 0.2.0 signs capacityBytes with omitempty. Its encoder therefore
@@ -341,28 +525,90 @@ func (h volumeHandle) encode(key []byte) (string, error) {
 		return "", fmt.Errorf("encode volume handle: %w", err)
 	}
 	payload := base64.RawURLEncoding.EncodeToString(raw)
-	signature := signVolumeHandle(payload, key)
-	return volumeHandlePrefix + payload + "." + signature, nil
+	if keyID == "" {
+		signature := signVolumeHandle(payload, key)
+		return volumeHandlePrefix + payload + "." + signature, nil
+	}
+	signedPart := keyID + "." + payload
+	signature := signPrefixedHandle(volumeHandlePrefix, signedPart, key)
+	return volumeHandlePrefix + signedPart + "." + signature, nil
 }
 
 func decodeVolumeHandle(raw string, cfg Config) (volumeHandle, error) {
-	if len(cfg.HandleKey) < 32 {
+	entries := configuredHandleKeys(cfg)
+	if len(entries) == 0 {
+		if cfg.Mode == "node" {
+			return decodeVolumeHandlePublic(raw, cfg)
+		}
 		return volumeHandle{}, fmt.Errorf("CSI handle signing key is unavailable")
 	}
 	if !strings.HasPrefix(raw, volumeHandlePrefix) {
 		return volumeHandle{}, fmt.Errorf("invalid volume ID format")
 	}
 	encoded := strings.TrimPrefix(raw, volumeHandlePrefix)
-	payloadPart, signature, ok := strings.Cut(encoded, ".")
+	parts := strings.Split(encoded, ".")
+	var keyID, payloadPart, signature string
+	switch len(parts) {
+	case 2:
+		payloadPart, signature = parts[0], parts[1]
+	case 3:
+		keyID, payloadPart, signature = parts[0], parts[1], parts[2]
+		if err := validateHandleKeyID(keyID); err != nil {
+			return volumeHandle{}, fmt.Errorf("invalid volume ID format")
+		}
+	default:
+		return volumeHandle{}, fmt.Errorf("invalid volume ID format")
+	}
+	if payloadPart == "" || signature == "" {
+		return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
+	}
+	signPayload := payloadPart
+	if keyID != "" {
+		signPayload = keyID + "." + payloadPart
+	}
 	verified := false
-	for _, key := range append([][]byte{cfg.HandleKey}, cfg.HandleVerificationKeys...) {
-		if len(key) >= 32 && hmac.Equal([]byte(signature), []byte(signVolumeHandle(payloadPart, key))) {
+	for _, candidate := range verificationKeyCandidates(entries, keyID) {
+		if hmac.Equal([]byte(signature), []byte(signPrefixedHandle(volumeHandlePrefix, signPayload, candidate.key))) {
 			verified = true
 		}
 	}
-	if !ok || signature == "" || !verified {
+	if !verified {
 		return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
 	}
+	return parseVolumeHandlePayload(payloadPart, cfg)
+}
+
+// decodeVolumeHandlePublic handles node mode when no handle key is configured.
+// The node cannot verify an HMAC without a key, but it still enforces the
+// exact handle schema, strict path/protocol validation and the configured
+// endpoint/data-server trust boundary before mounting anything.
+func decodeVolumeHandlePublic(raw string, cfg Config) (volumeHandle, error) {
+	if !strings.HasPrefix(raw, volumeHandlePrefix) {
+		return volumeHandle{}, fmt.Errorf("invalid volume ID format")
+	}
+	encoded := strings.TrimPrefix(raw, volumeHandlePrefix)
+	parts := strings.Split(encoded, ".")
+	var payloadPart string
+	switch len(parts) {
+	case 1:
+		payloadPart = parts[0]
+	case 2:
+		payloadPart = parts[0]
+	case 3:
+		if err := validateHandleKeyID(parts[0]); err != nil {
+			return volumeHandle{}, fmt.Errorf("invalid volume ID format")
+		}
+		payloadPart = parts[1]
+	default:
+		return volumeHandle{}, fmt.Errorf("invalid volume ID format")
+	}
+	if payloadPart == "" {
+		return volumeHandle{}, fmt.Errorf("invalid volume ID format")
+	}
+	return parseVolumeHandlePayload(payloadPart, cfg)
+}
+
+func parseVolumeHandlePayload(payloadPart string, cfg Config) (volumeHandle, error) {
 	payload, err := base64.RawURLEncoding.DecodeString(payloadPart)
 	if err != nil {
 		return volumeHandle{}, fmt.Errorf("decode volume ID: %w", err)
@@ -452,6 +698,96 @@ func (h volumeHandle) validate() error {
 		return fmt.Errorf("SMB share name is unsafe")
 	}
 	return nil
+}
+
+// decodeNodeVolumeHandle decodes a volume ID for node RPCs. With a configured
+// key it verifies the signature strictly. In keyless node mode it first tries
+// the public qv1 metadata and then, if needed, the VolumeContext published by
+// CreateVolume, always enforcing the same schema/path/protocol trust boundary.
+func decodeNodeVolumeHandle(volumeID string, volumeContext map[string]string, cfg Config) (volumeHandle, error) {
+	h, err := decodeVolumeHandle(volumeID, cfg)
+	if err == nil {
+		return h, nil
+	}
+	if cfg.Mode != "node" || len(configuredHandleKeys(cfg)) != 0 || len(volumeContext) == 0 {
+		return volumeHandle{}, err
+	}
+	fromContext, contextErr := volumeHandleFromVolumeContext(volumeContext, cfg)
+	if contextErr != nil {
+		return volumeHandle{}, err
+	}
+	return fromContext, nil
+}
+
+func volumeHandleFromVolumeContext(context map[string]string, cfg Config) (volumeHandle, error) {
+	if cfg.Mode != "node" {
+		return volumeHandle{}, fmt.Errorf("volume context fallback is only available in node mode")
+	}
+	if strings.TrimSpace(cfg.Endpoint) == "" {
+		return volumeHandle{}, fmt.Errorf("volume context requires a configured Qumulo endpoint")
+	}
+	port, err := configuredRESTPort(cfg.Endpoint, cfg.RESTPort)
+	if err != nil {
+		return volumeHandle{}, err
+	}
+	proto := protocol(strings.ToLower(strings.TrimSpace(context["protocol"])))
+	if proto != protocolNFS && proto != protocolSMB {
+		return volumeHandle{}, fmt.Errorf("volume context protocol must be nfs or smb")
+	}
+	server := strings.TrimSpace(context["server"])
+	if server == "" {
+		server = cfg.DataServer
+	}
+	if server == "" {
+		server = endpointHost(cfg.Endpoint)
+	}
+	if err := validateDataServer(server); err != nil {
+		return volumeHandle{}, err
+	}
+	expectedServer := cfg.DataServer
+	if expectedServer == "" {
+		expectedServer = endpointHost(cfg.Endpoint)
+	}
+	if !strings.EqualFold(endpointHost(server), endpointHost(expectedServer)) {
+		return volumeHandle{}, fmt.Errorf("volume context data server does not match this driver instance")
+	}
+	h := volumeHandle{
+		Protocol: proto,
+		Endpoint: cfg.Endpoint,
+		RESTPort: port,
+		Server:   server,
+	}
+	if proto == protocolNFS {
+		resource := strings.TrimSpace(context["exportPath"])
+		if resource == "" || strings.ContainsAny(resource, "\x00\r\n") || !strings.HasPrefix(resource, "/") || resource == "/" || path.Clean(resource) != resource {
+			return volumeHandle{}, fmt.Errorf("NFS export path in volume context is unsafe")
+		}
+		version := strings.TrimSpace(context["nfsVersion"])
+		if version == "" {
+			version = "4.1"
+		}
+		if version != "3" && version != "4.1" {
+			return volumeHandle{}, fmt.Errorf("NFS version in volume context is invalid")
+		}
+		h.ResourceName = resource
+		h.NFSVersion = version
+	} else {
+		resource := strings.TrimSpace(context["shareName"])
+		if resource == "" || strings.ContainsAny(resource, "\x00\r\n") || strings.Contains(resource, "\\") || strings.Trim(resource, "/") != resource {
+			return volumeHandle{}, fmt.Errorf("SMB share name in volume context is unsafe")
+		}
+		encrypted := true
+		if raw, ok := context["encryptionRequired"]; ok && strings.TrimSpace(raw) != "" {
+			parsed, err := strconv.ParseBool(strings.TrimSpace(raw))
+			if err != nil {
+				return volumeHandle{}, fmt.Errorf("SMB encryption flag in volume context is invalid")
+			}
+			encrypted = parsed
+		}
+		h.ResourceName = resource
+		h.SMBEncrypted = encrypted
+	}
+	return h, nil
 }
 
 func volumeResourceName(name string) string {

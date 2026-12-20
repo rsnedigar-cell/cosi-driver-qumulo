@@ -145,6 +145,8 @@ func (h legacy020Handle) validate() error {
 }
 
 func TestVolumeHandle020Interoperability(t *testing.T) {
+	clearHandleKeyIDHints()
+	t.Cleanup(clearHandleKeyIDHints)
 	cfg := Config{HandleKey: testHandleKey, Endpoint: "q.example", RESTPort: "8000", DataServer: "q.example"}
 	for _, proto := range []protocol{protocolNFS, protocolSMB} {
 		t.Run(string(proto), func(t *testing.T) {
@@ -189,6 +191,8 @@ func TestVolumeHandle020Interoperability(t *testing.T) {
 }
 
 func TestBoundVolumeHandleRejectsStrippedDirectoryOnDelete(t *testing.T) {
+	clearHandleKeyIDHints()
+	t.Cleanup(clearHandleKeyIDHints)
 	h := volumeHandle{Protocol: protocolNFS, Endpoint: "q.example", RESTPort: "8000", Server: "q.example", FSPath: "/vol/claim", DirectoryID: "dir-1", ResourceID: "1", ResourceName: "/exports/claim", NFSVersion: "4.1", SpecFingerprint: testSpecFingerprint, BoundDirectory: true}
 	id, err := h.encode(testHandleKey)
 	if err != nil {
@@ -213,5 +217,85 @@ func TestBoundVolumeHandleRejectsStrippedDirectoryOnDelete(t *testing.T) {
 	}
 	if err := (&qumuloBackend{conn: conn}).DeleteVolumeResource(context.Background(), got, false); !errors.Is(err, errVolumeIdentityChanged) {
 		t.Fatalf("stripped directory marker accepted: %v", err)
+	}
+}
+
+func TestFrozen020HandlesVerifyUnderDualKeyConfig(t *testing.T) {
+	clearHandleKeyIDHints()
+	t.Cleanup(clearHandleKeyIDHints)
+	oldKey := []byte(strings.Repeat("o", 32))
+	activeKey := []byte(strings.Repeat("n", 32))
+	h := legacy020Handle{Protocol: protocolNFS, Endpoint: "q.example", RESTPort: "8000", Server: "q.example", FSPath: "/vol/claim", DirectoryID: "dir-1", ResourceID: "1", ResourceName: "/exports/claim", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
+	legacy, err := h.encode(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		HandleKey: activeKey, HandleKeyID: "active-2026",
+		PreviousHandleKey: oldKey, PreviousHandleKeyID: "previous-2025",
+		Endpoint: "q.example", RESTPort: "8000", DataServer: "q.example",
+	}
+	if _, err := decodeLegacy020Handle(legacy, Config{HandleKey: oldKey, Endpoint: "q.example", RESTPort: "8000", DataServer: "q.example"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeVolumeHandle(legacy, cfg)
+	if err != nil || got.DirectoryID != h.DirectoryID || got.ResourceName != h.ResourceName {
+		t.Fatalf("legacy 0.2.0 handle rejected after rotation: %+v err=%v", got, err)
+	}
+	// Existing no-key-ID handles are also accepted when the previous key is
+	// provided through the legacy verification-key fields without an ID.
+	legacyConfig := cfg
+	legacyConfig.PreviousHandleKey, legacyConfig.PreviousHandleKeyID = nil, ""
+	legacyConfig.HandleVerificationKeys = [][]byte{oldKey}
+	if _, err := decodeVolumeHandle(legacy, legacyConfig); err != nil {
+		t.Fatalf("legacy handle with verification-only key rejected: %v", err)
+	}
+	// Keyed handles produced by this build still use the same signed body
+	// format for clients that understand key-ID metadata.
+	newID, err := volumeHandle{Protocol: protocolNFS, Endpoint: "q.example", RESTPort: "8000", Server: "q.example", FSPath: "/vol/claim", DirectoryID: "dir-1", ResourceID: "1", ResourceName: "/exports/claim", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}.encode(activeKey, "active-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := decodeVolumeHandle(newID, cfg); err != nil || got.DirectoryID != "dir-1" {
+		t.Fatalf("new keyed handle rejected: %+v err=%v", got, err)
+	}
+	if _, err := decodeVolumeHandle(legacy, Config{HandleKey: activeKey, HandleKeyID: "active-2026", Endpoint: "q.example", RESTPort: "8000", DataServer: "q.example"}); err == nil {
+		t.Fatal("legacy handle accepted after previous key was retired")
+	}
+}
+
+func TestLegacyNoKeyIDSnapshotHandlesWithDualKeys(t *testing.T) {
+	clearHandleKeyIDHints()
+	t.Cleanup(clearHandleKeyIDHints)
+	oldKey := []byte(strings.Repeat("o", 32))
+	activeKey := []byte(strings.Repeat("n", 32))
+	cfg := Config{
+		HandleKey: activeKey, HandleKeyID: "active-new",
+		PreviousHandleKey: oldKey, PreviousHandleKeyID: "previous-old",
+		Endpoint: "q.example", RESTPort: "8000", DataServer: "q.example",
+	}
+	h := snapshotHandle{Endpoint: "q.example", RESTPort: "8000", SnapshotID: "42", SourceDirectory: "file-7", NameSuffix: snapshotNameSuffix("snap-compat")}
+	legacyQS2, err := h.encode(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(legacyQS2, "previous-old") || !strings.HasPrefix(legacyQS2, "qs2:") {
+		t.Fatalf("old qs2 format changed: %q", legacyQS2)
+	}
+	if got, err := decodeSnapshotHandle(legacyQS2, cfg); err != nil || got.SnapshotID != "42" {
+		t.Fatalf("legacy qs2 rejected after rotation: %+v err=%v", got, err)
+	}
+	keyed, err := h.encode(activeKey, "active-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(keyed, "qs2:42.file-7.") || !strings.Contains(keyed, ".active-new.") {
+		t.Fatalf("keyed qs2 format unexpected: %q", keyed)
+	}
+	if got, err := decodeSnapshotHandle(keyed, cfg); err != nil || got.NameSuffix != h.NameSuffix {
+		t.Fatalf("keyed qs2 rejected: %+v err=%v", got, err)
+	}
+	if _, err := decodeSnapshotHandle(keyed, Config{HandleKey: activeKey, HandleKeyID: "wrong-id", Endpoint: "q.example", RESTPort: "8000"}); err == nil {
+		t.Fatal("key ID metadata mismatch accepted when configured IDs diverge")
 	}
 }

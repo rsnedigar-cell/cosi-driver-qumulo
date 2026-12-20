@@ -4,6 +4,7 @@
 package csidriver
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -53,8 +54,15 @@ type Config struct {
 	KubeletRoot                string
 	HandleKeyFile              string
 	HandleKey                  []byte
+	HandleKeyID                string
+	PreviousHandleKeyFile      string
+	PreviousHandleKeyFiles     []string
+	PreviousHandleKey          []byte
+	PreviousHandleKeys         [][]byte
+	PreviousHandleKeyID        string
 	HandleVerificationKeys     [][]byte
 	HandleVerificationKeyFiles []string
+	HandleVerificationKeyIDs   []string
 	DebugReflection            bool
 	MetricsAddress             string
 	// SnapshotsEnabled gates CSI snapshot support as one unit: capability
@@ -74,11 +82,36 @@ func ConfigFromEnv(version string) Config {
 	if dataServer == "" {
 		dataServer = endpointHost(endpoint)
 	}
+	mode := firstEnv("QUMULO_CSI_MODE", "controller")
+	handleKeyFile := strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_KEY_FILE"))
+	if mode != "node" && handleKeyFile == "" {
+		handleKeyFile = "/etc/qumulo/handle-key/key"
+	}
+	var handleKey []byte
+	if raw := strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_KEY")); raw != "" {
+		handleKey = []byte(raw)
+	}
+	var previousHandleKey []byte
+	var extraPreviousHandleKeys [][]byte
+	if raw := os.Getenv("QUMULO_CSI_HANDLE_PREVIOUS_KEY"); strings.TrimSpace(raw) != "" {
+		previousKeys := splitList(raw)
+		if len(previousKeys) > 0 {
+			previousHandleKey = []byte(previousKeys[0])
+			for _, key := range previousKeys[1:] {
+				extraPreviousHandleKeys = append(extraPreviousHandleKeys, []byte(key))
+			}
+		}
+	}
+	previousKeyFiles := splitList(os.Getenv("QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE"))
+	previousKeyFile := ""
+	if len(previousKeyFiles) > 0 {
+		previousKeyFile = previousKeyFiles[0]
+	}
 	cfg := Config{
 		Name:                       firstEnv("QUMULO_CSI_DRIVER_NAME", DefaultDriverName),
 		Version:                    version,
 		Address:                    firstEnv("CSI_ENDPOINT", DefaultControllerAddr),
-		Mode:                       firstEnv("QUMULO_CSI_MODE", "controller"),
+		Mode:                       mode,
 		NodeID:                     strings.TrimSpace(os.Getenv("NODE_ID")),
 		Endpoint:                   endpoint,
 		DataServer:                 dataServer,
@@ -91,7 +124,14 @@ func ConfigFromEnv(version string) Config {
 		DefaultAllowedNetworks:     splitList(os.Getenv("QUMULO_CSI_ALLOWED_NETWORKS")),
 		StateDir:                   firstEnv("QUMULO_CSI_STATE_DIR", "/var/lib/qumulo-csi"),
 		KubeletRoot:                firstEnv("KUBELET_ROOT_DIR", "/var/lib/kubelet"),
-		HandleKeyFile:              firstEnv("QUMULO_CSI_HANDLE_KEY_FILE", "/etc/qumulo/handle-key/key"),
+		HandleKeyFile:              handleKeyFile,
+		HandleKey:                  handleKey,
+		HandleKeyID:                strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_KEY_ID")),
+		PreviousHandleKeyFile:      previousKeyFile,
+		PreviousHandleKeyFiles:     previousKeyFiles,
+		PreviousHandleKey:          previousHandleKey,
+		PreviousHandleKeys:         extraPreviousHandleKeys,
+		PreviousHandleKeyID:        strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_PREVIOUS_KEY_ID")),
 		HandleVerificationKeyFiles: splitList(os.Getenv("QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES")),
 		DebugReflection:            envBool("QUMULO_CSI_DEBUG_REFLECTION", false),
 		MetricsAddress:             strings.TrimSpace(os.Getenv("QUMULO_CSI_METRICS_ADDRESS")),
@@ -125,39 +165,108 @@ func ConfigFromEnv(version string) Config {
 	return cfg
 }
 
-// LoadHandleKey loads the shared controller/node key used to authenticate
-// opaque CSI volume handles. Keeping it in a dedicated Secret lets node pods
-// verify handles without receiving Qumulo administrative credentials.
+// LoadHandleKey loads the active signing key and any verify-only previous keys
+// used to authenticate opaque CSI volume handles. Controller pods require an
+// active key; node pods can run without one (verifying only when a key is
+// explicitly supplied for a legacy deployment). Keeping these keys in a
+// dedicated Secret lets nodes authenticate handles without receiving Qumulo
+// administrative credentials.
 func (c *Config) LoadHandleKey() error {
+	nodeMode := c.Mode == "node"
 	load := func(file string) ([]byte, error) {
 		if file == "" {
+			if nodeMode {
+				return nil, nil
+			}
 			return nil, fmt.Errorf("CSI handle signing key file is required")
 		}
 		raw, err := os.ReadFile(file)
 		if err != nil {
+			if nodeMode && errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
 			return nil, fmt.Errorf("read CSI handle key: %w", err)
 		}
 		raw = []byte(strings.TrimSpace(string(raw)))
+		if len(raw) == 0 && nodeMode {
+			return nil, nil
+		}
 		if len(raw) < 32 {
 			return nil, fmt.Errorf("CSI handle key must contain at least 32 bytes")
 		}
 		return append([]byte(nil), raw...), nil
 	}
-	if len(c.HandleKey) < 32 {
-		key, err := load(c.HandleKeyFile)
+	if len(c.HandleKey) == 0 {
+		if c.HandleKeyFile != "" {
+			key, err := load(c.HandleKeyFile)
+			if err != nil {
+				return err
+			}
+			if len(key) >= 32 {
+				c.HandleKey = key
+			}
+		} else if c.Mode != "node" {
+			return fmt.Errorf("CSI handle signing key file is required")
+		}
+	} else if len(c.HandleKey) < 32 {
+		return fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
+	}
+	if len(c.PreviousHandleKey) > 0 && len(c.PreviousHandleKey) < 32 {
+		return fmt.Errorf("CSI previous handle key must contain at least 32 bytes")
+	}
+	seenFiles := map[string]bool{}
+	for _, file := range append([]string{c.PreviousHandleKeyFile}, c.PreviousHandleKeyFiles...) {
+		if file == "" || seenFiles[file] {
+			continue
+		}
+		seenFiles[file] = true
+		key, err := load(file)
 		if err != nil {
 			return err
 		}
-		c.HandleKey = key
+		if len(key) < 32 {
+			continue
+		}
+		if len(c.PreviousHandleKey) == 0 {
+			c.PreviousHandleKey = key
+			continue
+		}
+		if string(c.PreviousHandleKey) != string(key) {
+			addUniqueHandleKey(&c.PreviousHandleKeys, key)
+		}
 	}
 	for _, file := range c.HandleVerificationKeyFiles {
 		key, err := load(file)
 		if err != nil {
 			return err
 		}
-		c.HandleVerificationKeys = append(c.HandleVerificationKeys, key)
+		if len(key) >= 32 {
+			addUniqueHandleKey(&c.HandleVerificationKeys, key)
+		}
+	}
+	for _, key := range c.PreviousHandleKeys {
+		if len(key) < 32 {
+			return fmt.Errorf("CSI previous handle verification key must contain at least 32 bytes")
+		}
+	}
+	for _, key := range c.HandleVerificationKeys {
+		if len(key) < 32 {
+			return fmt.Errorf("CSI handle verification key must contain at least 32 bytes")
+		}
+	}
+	if len(c.HandleKey) >= 32 {
+		rememberHandleKeyID(c.HandleKey, c.HandleKeyID)
 	}
 	return nil
+}
+
+func addUniqueHandleKey(dst *[][]byte, key []byte) {
+	for _, existing := range *dst {
+		if string(existing) == string(key) {
+			return
+		}
+	}
+	*dst = append(*dst, append([]byte(nil), key...))
 }
 
 // Validate normalizes and validates the process-level trust boundary before
@@ -187,13 +296,42 @@ func (c *Config) Validate() error {
 		c.DefaultAllowedNetworks = nil
 		c.SnapshotsEnabled = false
 	}
-	if len(c.HandleKey) < 32 {
-		return fmt.Errorf("CSI handle signing key is unavailable")
+	if c.Mode != "node" {
+		if len(c.HandleKey) < 32 {
+			return fmt.Errorf("CSI handle signing key is unavailable")
+		}
+	} else if len(c.HandleKey) > 0 && len(c.HandleKey) < 32 {
+		return fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
+	}
+	if len(c.PreviousHandleKey) > 0 && len(c.PreviousHandleKey) < 32 {
+		return fmt.Errorf("CSI previous handle key must contain at least 32 bytes")
+	}
+	for _, key := range c.PreviousHandleKeys {
+		if len(key) < 32 {
+			return fmt.Errorf("CSI previous handle verification key must contain at least 32 bytes")
+		}
 	}
 	for _, key := range c.HandleVerificationKeys {
 		if len(key) < 32 {
 			return fmt.Errorf("CSI handle verification key must contain at least 32 bytes")
 		}
+	}
+	if err := validateHandleKeyID(c.HandleKeyID); err != nil {
+		return fmt.Errorf("CSI handle key ID: %w", err)
+	}
+	if err := validateHandleKeyID(c.PreviousHandleKeyID); err != nil {
+		return fmt.Errorf("CSI previous handle key ID: %w", err)
+	}
+	if len(c.HandleVerificationKeyIDs) > len(c.HandleVerificationKeys) {
+		return fmt.Errorf("CSI handle verification key IDs exceed verification keys")
+	}
+	for _, id := range c.HandleVerificationKeyIDs {
+		if err := validateHandleKeyID(id); err != nil {
+			return fmt.Errorf("CSI handle verification key ID: %w", err)
+		}
+	}
+	if len(c.HandleKey) >= 32 {
+		rememberHandleKeyID(c.HandleKey, c.HandleKeyID)
 	}
 	if _, _, err := parseCSIAddress(c.Address); err != nil {
 		return err
@@ -296,6 +434,9 @@ var volumeParameterKeys = map[string]struct{}{
 const kubernetesReservedParameterPrefix = "csi.storage.k8s.io/"
 
 func parseVolumeOptions(cfg Config, name string, params map[string]string) (volumeOptions, error) {
+	if len(cfg.HandleKey) >= 32 {
+		rememberHandleKeyID(cfg.HandleKey, cfg.HandleKeyID)
+	}
 	for key := range params {
 		if strings.HasPrefix(key, kubernetesReservedParameterPrefix) {
 			continue

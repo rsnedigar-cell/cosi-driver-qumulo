@@ -18,6 +18,48 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
+	if !d.nodeEnabled() {
+		return nil, status.Error(codes.Unimplemented, "node service is disabled")
+	}
+	if strings.TrimSpace(req.GetVolumeId()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
+	}
+	if strings.TrimSpace(req.GetStagingTargetPath()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "staging target path is required")
+	}
+	if err := validateTargetPath(d.cfg.KubeletRoot, req.GetStagingTargetPath()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	h, err := decodeNodeVolumeHandle(req.GetVolumeId(), req.GetVolumeContext(), d.cfg)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validateVolumeCapabilities(h.Protocol, []*csi.VolumeCapability{req.GetVolumeCapability()}); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if len(req.GetVolumeContext()) > 0 && !volumeContextCompatible(req.GetVolumeContext(), volumeContextForHandle(h)) {
+		return nil, status.Error(codes.InvalidArgument, "volume context does not match the volume handle")
+	}
+	return &csi.NodeStageVolumeResponse{}, nil
+}
+
+func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
+	if !d.nodeEnabled() {
+		return nil, status.Error(codes.Unimplemented, "node service is disabled")
+	}
+	if strings.TrimSpace(req.GetVolumeId()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
+	}
+	if strings.TrimSpace(req.GetStagingTargetPath()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "staging target path is required")
+	}
+	if err := validateTargetPath(d.cfg.KubeletRoot, req.GetStagingTargetPath()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return &csi.NodeUnstageVolumeResponse{}, nil
+}
+
 func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
 	if !d.nodeEnabled() {
 		return nil, status.Error(codes.Unimplemented, "node service is disabled")
@@ -33,7 +75,7 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	}
 	targetState, unlockTarget := d.lockNodeTarget(req.GetTargetPath())
 	defer unlockTarget()
-	h, err := decodeVolumeHandle(req.GetVolumeId(), d.cfg)
+	h, err := decodeNodeVolumeHandle(req.GetVolumeId(), req.GetVolumeContext(), d.cfg)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
