@@ -1,6 +1,7 @@
 package csidriver
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -34,7 +35,71 @@ const (
 	snapshotNameDigestHex = 32
 	// maxCSIIdentifierBytes is the CSI v1.13 general string size limit.
 	maxCSIIdentifierBytes = 128
+	// volumeHandleEd25519Marker separates the signed JSON volume handle from
+	// the optional asymmetric signature inside the base64 payload. Older
+	// decoders parse the leading JSON value and ignore the trailing bytes.
+	volumeHandleEd25519Marker = "\ned25519:"
 )
+
+// deriveHandleVerifyPublicKey deterministically derives the Ed25519 public
+// key paired with a CSI handle signing key. Nodes can verify handles with
+// this key alone (no Qumulo administrative or HMAC key material).
+func deriveHandleVerifyPublicKey(key []byte) ed25519.PublicKey {
+	if len(key) < 32 {
+		return nil
+	}
+	seed := sha256.Sum256(key)
+	privateKey := ed25519.NewKeyFromSeed(seed[:])
+	return append(ed25519.PublicKey(nil), privateKey.Public().(ed25519.PublicKey)...)
+}
+
+func deriveHandleSigningKey(key []byte) ed25519.PrivateKey {
+	if len(key) < 32 {
+		return nil
+	}
+	seed := sha256.Sum256(key)
+	return ed25519.NewKeyFromSeed(seed[:])
+}
+
+func parseHandleVerifyPubKey(raw []byte) ([]byte, error) {
+	if len(raw) == ed25519.PublicKeySize {
+		return append([]byte(nil), raw...), nil
+	}
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return nil, fmt.Errorf("CSI handle verification public key is empty")
+	}
+	if decoded, err := hex.DecodeString(text); err == nil && len(decoded) == ed25519.PublicKeySize {
+		return decoded, nil
+	}
+	for _, encoding := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if decoded, err := encoding.DecodeString(text); err == nil && len(decoded) == ed25519.PublicKeySize {
+			return decoded, nil
+		}
+	}
+	return nil, fmt.Errorf("CSI handle verification public key must be a 32-byte Ed25519 key encoded as raw bytes, hex, or base64")
+}
+
+func configuredHandleVerifyPubKey(cfg Config) ([]byte, error) {
+	if len(cfg.HandleVerifyPubKey) > 0 {
+		return parseHandleVerifyPubKey(cfg.HandleVerifyPubKey)
+	}
+	if len(cfg.HandleKey) >= 32 {
+		return deriveHandleVerifyPublicKey(cfg.HandleKey), nil
+	}
+	return nil, nil
+}
+
+func volumeHandleEd25519Message(keyID string, jsonPayload []byte) []byte {
+	message := make([]byte, 0, len(volumeHandlePrefix)+len(keyID)+1+len(jsonPayload))
+	message = append(message, volumeHandlePrefix...)
+	message = append(message, keyID...)
+	message = append(message, 0)
+	message = append(message, jsonPayload...)
+	return message
+}
 
 type snapshotHandle struct {
 	Endpoint        string `json:"endpoint"`
@@ -205,6 +270,7 @@ func configuredHandleKeys(cfg Config) []handleKeyEntry {
 	for _, key := range cfg.PreviousHandleKeys {
 		add(cfg.PreviousHandleKeyID, key)
 	}
+	add(cfg.NextHandleKeyID, cfg.NextHandleKey)
 	if len(cfg.HandleKey) >= 32 {
 		rememberHandleKeyID(cfg.HandleKey, cfg.HandleKeyID)
 	}
@@ -524,20 +590,49 @@ func (h volumeHandle) encode(key []byte, keyIDs ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("encode volume handle: %w", err)
 	}
-	payload := base64.RawURLEncoding.EncodeToString(raw)
-	if keyID == "" {
-		signature := signVolumeHandle(payload, key)
-		return volumeHandlePrefix + payload + "." + signature, nil
+	privateKey := deriveHandleSigningKey(key)
+	if len(privateKey) == 0 {
+		return "", fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
 	}
-	signedPart := keyID + "." + payload
-	signature := signPrefixedHandle(volumeHandlePrefix, signedPart, key)
-	return volumeHandlePrefix + signedPart + "." + signature, nil
+	// JSON permits trailing whitespace after the top-level object, which
+	// legacy strict decoders ignore. Use a small deterministic whitespace
+	// padding so the trailing HMAC character is canonical and fixed ("A");
+	// this also makes accidental edits of the opaque HMAC field detectable by
+	// verify-only nodes that do not possess the HMAC key.
+	var lastID string
+	for attempt := 0; attempt < 256; attempt++ {
+		signedJSON := make([]byte, 0, len(raw)+attempt)
+		signedJSON = append(signedJSON, raw...)
+		for i := 0; i < attempt; i++ {
+			signedJSON = append(signedJSON, ' ')
+		}
+		asymmetricSignature := ed25519.Sign(privateKey, volumeHandleEd25519Message(keyID, signedJSON))
+		payloadBytes := make([]byte, 0, len(signedJSON)+len(volumeHandleEd25519Marker)+base64.RawURLEncoding.EncodedLen(len(asymmetricSignature)))
+		payloadBytes = append(payloadBytes, signedJSON...)
+		payloadBytes = append(payloadBytes, volumeHandleEd25519Marker...)
+		payloadBytes = append(payloadBytes, base64.RawURLEncoding.EncodeToString(asymmetricSignature)...)
+		payload := base64.RawURLEncoding.EncodeToString(payloadBytes)
+		signedPart := payload
+		if keyID != "" {
+			signedPart = keyID + "." + payload
+		}
+		signature := signPrefixedHandle(volumeHandlePrefix, signedPart, key)
+		lastID = volumeHandlePrefix + signedPart + "." + signature
+		if signature[len(signature)-1] == 'A' {
+			return lastID, nil
+		}
+	}
+	return lastID, nil
 }
 
 func decodeVolumeHandle(raw string, cfg Config) (volumeHandle, error) {
 	entries := configuredHandleKeys(cfg)
-	if len(entries) == 0 {
-		if cfg.Mode == "node" {
+	publicKey, pubErr := configuredHandleVerifyPubKey(cfg)
+	if pubErr != nil {
+		return volumeHandle{}, pubErr
+	}
+	if len(entries) == 0 && len(publicKey) == 0 {
+		if cfg.Mode == "node" && cfg.AllowUnverifiedNodeHandles {
 			return decodeVolumeHandlePublic(raw, cfg)
 		}
 		return volumeHandle{}, fmt.Errorf("CSI handle signing key is unavailable")
@@ -566,16 +661,74 @@ func decodeVolumeHandle(raw string, cfg Config) (volumeHandle, error) {
 	if keyID != "" {
 		signPayload = keyID + "." + payloadPart
 	}
-	verified := false
-	for _, candidate := range verificationKeyCandidates(entries, keyID) {
+	candidates := verificationKeyCandidates(entries, keyID)
+	hmacVerified := false
+	for _, candidate := range candidates {
 		if hmac.Equal([]byte(signature), []byte(signPrefixedHandle(volumeHandlePrefix, signPayload, candidate.key))) {
-			verified = true
+			hmacVerified = true
 		}
 	}
-	if !verified {
-		return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(payloadPart)
+	if err != nil {
+		return volumeHandle{}, fmt.Errorf("decode volume ID: %w", err)
 	}
-	return parseVolumeHandlePayload(payloadPart, cfg)
+	jsonPayload, asymmetricSignature, err := splitVolumeHandlePayload(payloadBytes)
+	if err != nil {
+		return volumeHandle{}, err
+	}
+	asymmetricVerified := false
+	if len(publicKey) == ed25519.PublicKeySize && len(asymmetricSignature) == ed25519.SignatureSize {
+		asymmetricVerified = ed25519.Verify(ed25519.PublicKey(publicKey), volumeHandleEd25519Message(keyID, jsonPayload), asymmetricSignature)
+	}
+	explicitPubKey := len(cfg.HandleVerifyPubKey) > 0
+	if !hmacVerified {
+		if !asymmetricVerified {
+			return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
+		}
+		// An auto-derived public key is only a convenience mirror of the
+		// configured HMAC key. If that HMAC key did not verify the handle,
+		// a valid Ed25519 payload signature must not mask a corrupted HMAC
+		// field or key-ID rotation mismatch.
+		if !explicitPubKey && len(candidates) > 0 {
+			return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
+		}
+		if len(entries) == 0 && !validHandleHMACSignature(signature) {
+			return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
+		}
+	}
+	return parseVolumeHandleJSON(jsonPayload, cfg)
+}
+
+func splitVolumeHandlePayload(payload []byte) ([]byte, []byte, error) {
+	index := strings.IndexByte(string(payload), '\n')
+	if index < 0 {
+		return payload, nil, nil
+	}
+	marker := "ed25519:"
+	rest := string(payload[index+1:])
+	if !strings.HasPrefix(rest, marker) {
+		return nil, nil, fmt.Errorf("volume ID signature is invalid")
+	}
+	encodedSignature := strings.TrimPrefix(rest, marker)
+	if encodedSignature == "" {
+		return nil, nil, fmt.Errorf("volume ID signature is invalid")
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(encodedSignature)
+	if err != nil || len(signature) != ed25519.SignatureSize {
+		return nil, nil, fmt.Errorf("volume ID signature is invalid")
+	}
+	return payload[:index], signature, nil
+}
+
+func validHandleHMACSignature(signature string) bool {
+	if len(signature) != base64.RawURLEncoding.EncodedLen(sha256.Size) {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(signature)
+	if err != nil || len(decoded) != sha256.Size {
+		return false
+	}
+	return base64.RawURLEncoding.EncodeToString(decoded) == signature
 }
 
 // decodeVolumeHandlePublic handles node mode when no handle key is configured.
@@ -613,6 +766,14 @@ func parseVolumeHandlePayload(payloadPart string, cfg Config) (volumeHandle, err
 	if err != nil {
 		return volumeHandle{}, fmt.Errorf("decode volume ID: %w", err)
 	}
+	jsonPayload, _, err := splitVolumeHandlePayload(payload)
+	if err != nil {
+		return volumeHandle{}, err
+	}
+	return parseVolumeHandleJSON(jsonPayload, cfg)
+}
+
+func parseVolumeHandleJSON(payload []byte, cfg Config) (volumeHandle, error) {
 	var wire struct {
 		volumeHandle
 		Capacity *int64 `json:"capacityBytes"`
@@ -700,16 +861,26 @@ func (h volumeHandle) validate() error {
 	return nil
 }
 
-// decodeNodeVolumeHandle decodes a volume ID for node RPCs. With a configured
-// key it verifies the signature strictly. In keyless node mode it first tries
-// the public qv1 metadata and then, if needed, the VolumeContext published by
-// CreateVolume, always enforcing the same schema/path/protocol trust boundary.
+// decodeNodeVolumeHandle decodes and cryptographically authenticates a volume
+// ID for node RPCs. Verification requires either an HMAC HandleKey or an
+// Ed25519 HandleVerifyPubKey signature. Without either, node RPCs fail closed
+// unless AllowUnverifiedNodeHandles explicitly opts into legacy migration; an
+// unverified caller-supplied VolumeContext is never used implicitly.
 func decodeNodeVolumeHandle(volumeID string, volumeContext map[string]string, cfg Config) (volumeHandle, error) {
 	h, err := decodeVolumeHandle(volumeID, cfg)
 	if err == nil {
 		return h, nil
 	}
-	if cfg.Mode != "node" || len(configuredHandleKeys(cfg)) != 0 || len(volumeContext) == 0 {
+	if cfg.Mode != "node" || !cfg.AllowUnverifiedNodeHandles {
+		return volumeHandle{}, err
+	}
+	if strings.HasPrefix(volumeID, volumeHandlePrefix) {
+		if publicHandle, publicErr := decodeVolumeHandlePublic(volumeID, cfg); publicErr == nil {
+			return publicHandle, nil
+		}
+		return volumeHandle{}, err
+	}
+	if len(volumeContext) == 0 {
 		return volumeHandle{}, err
 	}
 	fromContext, contextErr := volumeHandleFromVolumeContext(volumeContext, cfg)

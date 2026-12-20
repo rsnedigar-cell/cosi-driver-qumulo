@@ -55,14 +55,23 @@ type Config struct {
 	HandleKeyFile              string
 	HandleKey                  []byte
 	HandleKeyID                string
+	HandleVerifyPubKey         []byte
+	HandleVerifyPubKeyFile     string
 	PreviousHandleKeyFile      string
 	PreviousHandleKeyFiles     []string
 	PreviousHandleKey          []byte
 	PreviousHandleKeys         [][]byte
 	PreviousHandleKeyID        string
+	NextHandleKeyFile          string
+	NextHandleKey              []byte
+	NextHandleKeyID            string
 	HandleVerificationKeys     [][]byte
 	HandleVerificationKeyFiles []string
 	HandleVerificationKeyIDs   []string
+	// AllowUnverifiedNodeHandles is an explicit legacy-migration escape hatch
+	// for node mounts whose volume handle predates cryptographic verification.
+	// It is never enabled implicitly.
+	AllowUnverifiedNodeHandles bool
 	DebugReflection            bool
 	MetricsAddress             string
 	// SnapshotsEnabled gates CSI snapshot support as one unit: capability
@@ -90,6 +99,10 @@ func ConfigFromEnv(version string) Config {
 	var handleKey []byte
 	if raw := strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_KEY")); raw != "" {
 		handleKey = []byte(raw)
+	}
+	var nextHandleKey []byte
+	if raw := strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_NEXT_KEY")); raw != "" {
+		nextHandleKey = []byte(raw)
 	}
 	var previousHandleKey []byte
 	var extraPreviousHandleKeys [][]byte
@@ -127,15 +140,32 @@ func ConfigFromEnv(version string) Config {
 		HandleKeyFile:              handleKeyFile,
 		HandleKey:                  handleKey,
 		HandleKeyID:                strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_KEY_ID")),
+		HandleVerifyPubKey:         []byte(strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_VERIFY_PUBKEY"))),
+		HandleVerifyPubKeyFile:     strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE")),
 		PreviousHandleKeyFile:      previousKeyFile,
 		PreviousHandleKeyFiles:     previousKeyFiles,
 		PreviousHandleKey:          previousHandleKey,
 		PreviousHandleKeys:         extraPreviousHandleKeys,
 		PreviousHandleKeyID:        strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_PREVIOUS_KEY_ID")),
+		NextHandleKeyFile:          strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_NEXT_KEY_FILE")),
+		NextHandleKey:              nextHandleKey,
+		NextHandleKeyID:            strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_NEXT_KEY_ID")),
 		HandleVerificationKeyFiles: splitList(os.Getenv("QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES")),
+		AllowUnverifiedNodeHandles: envBool("QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES", false),
 		DebugReflection:            envBool("QUMULO_CSI_DEBUG_REFLECTION", false),
 		MetricsAddress:             strings.TrimSpace(os.Getenv("QUMULO_CSI_METRICS_ADDRESS")),
 		RestoreTimeout:             DefaultRestoreTimeout,
+	}
+	if len(cfg.HandleVerifyPubKey) > 0 {
+		pub, err := parseHandleVerifyPubKey(cfg.HandleVerifyPubKey)
+		if err != nil {
+			cfg.configErrors = append(cfg.configErrors, err.Error())
+		} else {
+			cfg.HandleVerifyPubKey = pub
+		}
+	}
+	if len(cfg.HandleVerifyPubKey) == 0 && len(cfg.HandleKey) >= 32 {
+		cfg.HandleVerifyPubKey = deriveHandleVerifyPublicKey(cfg.HandleKey)
 	}
 	if raw := strings.TrimSpace(os.Getenv("QUMULO_CSI_SNAPSHOTS_ENABLED")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
@@ -254,6 +284,41 @@ func (c *Config) LoadHandleKey() error {
 			return fmt.Errorf("CSI handle verification key must contain at least 32 bytes")
 		}
 	}
+	if len(c.NextHandleKey) == 0 && c.NextHandleKeyFile != "" {
+		key, err := load(c.NextHandleKeyFile)
+		if err != nil {
+			return err
+		}
+		if len(key) >= 32 {
+			c.NextHandleKey = key
+		}
+	}
+	if len(c.NextHandleKey) > 0 && len(c.NextHandleKey) < 32 {
+		return fmt.Errorf("CSI next handle key must contain at least 32 bytes")
+	}
+	if len(c.HandleVerifyPubKey) == 0 && c.HandleVerifyPubKeyFile != "" {
+		raw, err := os.ReadFile(c.HandleVerifyPubKeyFile)
+		if err != nil {
+			if !(nodeMode && errors.Is(err, os.ErrNotExist)) {
+				return fmt.Errorf("read CSI handle verification public key: %w", err)
+			}
+		} else if len(raw) == 32 || strings.TrimSpace(string(raw)) != "" {
+			pub, err := parseHandleVerifyPubKey(raw)
+			if err != nil {
+				return err
+			}
+			c.HandleVerifyPubKey = pub
+		}
+	}
+	if len(c.HandleVerifyPubKey) > 0 {
+		pub, err := parseHandleVerifyPubKey(c.HandleVerifyPubKey)
+		if err != nil {
+			return err
+		}
+		c.HandleVerifyPubKey = pub
+	} else if len(c.HandleKey) >= 32 {
+		c.HandleVerifyPubKey = deriveHandleVerifyPublicKey(c.HandleKey)
+	}
 	if len(c.HandleKey) >= 32 {
 		rememberHandleKeyID(c.HandleKey, c.HandleKeyID)
 	}
@@ -315,6 +380,21 @@ func (c *Config) Validate() error {
 		if len(key) < 32 {
 			return fmt.Errorf("CSI handle verification key must contain at least 32 bytes")
 		}
+	}
+	if len(c.NextHandleKey) > 0 && len(c.NextHandleKey) < 32 {
+		return fmt.Errorf("CSI next handle key must contain at least 32 bytes")
+	}
+	if err := validateHandleKeyID(c.NextHandleKeyID); err != nil {
+		return fmt.Errorf("CSI next handle key ID: %w", err)
+	}
+	if len(c.HandleVerifyPubKey) > 0 {
+		pub, err := parseHandleVerifyPubKey(c.HandleVerifyPubKey)
+		if err != nil {
+			return fmt.Errorf("CSI handle verification public key: %w", err)
+		}
+		c.HandleVerifyPubKey = pub
+	} else if len(c.HandleKey) >= 32 {
+		c.HandleVerifyPubKey = deriveHandleVerifyPublicKey(c.HandleKey)
 	}
 	if err := validateHandleKeyID(c.HandleKeyID); err != nil {
 		return fmt.Errorf("CSI handle key ID: %w", err)
@@ -682,11 +762,28 @@ func sameEndpoint(a, b string) bool {
 	return strings.EqualFold(endpointHost(a), endpointHost(b))
 }
 
+// bracketBareIPv6Host brackets an unbracketed IPv6 literal so it can be
+// passed to net.SplitHostPort or url.Parse without mistaking its final hex
+// group for a port number. Hostnames, IPv4 literals and already-bracketed
+// values are returned unchanged.
+func bracketBareIPv6Host(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.HasPrefix(raw, "[") {
+		return raw
+	}
+	if ip := net.ParseIP(raw); ip != nil && strings.Contains(raw, ":") {
+		return "[" + raw + "]"
+	}
+	return raw
+}
+
 func endpointHost(raw string) string {
 	raw = strings.TrimSpace(raw)
-	raw = strings.TrimPrefix(raw, "https://")
-	raw = strings.TrimPrefix(raw, "http://")
+	if i := strings.Index(raw, "://"); i >= 0 {
+		raw = raw[i+3:]
+	}
 	raw = strings.TrimRight(raw, "/")
+	raw = bracketBareIPv6Host(raw)
 	if host, _, err := net.SplitHostPort(raw); err == nil {
 		return strings.Trim(host, "[]")
 	}
@@ -695,9 +792,13 @@ func endpointHost(raw string) string {
 
 func configuredRESTPort(endpoint, fallback string) (string, error) {
 	raw := strings.TrimSpace(endpoint)
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
+	scheme := "https://"
+	hostPart := raw
+	if i := strings.Index(raw, "://"); i >= 0 {
+		scheme = raw[:i+3]
+		hostPart = raw[i+3:]
 	}
+	raw = scheme + bracketBareIPv6Host(hostPart)
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" {
 		return "", fmt.Errorf("invalid Qumulo endpoint %q", endpoint)

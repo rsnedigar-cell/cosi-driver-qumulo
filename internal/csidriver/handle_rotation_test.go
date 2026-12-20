@@ -221,6 +221,7 @@ func TestNodeModeServesWithoutHandleKey(t *testing.T) {
 		Endpoint: "q.example", DataServer: "q-data.example", RESTPort: "8000",
 		Address:     "unix://" + filepath.Join(root, "csi.sock"),
 		KubeletRoot: root, StateDir: filepath.Join(root, "state"),
+		AllowUnverifiedNodeHandles: true,
 	}
 	if len(cfg.HandleKey) != 0 {
 		t.Fatal("test config unexpectedly has a handle key")
@@ -289,6 +290,7 @@ func TestNodeModeServesWithoutHandleKey(t *testing.T) {
 	}
 	// A node pod with a key still verifies strictly and rejects tampering.
 	cfg.HandleKey = testHandleKey
+	cfg.AllowUnverifiedNodeHandles = false
 	d2 := New(cfg, nil)
 	d2.mounter = &fakeMounter{}
 	if _, err := d2.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
@@ -311,6 +313,7 @@ func TestNodeModeKeylessUsesVolumeContextSafely(t *testing.T) {
 		Name: DefaultDriverName, Version: "test", Mode: "node", NodeID: "node-a",
 		Endpoint: "q.example", DataServer: "q-data.example", RESTPort: "8000",
 		KubeletRoot: root, StateDir: root,
+		AllowUnverifiedNodeHandles: true,
 	}
 	target := filepath.Join(root, "pods", "pod-a", "volumes", "target")
 	volumeContext := map[string]string{
@@ -336,5 +339,303 @@ func TestNodeModeKeylessUsesVolumeContextSafely(t *testing.T) {
 		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("unsafe volume context accepted: %v", err)
+	}
+}
+
+func tamperVolumeHandlePayload(raw string) string {
+	encoded := strings.TrimPrefix(raw, volumeHandlePrefix)
+	payload, signature, ok := strings.Cut(encoded, ".")
+	if !ok || len(payload) < 2 {
+		return raw + "x"
+	}
+	bytes := []byte(payload)
+	index := len(bytes) / 2
+	if bytes[index] == 'A' {
+		bytes[index] = 'B'
+	} else {
+		bytes[index] = 'A'
+	}
+	return volumeHandlePrefix + string(bytes) + "." + signature
+}
+
+func TestNodeEd25519VerifyPubKeyAcceptsControllerHandleAndRejectsForgery(t *testing.T) {
+	clearHandleKeyIDHints()
+	t.Cleanup(clearHandleKeyIDHints)
+	controllerKey := []byte(strings.Repeat("c", 32))
+	controllerConfig := Config{
+		Name: DefaultDriverName, Mode: "controller", Address: DefaultControllerAddr,
+		Endpoint: "q.example", RESTPort: "8000", DataServer: "q-data.example",
+		BasePath: "/k8s-volumes", HandleKey: controllerKey, HandleKeyID: "controller-2026",
+	}
+	if err := controllerConfig.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(controllerConfig.HandleVerifyPubKey) != 32 {
+		t.Fatalf("controller did not derive verify public key: %q", controllerConfig.HandleVerifyPubKey)
+	}
+	h := volumeHandle{
+		Protocol: protocolNFS, Endpoint: "q.example", RESTPort: "8000", Server: "q-data.example",
+		FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a",
+		ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1",
+	}
+	volumeID, err := h.encode(controllerConfig.HandleKey, controllerConfig.HandleKeyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := secureTempDir(t)
+	nodeCfg := Config{
+		Name: DefaultDriverName, Version: "test", Mode: "node", NodeID: "node-a",
+		Endpoint: "q.example", DataServer: "q-data.example", RESTPort: "8000",
+		Address:     "unix://" + filepath.Join(root, "csi.sock"),
+		KubeletRoot: root, StateDir: filepath.Join(root, "state"),
+		HandleVerifyPubKey: controllerConfig.HandleVerifyPubKey,
+	}
+	if len(nodeCfg.HandleKey) != 0 {
+		t.Fatal("test node unexpectedly has an HMAC key")
+	}
+	if err := nodeCfg.Validate(); err != nil {
+		t.Fatalf("Ed25519 node config rejected: %v", err)
+	}
+	if got, err := decodeVolumeHandle(volumeID, nodeCfg); err != nil || got.ResourceName != h.ResourceName {
+		t.Fatalf("Ed25519 node failed to verify controller handle: %+v %v", got, err)
+	}
+	mounter := &fakeMounter{}
+	d := New(nodeCfg, nil)
+	d.mounter = mounter
+	staging := filepath.Join(root, "pods", "pod-a", "volumes", "staging")
+	if _, err := d.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+		VolumeId: volumeID, StagingTargetPath: staging,
+		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	}); err != nil {
+		t.Fatalf("Ed25519 NodeStageVolume: %v", err)
+	}
+	target := filepath.Join(root, "pods", "pod-a", "volumes", "target")
+	if _, err := d.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId: volumeID, TargetPath: target,
+		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	}); err != nil {
+		t.Fatalf("Ed25519 NodePublishVolume: %v", err)
+	}
+	if mounter.mountSource != "q-data.example:/exports/a" {
+		t.Fatalf("unexpected Ed25519 mount source %q", mounter.mountSource)
+	}
+	// Tampering the signed payload must fail Ed25519 verification.
+	if _, err := decodeVolumeHandle(tamperVolumeHandlePayload(volumeID), nodeCfg); err == nil {
+		t.Fatal("Ed25519 node accepted a tampered handle payload")
+	}
+	// A forged handle signed by a different controller key must be rejected.
+	forgedKey := []byte(strings.Repeat("f", 32))
+	forgedID, err := h.encode(forgedKey, "controller-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId: forgedID, TargetPath: filepath.Join(root, "pods", "pod-b", "volumes", "target"),
+		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Ed25519 node accepted forged handle: %v", err)
+	}
+	// A forged static-PV handle with matching caller-supplied VolumeContext
+	// must not silently bypass cryptographic verification.
+	if _, err := d.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId: "pv-forged-static", TargetPath: filepath.Join(root, "pods", "pod-c", "volumes", "target"),
+		VolumeContext: map[string]string{
+			"protocol": "nfs", "server": "q-data.example", "exportPath": "/exports/a", "nfsVersion": "4.1",
+		},
+		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Ed25519 node accepted unverified static-PV volume context: %v", err)
+	}
+}
+
+func TestNodeRejectsUnverifiedHandlesUnlessExplicitlyAllowed(t *testing.T) {
+	root := secureTempDir(t)
+	baseCfg := Config{
+		Name: DefaultDriverName, Version: "test", Mode: "node", NodeID: "node-a",
+		Endpoint: "q.example", DataServer: "q-data.example", RESTPort: "8000",
+		Address:     "unix://" + filepath.Join(root, "csi.sock"),
+		KubeletRoot: root, StateDir: filepath.Join(root, "state"),
+	}
+	h := volumeHandle{
+		Protocol: protocolNFS, Endpoint: "q.example", RESTPort: "8000", Server: "q-data.example",
+		FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a",
+		ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1",
+	}
+	volumeID, err := h.encode(testHandleKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeVolumeHandle(volumeID, baseCfg); err == nil {
+		t.Fatal("keyless node decoded handle by default")
+	}
+	d := New(baseCfg, nil)
+	d.mounter = &fakeMounter{}
+	if _, err := d.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+		VolumeId: volumeID, StagingTargetPath: filepath.Join(root, "pods", "pod-a", "volumes", "staging"),
+		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("keyless NodeStageVolume did not fail closed: %v", err)
+	}
+	if _, err := d.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId: volumeID, TargetPath: filepath.Join(root, "pods", "pod-a", "volumes", "target"),
+		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("keyless NodePublishVolume did not fail closed: %v", err)
+	}
+	safeContext := map[string]string{
+		"protocol": "nfs", "server": "q-data.example", "exportPath": "/exports/a", "nfsVersion": "4.1",
+	}
+	if _, err := d.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId: "pv-legacy-static", TargetPath: filepath.Join(root, "pods", "pod-b", "volumes", "target"),
+		VolumeContext:    safeContext,
+		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("keyless node silently accepted caller-supplied VolumeContext: %v", err)
+	}
+
+	allowed := baseCfg
+	allowed.AllowUnverifiedNodeHandles = true
+	if _, err := decodeVolumeHandle(volumeID, allowed); err != nil {
+		t.Fatalf("explicit legacy opt-in rejected handle: %v", err)
+	}
+	allowedDriver := New(allowed, nil)
+	allowedMounter := &fakeMounter{}
+	allowedDriver.mounter = allowedMounter
+	if _, err := allowedDriver.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+		VolumeId: volumeID, StagingTargetPath: filepath.Join(root, "pods", "pod-c", "volumes", "staging"),
+		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	}); err != nil {
+		t.Fatalf("explicit legacy opt-in NodeStageVolume: %v", err)
+	}
+	if _, err := allowedDriver.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId: "pv-legacy-static", TargetPath: filepath.Join(root, "pods", "pod-d", "volumes", "target"),
+		VolumeContext:    safeContext,
+		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	}); err != nil {
+		t.Fatalf("explicit legacy opt-in static VolumeContext publish: %v", err)
+	}
+	if allowedMounter.mountSource != "q-data.example:/exports/a" {
+		t.Fatalf("unexpected legacy mount source %q", allowedMounter.mountSource)
+	}
+}
+
+func TestNextHandleKeyPreloadsForVerificationBeforeSigningSwitch(t *testing.T) {
+	clearHandleKeyIDHints()
+	t.Cleanup(clearHandleKeyIDHints)
+	activeKey := []byte(strings.Repeat("o", 32))
+	nextKey := []byte(strings.Repeat("n", 32))
+	h := volumeHandle{
+		Protocol: protocolNFS, Endpoint: "q.example", RESTPort: "8000", Server: "q-data.example",
+		FSPath: "/vol/a", DirectoryID: "dir-a", ResourceID: "export-id-a",
+		ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1",
+	}
+	cfg := Config{
+		HandleKey: activeKey, HandleKeyID: "active-key",
+		NextHandleKey: nextKey, NextHandleKeyID: "next-key",
+		Endpoint: "q.example", RESTPort: "8000", DataServer: "q-data.example",
+	}
+	nextID, err := h.encode(nextKey, "next-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := decodeVolumeHandle(nextID, cfg); err != nil || got.ResourceID != h.ResourceID {
+		t.Fatalf("preloaded next key did not verify next-signed handle: %+v %v", got, err)
+	}
+	activeID, err := h.encode(cfg.HandleKey, cfg.HandleKeyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(activeID, "qv1:active-key.") {
+		t.Fatalf("active key ID was not used while next key is preloaded: %q", activeID)
+	}
+	if _, err := decodeVolumeHandle(activeID, cfg); err != nil {
+		t.Fatalf("active handle rejected while next key preloaded: %v", err)
+	}
+	// After the signing switch, the former active key remains as previous
+	// verification material and old IDs stay usable.
+	switched := Config{
+		HandleKey: nextKey, HandleKeyID: "next-key",
+		PreviousHandleKey: activeKey, PreviousHandleKeyID: "active-key",
+		Endpoint: "q.example", RESTPort: "8000", DataServer: "q-data.example",
+	}
+	if got, err := decodeVolumeHandle(activeID, switched); err != nil || got.ResourceID != h.ResourceID {
+		t.Fatalf("old active handle rejected after signing switch: %+v %v", got, err)
+	}
+	if got, err := decodeVolumeHandle(nextID, switched); err != nil || got.ResourceID != h.ResourceID {
+		t.Fatalf("new next-key handle rejected after signing switch: %+v %v", got, err)
+	}
+}
+
+func TestCreateVolumeRetryPreservesVolumeIDAcrossKeyRotation(t *testing.T) {
+	clearHandleKeyIDHints()
+	t.Cleanup(clearHandleKeyIDHints)
+	oldKey := []byte(strings.Repeat("o", 32))
+	newKey := []byte(strings.Repeat("n", 32))
+	root := secureTempDir(t)
+	cfg := Config{
+		Name: DefaultDriverName, Version: "test", Mode: "controller",
+		Endpoint: "q.example", DataServer: "q-data.example", RESTPort: "8000",
+		BasePath: "/volumes", HandleKey: oldKey, HandleKeyID: "old-key",
+		StateDir: filepath.Join(root, "state"),
+	}
+	backend := &fakeBackend{}
+	d := New(cfg, nil)
+	d.connector = fakeConnector{backend: backend}
+	request := &csi.CreateVolumeRequest{
+		Name:               "rotation-retry",
+		CapacityRange:      &csi.CapacityRange{RequiredBytes: 1 << 30},
+		VolumeCapabilities: []*csi.VolumeCapability{mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)},
+		Parameters:         map[string]string{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8"},
+	}
+	first, err := d.CreateVolume(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstID := first.GetVolume().GetVolumeId()
+	if !strings.HasPrefix(firstID, "qv1:old-key.") {
+		t.Fatalf("initial volume ID did not use old key ID: %q", firstID)
+	}
+	rotated := cfg
+	rotated.HandleKey = newKey
+	rotated.HandleKeyID = "new-key"
+	rotated.PreviousHandleKey = oldKey
+	rotated.PreviousHandleKeyID = "old-key"
+	d.cfg = rotated
+	second, err := d.CreateVolume(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.GetVolume().GetVolumeId() != firstID {
+		t.Fatalf("retry changed volume ID during rotation: %q -> %q", firstID, second.GetVolume().GetVolumeId())
+	}
+	if _, err := decodeVolumeHandle(second.GetVolume().GetVolumeId(), rotated); err != nil {
+		t.Fatalf("retained previous key does not verify retried volume ID: %v", err)
+	}
+	restarted := New(rotated, nil)
+	restarted.connector = fakeConnector{backend: backend}
+	third, err := restarted.CreateVolume(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.GetVolume().GetVolumeId() != firstID {
+		t.Fatalf("restarted controller changed recorded volume ID during rotation: %q -> %q", firstID, third.GetVolume().GetVolumeId())
+	}
+	finalCfg := rotated
+	finalCfg.PreviousHandleKey = nil
+	finalCfg.PreviousHandleKeyID = ""
+	d.cfg = finalCfg
+	fourth, err := d.CreateVolume(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalID := fourth.GetVolume().GetVolumeId()
+	if finalID == firstID {
+		t.Fatal("retired previous key still emitted the old volume ID")
+	}
+	if !strings.HasPrefix(finalID, "qv1:new-key.") {
+		t.Fatalf("retried volume ID did not move to active key after retirement: %q", finalID)
+	}
+	if _, err := decodeVolumeHandle(finalID, finalCfg); err != nil {
+		t.Fatalf("new active-key volume ID does not verify: %v", err)
 	}
 }

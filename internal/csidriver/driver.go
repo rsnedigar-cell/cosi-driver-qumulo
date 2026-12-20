@@ -2,11 +2,16 @@ package csidriver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +43,9 @@ type Driver struct {
 	targetMu  sync.Mutex
 	targets   map[string]*nodeTargetLock
 	metrics   *csiMetrics
+
+	handleMu      sync.Mutex
+	handleRecords map[string]recordedVolumeHandle
 
 	restoreMu sync.Mutex
 	restores  map[string]*restoreJob
@@ -71,6 +79,14 @@ type nodeTargetLock struct {
 	publishFingerprint string
 }
 
+// recordedVolumeHandle remembers the volume ID issued for an existing
+// volume so CreateVolume retries remain idempotent across handle-key rotation
+// while the previous key is still retained for verification.
+type recordedVolumeHandle struct {
+	VolumeID string `json:"volumeId"`
+	KeyID    string `json:"keyId,omitempty"`
+}
+
 func New(cfg Config, log *slog.Logger) *Driver {
 	if log == nil {
 		log = slog.Default()
@@ -79,15 +95,16 @@ func New(cfg Config, log *slog.Logger) *Driver {
 	connector := newQumuloConnector(cfg, log)
 	connector.metrics = metrics
 	return &Driver{
-		cfg:       cfg,
-		connector: connector,
-		mounter:   newPlatformMounter(),
-		log:       log,
-		creates:   map[string]*createNameLock{},
-		pending:   map[string]string{},
-		targets:   map[string]*nodeTargetLock{},
-		metrics:   metrics,
-		restores:  map[string]*restoreJob{},
+		cfg:           cfg,
+		connector:     connector,
+		mounter:       newPlatformMounter(),
+		log:           log,
+		creates:       map[string]*createNameLock{},
+		pending:       map[string]string{},
+		targets:       map[string]*nodeTargetLock{},
+		metrics:       metrics,
+		handleRecords: map[string]recordedVolumeHandle{},
+		restores:      map[string]*restoreJob{},
 
 		restoreToken:         newRestoreOwnerToken(),
 		restoreSeen:          map[string]restoreObservation{},
@@ -120,9 +137,9 @@ func (d *Driver) GetPluginCapabilities(context.Context, *csi.GetPluginCapabiliti
 }
 
 func (d *Driver) Probe(context.Context, *csi.ProbeRequest) (*csi.ProbeResponse, error) {
-	ready := strings.TrimSpace(d.cfg.Name) != "" && strings.TrimSpace(d.cfg.Address) != "" && len(d.cfg.HandleKey) >= 32
+	ready := strings.TrimSpace(d.cfg.Name) != "" && strings.TrimSpace(d.cfg.Address) != ""
 	if d.controllerEnabled() {
-		ready = ready && strings.TrimSpace(d.cfg.Endpoint) != ""
+		ready = ready && len(d.cfg.HandleKey) >= 32 && strings.TrimSpace(d.cfg.Endpoint) != ""
 	}
 	if d.nodeEnabled() {
 		ready = ready && strings.TrimSpace(d.cfg.NodeID) != ""
@@ -197,6 +214,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if err := backend.CheckVolume(ctx, &opts); err != nil {
 		return nil, toGRPCError(err)
 	}
+	existingVolume := opts.OriginalDirectoryID != ""
 	// Establish the path without mutating its permissions. The protocol
 	// resource description below is the durable, cluster-side claim for this
 	// CreateVolume specification. Applying the requested mode before winning
@@ -362,9 +380,16 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if err := backend.ValidateVolume(ctx, handle); err != nil {
 		return nil, toGRPCError(err)
 	}
-	volumeID, err := handle.encode(d.cfg.HandleKey)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+	volumeID := ""
+	if existingVolume {
+		volumeID = d.recordedVolumeHandleID(handle)
+	}
+	if volumeID == "" {
+		volumeID, err = handle.encode(d.cfg.HandleKey)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		d.rememberVolumeHandleID(handle, volumeID)
 	}
 	vol := &csi.Volume{
 		VolumeId:      volumeID,
@@ -693,6 +718,102 @@ func (d *Driver) lockCreateName(name string) func() {
 		}
 		d.createMu.Unlock()
 	}
+}
+
+func volumeHandleRecordKey(h volumeHandle) string {
+	raw, err := json.Marshal(struct {
+		volumeHandle
+		BoundDirectory bool `json:"boundDirectory"`
+	}{volumeHandle: h, BoundDirectory: h.BoundDirectory})
+	if err != nil {
+		raw = []byte(fmt.Sprintf("%+v", h))
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (d *Driver) handleRecordDir() string {
+	if stateDir := strings.TrimSpace(d.cfg.StateDir); stateDir != "" {
+		return filepath.Join(stateDir, ".qumulo-csi-handle-records")
+	}
+	if address := strings.TrimSpace(d.cfg.Address); address != "" {
+		if network, endpoint, err := parseCSIAddress(address); err == nil && network == "unix" {
+			return filepath.Join(filepath.Dir(filepath.Clean(endpoint)), ".qumulo-csi-handle-records")
+		}
+	}
+	return ""
+}
+
+// processHandleRecords mirrors the durable records within this process so a
+// restarted controller replica in tests or an in-place rollout keeps reusing
+// the same volume ID even without a configured state directory.
+var processHandleRecords sync.Map
+
+func (d *Driver) recordedVolumeHandleID(h volumeHandle) string {
+	key := volumeHandleRecordKey(h)
+	var candidates []recordedVolumeHandle
+	d.handleMu.Lock()
+	if record, ok := d.handleRecords[key]; ok {
+		candidates = append(candidates, record)
+	}
+	d.handleMu.Unlock()
+	if value, ok := processHandleRecords.Load(key); ok {
+		if record, ok := value.(recordedVolumeHandle); ok {
+			candidates = append(candidates, record)
+		}
+	}
+	if dir := d.handleRecordDir(); dir != "" {
+		if raw, err := os.ReadFile(filepath.Join(dir, key+".json")); err == nil {
+			var record recordedVolumeHandle
+			if json.Unmarshal(raw, &record) == nil && strings.TrimSpace(record.VolumeID) != "" {
+				candidates = append(candidates, record)
+			}
+		}
+	}
+	for _, record := range candidates {
+		if strings.TrimSpace(record.VolumeID) == "" {
+			continue
+		}
+		decoded, err := decodeVolumeHandle(record.VolumeID, d.cfg)
+		if err != nil || decoded != h {
+			continue
+		}
+		d.handleMu.Lock()
+		if d.handleRecords == nil {
+			d.handleRecords = map[string]recordedVolumeHandle{}
+		}
+		d.handleRecords[key] = record
+		d.handleMu.Unlock()
+		return record.VolumeID
+	}
+	return ""
+}
+
+func (d *Driver) rememberVolumeHandleID(h volumeHandle, volumeID string) {
+	key := volumeHandleRecordKey(h)
+	record := recordedVolumeHandle{VolumeID: volumeID, KeyID: resolvedHandleKeyID(d.cfg.HandleKey, []string{d.cfg.HandleKeyID})}
+	d.handleMu.Lock()
+	if d.handleRecords == nil {
+		d.handleRecords = map[string]recordedVolumeHandle{}
+	}
+	d.handleRecords[key] = record
+	processHandleRecords.Store(key, record)
+	dir := d.handleRecordDir()
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			raw, marshalErr := json.Marshal(record)
+			if marshalErr == nil {
+				path := filepath.Join(dir, key+".json")
+				temp := path + ".tmp"
+				if writeErr := os.WriteFile(temp, raw, 0o600); writeErr == nil {
+					if renameErr := os.Rename(temp, path); renameErr != nil {
+						_ = os.Remove(temp)
+					}
+				}
+			}
+		}
+	}
+	d.handleMu.Unlock()
 }
 
 func toGRPCError(err error) error {

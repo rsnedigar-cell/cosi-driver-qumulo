@@ -435,6 +435,35 @@ func (b *deletionRaceBackend) recordedActions() []string {
 	return append([]string(nil), b.actions...)
 }
 
+func TestProbeKeylessNodeModeIsReady(t *testing.T) {
+	cfg := Config{
+		Name: DefaultDriverName, Version: "test", Mode: "node", NodeID: "node-a",
+		Address: "unix:///csi/csi.sock", Endpoint: "q.example",
+		DataServer: "q-data.example", RESTPort: "8000",
+		KubeletRoot: "/var/lib/kubelet", StateDir: "/var/lib/qumulo-csi",
+	}
+	if len(cfg.HandleKey) != 0 {
+		t.Fatal("test node unexpectedly has a handle key")
+	}
+	resp, err := New(cfg, nil).Probe(context.Background(), &csi.ProbeRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.GetReady().GetValue() {
+		t.Fatal("keyless node mode probe is not ready")
+	}
+	controllerCfg := cfg
+	controllerCfg.Mode = "controller"
+	controllerCfg.NodeID = ""
+	resp, err = New(controllerCfg, nil).Probe(context.Background(), &csi.ProbeRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetReady().GetValue() {
+		t.Fatal("controller mode probe reported ready without a handle key")
+	}
+}
+
 func TestCreateAndDeleteNFSVolume(t *testing.T) {
 	cfg := Config{
 		Name: DefaultDriverName, Version: "test", Mode: "controller",
