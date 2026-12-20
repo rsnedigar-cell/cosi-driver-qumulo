@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -39,6 +43,13 @@ func loadConfig(args []string) (config.Driver, int, error) {
 	fs.BoolVar(&cfg.EnableGRPCReflection, "enable-grpc-reflection", cfg.EnableGRPCReflection, "expose the gRPC reflection service (debugging only; disabled by default)")
 	fs.BoolVar(&cfg.AllowUnconditionalPolicyWrites, "allow-unconditional-policy-writes", cfg.AllowUnconditionalPolicyWrites, "permit bucket-policy writes without a working ETag precondition; only safe with a single coordinated policy writer ("+config.EnvAllowUnconditionalPolicyWrites+")")
 	fs.BoolVar(&cfg.AllowTokenPasswordOverlap, "allow-token-password-overlap", cfg.AllowTokenPasswordOverlap, "during a credential transition, accept a credential source holding both a token and username/password and use the token ("+config.EnvAllowTokenPasswordOverlap+")")
+	fs.BoolVar(&cfg.LeaderElectionEnabled, "leader-election", cfg.LeaderElectionEnabled, "elect a single leader via a Kubernetes Lease before serving; only the leader runs the COSI server ("+config.EnvLeaderElection+")")
+	fs.StringVar(&cfg.LeaderElectionNamespace, "leader-election-namespace", cfg.LeaderElectionNamespace, "namespace of the leader-election Lease (defaults to --secret-namespace) ("+config.EnvLeaderElectionNamespace+")")
+	fs.StringVar(&cfg.LeaderElectionLeaseName, "leader-election-lease-name", cfg.LeaderElectionLeaseName, "name of the leader-election Lease ("+config.EnvLeaderElectionLeaseName+")")
+	fs.StringVar(&cfg.LeaderElectionIdentity, "leader-election-identity", cfg.LeaderElectionIdentity, "leader-election holder identity for this replica (defaults to POD_NAME or hostname) ("+config.EnvLeaderElectionIdentity+")")
+	fs.DurationVar(&cfg.LeaseDuration, "leader-election-lease-duration", cfg.LeaseDuration, "leader-election Lease duration ("+config.EnvLeaderElectionLeaseDuration+")")
+	fs.DurationVar(&cfg.RenewDeadline, "leader-election-renew-deadline", cfg.RenewDeadline, "leader-election renew deadline ("+config.EnvLeaderElectionRenewDeadline+")")
+	fs.DurationVar(&cfg.RetryPeriod, "leader-election-retry-period", cfg.RetryPeriod, "leader-election retry period ("+config.EnvLeaderElectionRetryPeriod+")")
 	extraNS := fs.String("secret-namespaces", strings.Join(cfg.SecretNamespaces, ","), "comma-separated extra namespaces the driver may read secrets from (* for all)")
 	v := fs.Int("v", 0, "log verbosity (0=info, 1+=debug)")
 	if err := fs.Parse(args); err != nil {
@@ -49,6 +60,9 @@ func loadConfig(args []string) (config.Driver, int, error) {
 	}
 	cfg.CredentialsSecretName = strings.TrimSpace(cfg.CredentialsSecretName)
 	cfg.CredentialsSecretNamespace = strings.TrimSpace(cfg.CredentialsSecretNamespace)
+	cfg.LeaderElectionNamespace = strings.TrimSpace(cfg.LeaderElectionNamespace)
+	cfg.LeaderElectionLeaseName = strings.TrimSpace(cfg.LeaderElectionLeaseName)
+	cfg.LeaderElectionIdentity = strings.TrimSpace(cfg.LeaderElectionIdentity)
 	if envErr != nil {
 		return cfg, *v, envErr
 	}
@@ -123,10 +137,135 @@ func main() {
 	d := driver.New(cfg, secrets, log, driver.NewMetrics())
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := driver.ListenAndServe(ctx, cfg.Address, cfg.MetricsAddress, d, log); err != nil {
+	if cfg.LeaderElectionEnabled {
+		if err := serveWithLeaderElection(ctx, stop, cfg, d, log); err != nil {
+			log.Error("server exited", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	// /readyz is meaningful even without election: it reports shutdown
+	// and (when an endpoint is configured) a cached cluster check.
+	readiness := driver.NewReadinessChecker(driver.ReadinessOptions{Probe: readinessProbeFor(cfg, d)})
+	if err := driver.ListenAndServeWithOptions(ctx, cfg.Address, cfg.MetricsAddress, d, log, driver.ServerOptions{Readiness: readiness}); err != nil {
 		log.Error("server exited", "err", err)
 		os.Exit(1)
 	}
+}
+
+// readinessProbeFor returns the cluster reachability probe for /readyz, or
+// nil when no default endpoint is configured (readiness then only tracks
+// shutdown, and leadership when election is enabled).
+func readinessProbeFor(cfg config.Driver, d *driver.Driver) driver.ReadinessProbeFunc {
+	if strings.TrimSpace(cfg.DefaultEndpoint) == "" {
+		return nil
+	}
+	return func(probeCtx context.Context) error { return d.ReadinessProbe(probeCtx) }
+}
+
+// newKubernetesClient builds the client used for leader election. It is a
+// variable so tests can substitute a fake clientset.
+var newKubernetesClient = driver.NewKubernetesClient
+
+// serveWithLeaderElection acquires the Kubernetes Lease before starting the
+// COSI gRPC server. OnStartedLeading runs the server on a context cancelled
+// when leadership is lost; OnStoppedLeading cancels the process context so
+// the replica exits cleanly and the standby can take over after lease
+// expiry. No replica serves writes without holding the Lease.
+//
+// The metrics/readiness HTTP server runs on every replica for the whole
+// election: a standby answers /healthz 200 (liveness must not kill it),
+// /readyz 503 "not leader", and /metrics, while the leader additionally
+// serves gRPC. That split is why the leader's ListenAndServeWithOptions
+// call below passes an empty metrics address.
+func serveWithLeaderElection(ctx context.Context, stop context.CancelFunc, cfg config.Driver, d *driver.Driver, log *slog.Logger) error {
+	client, err := newKubernetesClient(cfg.Kubeconfig)
+	if err != nil {
+		// Fail closed: with election enabled we must not fall back to an
+		// uncoordinated server that could race a second replica.
+		return fmt.Errorf("leader election requires a Kubernetes client: %w", err)
+	}
+
+	var readiness *driver.ReadinessChecker
+	var serverErrMu sync.Mutex
+	var serverErr error
+
+	elector, err := driver.NewLeaderElector(client, cfg, log,
+		func(leaderCtx context.Context) {
+			// Only the leader reaches here.
+			err := driver.ListenAndServeWithOptions(leaderCtx, cfg.Address, "", d, log, driver.ServerOptions{Readiness: readiness})
+			if err != nil {
+				serverErrMu.Lock()
+				serverErr = err
+				serverErrMu.Unlock()
+				log.Error("COSI server exited while leader", "err", err)
+			}
+			stop()
+		},
+		func() {
+			log.Warn("leader election stopped; exiting so a standby can take over cleanly")
+			stop()
+		})
+	if err != nil {
+		return err
+	}
+	// readiness is assigned before Run (and therefore before client-go
+	// spawns the OnStartedLeading goroutine that reads it, and before
+	// the HTTP goroutine below starts), so both readers observe it
+	// without a lock.
+	readiness = driver.NewReadinessChecker(driver.ReadinessOptions{
+		LeaderRequired: true,
+		IsLeader:       func() bool { return elector.IsLeader() },
+		Probe:          readinessProbeFor(cfg, d),
+	})
+
+	var httpSrv *http.Server
+	var httpErrMu sync.Mutex
+	var httpErr error
+	if strings.TrimSpace(cfg.MetricsAddress) != "" {
+		lis, err := net.Listen("tcp", cfg.MetricsAddress)
+		if err != nil {
+			return fmt.Errorf("metrics listen %s: %w", cfg.MetricsAddress, err)
+		}
+		httpSrv = &http.Server{Handler: driver.HTTPHandler(readiness, d.Metrics()), ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			log.Info("metrics listening", "addr", lis.Addr().String())
+			if err := httpSrv.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				httpErrMu.Lock()
+				httpErr = err
+				httpErrMu.Unlock()
+			}
+		}()
+		defer func() {
+			readiness.MarkShuttingDown()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpSrv.Shutdown(shutdownCtx)
+		}()
+	}
+
+	log.Info("leader election enabled; waiting to acquire Lease before serving",
+		"namespace", elector.Namespace(), "lease", elector.LeaseName(), "identity", elector.Identity(),
+		"leaseDuration", elector.LeaseDuration().String(), "renewDeadline", elector.RenewDeadline().String(), "retryPeriod", elector.RetryPeriod().String())
+	runErr := elector.Run(ctx)
+	readiness.MarkShuttingDown()
+	// Run returns after OnStoppedLeading; the server runs on its own
+	// goroutine from OnStartedLeading. Wait for it to finish graceful
+	// shutdown before the process exits (CallbackDone is also closed when
+	// leadership was never acquired, so this never hangs in that case).
+	<-elector.CallbackDone()
+	serverErrMu.Lock()
+	leaderErr := serverErr
+	serverErrMu.Unlock()
+	if httpSrv != nil {
+		// The deferred shutdown above runs on return; capture a serve
+		// error (for example a closed listener) before that.
+		httpErrMu.Lock()
+		serveErr := httpErr
+		httpErrMu.Unlock()
+		return errors.Join(runErr, leaderErr, serveErr)
+	}
+	return errors.Join(runErr, leaderErr)
 }
 
 func first(v, def string) string {

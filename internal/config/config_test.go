@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
@@ -800,5 +801,158 @@ func TestResolveCredentials_OverlapSwitchPrefersToken(t *testing.T) {
 	c, _, err = ResolveCredentials(context.Background(), Class{}, mounted, nil)
 	if err != nil || c.Token != "tok" || c.Username != "" {
 		t.Fatalf("mounted overlap switch must prefer the token: %+v err=%v", c, err)
+	}
+}
+
+func clearLeaderElectionEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		EnvLeaderElection, EnvLeaderElectionNamespace, EnvLeaderElectionLeaseName,
+		EnvLeaderElectionIdentity, EnvLeaderElectionLeaseDuration,
+		EnvLeaderElectionRenewDeadline, EnvLeaderElectionRetryPeriod,
+		"POD_NAMESPACE", "POD_NAME", "HOSTNAME",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
+func TestFromEnv_LeaderElectionDefaults(t *testing.T) {
+	clearLeaderElectionEnv(t)
+	t.Setenv("POD_NAMESPACE", "test-ns")
+	t.Setenv("HOSTNAME", "test-host")
+	d := FromEnv()
+	if d.LeaderElectionEnabled {
+		t.Fatalf("leader election must default off for CLI/local runs: %+v", d)
+	}
+	if d.LeaderElectionNamespace != "test-ns" {
+		t.Fatalf("namespace=%q, want POD_NAMESPACE test-ns", d.LeaderElectionNamespace)
+	}
+	if d.LeaderElectionLeaseName != DefaultLeaderElectionLeaseName {
+		t.Fatalf("lease=%q, want default %q", d.LeaderElectionLeaseName, DefaultLeaderElectionLeaseName)
+	}
+	if d.LeaderElectionIdentity != "test-host" {
+		t.Fatalf("identity=%q, want hostname fallback test-host", d.LeaderElectionIdentity)
+	}
+	if d.LeaseDuration != 15*time.Second || d.RenewDeadline != 10*time.Second || d.RetryPeriod != 2*time.Second {
+		t.Fatalf("durations=%s/%s/%s, want 15s/10s/2s", d.LeaseDuration, d.RenewDeadline, d.RetryPeriod)
+	}
+	if err := d.Validate(); err != nil {
+		t.Fatalf("defaults must validate: %v", err)
+	}
+}
+
+func TestFromEnv_LeaderElectionIdentityPrefersPodName(t *testing.T) {
+	clearLeaderElectionEnv(t)
+	t.Setenv("POD_NAME", "qumulo-cosi-0")
+	t.Setenv("HOSTNAME", "node-host")
+	if got := FromEnv().LeaderElectionIdentity; got != "qumulo-cosi-0" {
+		t.Fatalf("identity=%q, want POD_NAME qumulo-cosi-0", got)
+	}
+	t.Setenv(EnvLeaderElectionIdentity, " explicit-id ")
+	if got := FromEnv().LeaderElectionIdentity; got != "explicit-id" {
+		t.Fatalf("identity=%q, want explicit env trimmed", got)
+	}
+}
+
+func TestLoadFromEnv_LeaderElectionOverrides(t *testing.T) {
+	clearLeaderElectionEnv(t)
+	t.Setenv(EnvLeaderElection, "true")
+	t.Setenv(EnvLeaderElectionNamespace, "election-ns")
+	t.Setenv(EnvLeaderElectionLeaseName, "my-leader-lease")
+	t.Setenv(EnvLeaderElectionIdentity, "pod-7")
+	t.Setenv(EnvLeaderElectionLeaseDuration, "20s")
+	t.Setenv(EnvLeaderElectionRenewDeadline, "12s")
+	t.Setenv(EnvLeaderElectionRetryPeriod, "3s")
+	d, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.LeaderElectionEnabled || d.LeaderElectionNamespace != "election-ns" ||
+		d.LeaderElectionLeaseName != "my-leader-lease" || d.LeaderElectionIdentity != "pod-7" ||
+		d.LeaseDuration.String() != "20s" || d.RenewDeadline.String() != "12s" || d.RetryPeriod.String() != "3s" {
+		t.Fatalf("leader election env not applied: %+v", d)
+	}
+}
+
+func TestLoadFromEnv_RejectsMalformedLeaderElection(t *testing.T) {
+	t.Run("non-boolean enable", func(t *testing.T) {
+		clearLeaderElectionEnv(t)
+		t.Setenv(EnvLeaderElection, "yes")
+		if _, err := LoadFromEnv(); !errors.Is(err, ErrInvalidDriverConfig) || !strings.Contains(err.Error(), EnvLeaderElection) {
+			t.Fatalf("want typed error naming %s, got %v", EnvLeaderElection, err)
+		}
+	})
+	t.Run("non-duration lease duration", func(t *testing.T) {
+		clearLeaderElectionEnv(t)
+		t.Setenv(EnvLeaderElectionLeaseDuration, "soon")
+		if _, err := LoadFromEnv(); !errors.Is(err, ErrInvalidDriverConfig) || !strings.Contains(err.Error(), EnvLeaderElectionLeaseDuration) {
+			t.Fatalf("want typed error naming %s, got %v", EnvLeaderElectionLeaseDuration, err)
+		}
+	})
+	t.Run("bad lease name", func(t *testing.T) {
+		clearLeaderElectionEnv(t)
+		t.Setenv(EnvLeaderElectionLeaseName, "Bad_Name")
+		if _, err := LoadFromEnv(); !errors.Is(err, ErrInvalidDriverConfig) || !strings.Contains(err.Error(), EnvLeaderElectionLeaseName) {
+			t.Fatalf("want typed error naming %s, got %v", EnvLeaderElectionLeaseName, err)
+		}
+	})
+}
+
+func TestDriverValidate_LeaderElection(t *testing.T) {
+	valid := []Driver{
+		{},
+		{LeaderElectionEnabled: true, LeaderElectionNamespace: "ns", LeaderElectionLeaseName: "lease", LeaderElectionIdentity: "pod-0"},
+		{LeaseDuration: 30 * time.Second},
+	}
+	for _, d := range valid {
+		if err := d.Validate(); err != nil {
+			t.Fatalf("Validate(%+v) = %v, want nil", d, err)
+		}
+	}
+	invalid := []struct {
+		name string
+		d    Driver
+	}{
+		{name: "lease <= renew", d: Driver{LeaseDuration: 5 * time.Second, RenewDeadline: 10 * time.Second}},
+		{name: "renew <= jittered retry", d: Driver{LeaseDuration: 20 * time.Second, RenewDeadline: 2 * time.Second, RetryPeriod: 2 * time.Second}},
+		{name: "negative lease", d: Driver{LeaseDuration: -1}},
+		{name: "negative renew", d: Driver{RenewDeadline: -1}},
+		{name: "negative retry", d: Driver{RetryPeriod: -1}},
+		{name: "bad lease name", d: Driver{LeaderElectionLeaseName: "Bad_Name"}},
+		{name: "bad namespace", d: Driver{LeaderElectionNamespace: "Bad_NS"}},
+		{name: "identity with control", d: Driver{LeaderElectionIdentity: "pod\n0"}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.d.Validate()
+			if !errors.Is(err, ErrInvalidDriverConfig) {
+				t.Fatalf("Validate(%+v) = %v, want ErrInvalidDriverConfig", tc.d, err)
+			}
+		})
+	}
+}
+
+func TestLeaderElectionEffectiveResolvers(t *testing.T) {
+	clearLeaderElectionEnv(t)
+	t.Setenv("POD_NAME", "pod-from-env")
+	d := Driver{DriverNamespace: "driver-ns"}
+	if d.LeaderElectionEffectiveNamespace() != "driver-ns" {
+		t.Fatalf("namespace fallback=%q", d.LeaderElectionEffectiveNamespace())
+	}
+	if d.LeaderElectionEffectiveLeaseName() != "cosi-driver-qumulo-leader" {
+		t.Fatalf("lease fallback=%q", d.LeaderElectionEffectiveLeaseName())
+	}
+	if d.LeaderElectionEffectiveIdentity() != "pod-from-env" {
+		t.Fatalf("identity fallback=%q", d.LeaderElectionEffectiveIdentity())
+	}
+	if d.EffectiveLeaseDuration().String() != "15s" || d.EffectiveRenewDeadline().String() != "10s" || d.EffectiveRetryPeriod().String() != "2s" {
+		t.Fatalf("duration defaults=%s/%s/%s", d.EffectiveLeaseDuration(), d.EffectiveRenewDeadline(), d.EffectiveRetryPeriod())
+	}
+	d.LeaderElectionNamespace = "explicit-ns"
+	d.LeaderElectionLeaseName = "explicit-lease"
+	d.LeaderElectionIdentity = "explicit-id"
+	d.LeaseDuration = 42 * time.Second
+	if d.LeaderElectionEffectiveNamespace() != "explicit-ns" || d.LeaderElectionEffectiveLeaseName() != "explicit-lease" || d.LeaderElectionEffectiveIdentity() != "explicit-id" || d.EffectiveLeaseDuration().String() != "42s" {
+		t.Fatalf("explicit values must win: %+v", d)
 	}
 }

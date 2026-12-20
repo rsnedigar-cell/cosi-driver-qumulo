@@ -43,7 +43,16 @@ func toStatus(err error) error {
 	}
 
 	if api, ok := qumulo.AsAPIError(err); ok {
-		return status.Error(apiErrorCode(api), apiErrorMessage(api, msg))
+		// Preserve the original *qumulo.APIError in the chain. Handlers
+		// return this error to gRPC (which reads the code/message via
+		// GRPCStatus), but the unary interceptor — and any errors.As
+		// caller — can still recover the typed API error. That is what
+		// makes qumulo_cosi_api_errors_total countable exactly once, at
+		// the RPC boundary, instead of every internal not-found probe.
+		return &grpcStatusError{
+			status: status.New(apiErrorCode(api), apiErrorMessage(api, msg)),
+			cause:  err,
+		}
 	}
 
 	switch {
@@ -74,6 +83,42 @@ func toStatus(err error) error {
 	default:
 		return status.Error(codes.Internal, msg)
 	}
+}
+
+// grpcStatusError is a gRPC status that also unwraps to the original error.
+// gRPC's status.FromError/Code honour GRPCStatus, so the wire code and
+// message are exactly the status constructed here, while errors.As/Is still
+// traverse to the underlying *qumulo.APIError (or sentinel).
+type grpcStatusError struct {
+	status *status.Status
+	cause  error
+}
+
+func (e *grpcStatusError) Error() string {
+	if e != nil && e.status != nil {
+		if msg := e.status.Message(); msg != "" {
+			return msg
+		}
+		return e.status.Code().String()
+	}
+	if e != nil && e.cause != nil {
+		return e.cause.Error()
+	}
+	return "unknown error"
+}
+
+func (e *grpcStatusError) GRPCStatus() *status.Status {
+	if e == nil {
+		return nil
+	}
+	return e.status
+}
+
+func (e *grpcStatusError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
 }
 
 func apiErrorCode(api *qumulo.APIError) codes.Code {

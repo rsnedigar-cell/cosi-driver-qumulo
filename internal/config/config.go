@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -47,6 +48,28 @@ const (
 	EnvAllowTokenPasswordOverlap = "QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP"
 	// EnvEnableGRPCReflection exposes gRPC server reflection for debugging.
 	EnvEnableGRPCReflection = "QUMULO_COSI_ENABLE_GRPC_REFLECTION"
+
+	// Leader election switches. Election is off by default so CLI/local
+	// runs work without a Kubernetes API server; the Helm chart turns it on
+	// (replicas: 1 is still expected to be safe, but two replicas must never
+	// write to Qumulo Core concurrently).
+	EnvLeaderElection              = "QUMULO_LEADER_ELECTION"
+	EnvLeaderElectionNamespace     = "QUMULO_LEADER_ELECTION_NAMESPACE"
+	EnvLeaderElectionLeaseName     = "QUMULO_LEADER_ELECTION_LEASE_NAME"
+	EnvLeaderElectionIdentity      = "QUMULO_LEADER_ELECTION_IDENTITY"
+	EnvLeaderElectionLeaseDuration = "QUMULO_LEADER_ELECTION_LEASE_DURATION"
+	EnvLeaderElectionRenewDeadline = "QUMULO_LEADER_ELECTION_RENEW_DEADLINE"
+	EnvLeaderElectionRetryPeriod   = "QUMULO_LEADER_ELECTION_RETRY_PERIOD"
+	DefaultLeaderElectionLeaseName = "cosi-driver-qumulo-leader"
+)
+
+// Defaults for leader-election timings. They match client-go's core
+// controller defaults and satisfy LeaseDuration > RenewDeadline >
+// RetryPeriod*JitterFactor (1.2).
+const (
+	DefaultLeaderElectionLeaseDuration = 15 * time.Second
+	DefaultLeaderElectionRenewDeadline = 10 * time.Second
+	DefaultLeaderElectionRetryPeriod   = 2 * time.Second
 )
 
 // Typed configuration failures, mapped to gRPC codes with errors.Is.
@@ -72,6 +95,16 @@ var strictBoolEnvs = []string{
 	EnvAllowUnconditionalPolicyWrites,
 	EnvAllowTokenPasswordOverlap,
 	EnvEnableGRPCReflection,
+	EnvLeaderElection,
+}
+
+// leaderDurationEnvs are the duration switches LoadFromEnv validates
+// strictly: a set-but-unparsable value is a startup error, never a silent
+// fall-back to the default timing.
+var leaderDurationEnvs = []string{
+	EnvLeaderElectionLeaseDuration,
+	EnvLeaderElectionRenewDeadline,
+	EnvLeaderElectionRetryPeriod,
 }
 
 // Credential key aliases accepted identically from a Secret and from a
@@ -114,6 +147,74 @@ type Driver struct {
 	// EnableGRPCReflection registers the gRPC reflection service. Off by
 	// default; enable only while debugging.
 	EnableGRPCReflection bool
+
+	// Leader election (Kubernetes Lease). Disabled by default for
+	// CLI/local runs; the Helm chart enables it. Zero durations mean
+	// "use the default" (see Effective* helpers).
+	LeaderElectionEnabled   bool
+	LeaderElectionNamespace string
+	LeaderElectionLeaseName string
+	LeaderElectionIdentity  string
+	LeaseDuration           time.Duration
+	RenewDeadline           time.Duration
+	RetryPeriod             time.Duration
+}
+
+// EffectiveLeaseDuration returns LeaseDuration, or the 15s default when unset.
+func (d Driver) EffectiveLeaseDuration() time.Duration {
+	if d.LeaseDuration != 0 {
+		return d.LeaseDuration
+	}
+	return DefaultLeaderElectionLeaseDuration
+}
+
+// EffectiveRenewDeadline returns RenewDeadline, or the 10s default when unset.
+func (d Driver) EffectiveRenewDeadline() time.Duration {
+	if d.RenewDeadline != 0 {
+		return d.RenewDeadline
+	}
+	return DefaultLeaderElectionRenewDeadline
+}
+
+// EffectiveRetryPeriod returns RetryPeriod, or the 2s default when unset.
+func (d Driver) EffectiveRetryPeriod() time.Duration {
+	if d.RetryPeriod != 0 {
+		return d.RetryPeriod
+	}
+	return DefaultLeaderElectionRetryPeriod
+}
+
+// LeaderElectionEffectiveNamespace is the Lease namespace: the explicit
+// leader-election namespace, else the driver namespace (POD_NAMESPACE).
+func (d Driver) LeaderElectionEffectiveNamespace() string {
+	return first(d.LeaderElectionNamespace, d.DriverNamespace)
+}
+
+// LeaderElectionEffectiveLeaseName is the Lease name, or the default.
+func (d Driver) LeaderElectionEffectiveLeaseName() string {
+	return first(d.LeaderElectionLeaseName, DefaultLeaderElectionLeaseName)
+}
+
+// LeaderElectionEffectiveIdentity is this replica's holder identity: the
+// configured value, else POD_NAME, else the hostname.
+func (d Driver) LeaderElectionEffectiveIdentity() string {
+	return first(d.LeaderElectionIdentity, defaultLeaderElectionIdentity())
+}
+
+// defaultLeaderElectionIdentity derives a per-pod identity without any
+// configuration: POD_NAME (downward API) wins, then HOSTNAME, then the OS
+// hostname, then a static last resort so election never has an empty holder.
+func defaultLeaderElectionIdentity() string {
+	if v := strings.TrimSpace(os.Getenv("POD_NAME")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("HOSTNAME")); v != "" {
+		return v
+	}
+	if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+		return strings.TrimSpace(h)
+	}
+	return "cosi-driver-qumulo"
 }
 
 func FromEnv() Driver {
@@ -174,11 +275,33 @@ func FromEnv() Driver {
 		AllowUnconditionalPolicyWrites: envBool(EnvAllowUnconditionalPolicyWrites),
 		AllowTokenPasswordOverlap:      envBool(EnvAllowTokenPasswordOverlap),
 		EnableGRPCReflection:           envBool(EnvEnableGRPCReflection),
+
+		LeaderElectionEnabled:   envBool(EnvLeaderElection),
+		LeaderElectionNamespace: first(strings.TrimSpace(os.Getenv(EnvLeaderElectionNamespace)), ns),
+		LeaderElectionLeaseName: first(strings.TrimSpace(os.Getenv(EnvLeaderElectionLeaseName)), DefaultLeaderElectionLeaseName),
+		LeaderElectionIdentity:  first(strings.TrimSpace(os.Getenv(EnvLeaderElectionIdentity)), defaultLeaderElectionIdentity()),
+		LeaseDuration:           envDuration(EnvLeaderElectionLeaseDuration, DefaultLeaderElectionLeaseDuration),
+		RenewDeadline:           envDuration(EnvLeaderElectionRenewDeadline, DefaultLeaderElectionRenewDeadline),
+		RetryPeriod:             envDuration(EnvLeaderElectionRetryPeriod, DefaultLeaderElectionRetryPeriod),
 	}
 }
 
 func envBool(key string) bool {
 	v, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv(key)))
+	return v
+}
+
+// envDuration parses a duration env var, falling back to def when unset or
+// unparsable. LoadFromEnv reports the unparsable case as a startup error.
+func envDuration(key string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	v, err := time.ParseDuration(raw)
+	if err != nil {
+		return def
+	}
 	return v
 }
 
@@ -197,6 +320,16 @@ func LoadFromEnv() (Driver, error) {
 		}
 		if _, err := strconv.ParseBool(raw); err != nil {
 			errs = append(errs, fmt.Errorf("%w: %s=%q is not a boolean (use true or false)", ErrInvalidDriverConfig, key, raw))
+		}
+	}
+	for _, key := range leaderDurationEnvs {
+		raw, set := os.LookupEnv(key)
+		raw = strings.TrimSpace(raw)
+		if !set || raw == "" {
+			continue
+		}
+		if _, err := time.ParseDuration(raw); err != nil {
+			errs = append(errs, fmt.Errorf("%w: %s=%q is not a duration (use e.g. 15s)", ErrInvalidDriverConfig, key, raw))
 		}
 	}
 	if err := d.Validate(); err != nil {
@@ -219,6 +352,41 @@ func (d Driver) Validate() error {
 		if msgs := validation.IsDNS1123Label(ns); len(msgs) > 0 {
 			errs = append(errs, fmt.Errorf("%w: %s %q is not a valid namespace: %s", ErrInvalidDriverConfig, EnvCredentialsSecretNamespace, ns, strings.Join(msgs, "; ")))
 		}
+	}
+	if leaseName := strings.TrimSpace(d.LeaderElectionLeaseName); leaseName != "" {
+		if msgs := validation.IsDNS1123Subdomain(leaseName); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("%w: %s %q is not a valid Lease name: %s", ErrInvalidDriverConfig, EnvLeaderElectionLeaseName, leaseName, strings.Join(msgs, "; ")))
+		}
+	}
+	if leNS := strings.TrimSpace(d.LeaderElectionNamespace); leNS != "" {
+		if msgs := validation.IsDNS1123Label(leNS); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("%w: %s %q is not a valid namespace: %s", ErrInvalidDriverConfig, EnvLeaderElectionNamespace, leNS, strings.Join(msgs, "; ")))
+		}
+	}
+	if id := d.LeaderElectionIdentity; id != "" && strings.IndexFunc(id, unicode.IsControl) >= 0 {
+		errs = append(errs, fmt.Errorf("%w: %s %q contains control characters", ErrInvalidDriverConfig, EnvLeaderElectionIdentity, id))
+	}
+	for _, tc := range []struct {
+		env string
+		dur time.Duration
+	}{
+		{EnvLeaderElectionLeaseDuration, d.LeaseDuration},
+		{EnvLeaderElectionRenewDeadline, d.RenewDeadline},
+		{EnvLeaderElectionRetryPeriod, d.RetryPeriod},
+	} {
+		if tc.dur < 0 {
+			errs = append(errs, fmt.Errorf("%w: %s must not be negative (got %s)", ErrInvalidDriverConfig, tc.env, tc.dur))
+		}
+	}
+	// Effective timings (zero means default) must satisfy client-go's
+	// invariants: lease > renew > retry*1.2, otherwise two replicas could
+	// both believe they hold the lease or the elector refuses to start.
+	lease, renew, retry := d.EffectiveLeaseDuration(), d.EffectiveRenewDeadline(), d.EffectiveRetryPeriod()
+	if lease > 0 && renew > 0 && lease <= renew {
+		errs = append(errs, fmt.Errorf("%w: %s (%s) must be greater than %s (%s)", ErrInvalidDriverConfig, EnvLeaderElectionLeaseDuration, lease, EnvLeaderElectionRenewDeadline, renew))
+	}
+	if renew > 0 && retry > 0 && renew*5 <= retry*6 {
+		errs = append(errs, fmt.Errorf("%w: %s (%s) must be greater than %s (%s) by the leader-election jitter factor", ErrInvalidDriverConfig, EnvLeaderElectionRenewDeadline, renew, EnvLeaderElectionRetryPeriod, retry))
 	}
 	return errors.Join(errs...)
 }
