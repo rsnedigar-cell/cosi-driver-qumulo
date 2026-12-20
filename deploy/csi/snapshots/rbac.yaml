@@ -1,0 +1,39 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: qumulo-csi-snapshotter
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents/status"]
+    verbs: ["update", "patch"]
+  # The provisioner and snapshotter share the controller ServiceAccount.
+  # external-provisioner v6.3.0 reads VolumeSnapshot objects in its PVC
+  # dataSource handling (get is essential for binding a restore PVC;
+  # list/watch/update support source protection). Without this rule a
+  # restore PVC stays pending with 403s even though the snapshotter can
+  # manage contents. Granted only by this overlay / Helm snapshots=true.
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "watch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: qumulo-csi-snapshotter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: qumulo-csi-snapshotter
+subjects:
+  - kind: ServiceAccount
+    name: qumulo-csi-controller
+    namespace: qumulo-cosi

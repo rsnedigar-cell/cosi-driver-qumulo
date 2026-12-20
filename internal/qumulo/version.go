@@ -20,6 +20,7 @@ const (
 	FeatureBucketPolicy  = "bucket-policy"
 	FeatureQuota         = "quota"
 	FeatureTreeDelete    = "tree-delete"
+	FeatureSnapshots     = "directory-snapshots"
 )
 
 // FeatureMinima is the introducing Core version per feature. Kept as a
@@ -32,6 +33,9 @@ var FeatureMinima = map[string]string{
 	FeatureBucketPolicy:  "7.1.0",
 	FeatureQuota:         "5.3.3",
 	FeatureTreeDelete:    "5.3.3",
+	// Provisional feature floor; the v3 REST surface requires live
+	// qualification against the target Core 7.11 release.
+	FeatureSnapshots: "5.3.3",
 }
 
 var coreVersionRE = regexp.MustCompile(`(?i)Qumulo Core\s+([0-9]+(?:\.[0-9]+){1,3})`)

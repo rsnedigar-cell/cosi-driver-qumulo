@@ -58,7 +58,11 @@ Keep the same signing key on both sides of a 0.2.0 rollout. New `qv1`
 IDs use the 0.2.0 field set. A signed explicit `capacityBytes: 0` signals
 that the backend description must include the original directory ID.
 0.2.0 omitted zero and accepts explicit zero. Actual capacity is reported
-separately. Legacy handles retain their original description checks.
+separately. This also applies to restored NFS and SMB volumes. The
+snapshot identity is part of the signed specification fingerprint.
+Equivalent `qs1` and `qs2` sources resolve to the same specification.
+No source fields are added to the volume ID. The volume ID can still
+exceed 128 bytes. Legacy handles retain their original description checks.
 The new driver also reads preview IDs containing `boundDirectory`, which
 0.2.0 cannot decode. Inventory those before rolling back.
 
@@ -143,23 +147,25 @@ filesystem setup in [qumulo-setup.md](qumulo-setup.md): create
 and inheritable access below it. The least-privilege role cannot create this
 top-level root from `/` by itself.
 
-1. Edit [`deploy/csi/configmap.yaml`](../deploy/csi/configmap.yaml) and set:
+1. Edit [`deploy/csi/base/configmap.yaml`](../deploy/csi/base/configmap.yaml) and set:
    `QUMULO_ENDPOINT`, `QUMULO_DATA_SERVER`, and a restricted
    `QUMULO_CSI_ALLOWED_NETWORKS` value.
-2. Edit [`deploy/csi/storageclasses.yaml`](../deploy/csi/storageclasses.yaml).
+2. Edit [`deploy/csi/base/storageclasses.yaml`](../deploy/csi/base/storageclasses.yaml).
    Replace the example networks, and configure an SMB trustee or explicitly
    enable `allowAllSMBUsers`.
 3. If the release image is not pullable from GHCR, point the standalone
    Kustomization at the registry you published in the main install guide:
 
    ```bash
-   cd deploy/csi
+   cd deploy/csi/base
    kustomize edit set image \
      ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0-csi"
-   cd ../..
+   cd ../../..
    ```
 
-   You can edit `deploy/csi/kustomization.yaml` directly instead.
+   You can edit `deploy/csi/base/kustomization.yaml` directly instead.
+   That file owns the CSI `newTag` (the `deploy/csi/kustomization.yaml`
+   wrapper only points at `base`); the CI release-tag check reads it there.
 4. Create the three Secrets described above. If only NFS is enabled, the SMB
    Secret is not needed.
 5. Confirm `/var/lib/kubelet` is the kubelet root on every node. If it is not,
@@ -301,16 +307,288 @@ in use with different parameters"). Verify the directory is empty and has no
 export/share or other owner, remove it, and retry the provision; the next
 attempt creates it cleanly. Do not remove a non-empty directory.
 
-With `reclaimPolicy: Delete`, `DeleteVolume` first removes the export/share.
-When the signed handle records `deleteData: true`, it then verifies that the
-path still refers to the original immutable Qumulo directory ID before
-queuing tree deletion. If the path has been replaced, deletion fails safely.
+With `reclaimPolicy: Delete` and signed `deleteData: true`, the controller
+verifies the original directory ID and claims the export or share for
+deletion. It removes the protocol resource after tree deletion completes.
+A replacement directory blocks destructive deletion.
 With `deleteData: false`, the directory and its data remain after the
 protocol resource is removed. `reclaimPolicy: Retain` prevents Kubernetes
 from asking the driver to delete the volume at all.
 
-Snapshots, cloning, raw block volumes, Windows node mounting, tenant-aware
-preview APIs, and volume shrinking are not supported in this release.
+## Snapshots
+
+The CSI driver can create Qumulo directory snapshots and restore them into
+**new** volumes. Create, delete, and restore are implemented (`ListSnapshots`
+is not — see below); they are unit-tested against a fake Qumulo server and
+**not yet live-verified**.
+Core copies snapshot data server-side. The controller then reads back
+both versions over REST. Budget for roughly twice the logical file bytes
+in controller ingress plus per-entry metadata requests.
+
+This is unreleased relative to v0.2.0. Do not claim it proven until
+`docs/status.md` says so.
+
+### Cluster prerequisites
+
+Install the Kubernetes snapshot CRDs and snapshot-controller **before**
+enabling the sidecar. A snapshotter sidecar crashloops if the CRDs are
+absent. Pin the same external-snapshotter release used by the sidecar
+(v8.2.1):
+
+```bash
+kubectl apply -k "https://github.com/kubernetes-csi/external-snapshotter/client/config/crd?ref=v8.2.1"
+kubectl apply -k "https://github.com/kubernetes-csi/external-snapshotter/deploy/kubernetes/snapshot-controller?ref=v8.2.1"
+```
+
+The Qumulo identity also needs `PRIVILEGE_SNAPSHOT_READ` and
+`PRIVILEGE_SNAPSHOT_WRITE` (see [qumulo-setup.md](qumulo-setup.md)); without
+them snapshot create/delete/list fails and — because the driver lists
+snapshots before deleting a live directory — ordinary volume deletion can
+block too. The role helper grants them only on request:
+`QUMULO_SNAPSHOT_PRIVILEGES=1 ALLOW_DESTRUCTIVE=1 hack/create-driver-role.sh csi ...`.
+Verify the service identity can read snapshot and live data, inspect ACLs,
+streams and user metadata, create private directories, set owner, group,
+mode and timestamps, and rename without overwriting an existing entry.
+The effective permissions required on Core still need live qualification.
+
+Keep `<basePath>/<protocol>` under exclusive administrative control. Reserve
+`.csi-restore-*` and `.csi-snapshot-*` for the driver. Do not export a
+parent directory, expose it through S3, or allow writers to modify these
+records. The driver checks visible NFS and SMB overlaps. Out-of-band
+access and concurrent administrative changes cannot be fenced by this
+check. An inherited explicit ACL can prevent a restore. Qualify permissions
+on an isolated tree before enabling snapshots.
+
+### Snapshot publication and retries
+
+All controllers contend for one entry beside the source directory named
+`.csi-snapshot-<directoryID>-<snapshotID>`. A regular file commits
+publication. Only a creator that observes the exact source deletion
+marker and exclusively creates a directory at that same name can
+compensate. It checks the snapshot identity again before deletion.
+A timeout, missing source, conflicting decision or uncertain create
+leaves the snapshot intact. Retry the same request to reconcile it.
+Keep the decision entries across restarts and snapshot deletion. They
+are small and the controller does not garbage-collect them. Concurrent
+first creates can still produce duplicate Core snapshots if their POSTs
+race. Reconcile any extras against all bound handles before cleanup.
+
+### Enable the sidecar
+
+Helm (default `csi.snapshots.enabled=false`):
+
+```bash
+helm upgrade --install qumulo-cosi deploy/helm/cosi-driver-qumulo \
+  --namespace qumulo-cosi --create-namespace \
+  --set qumulo.endpoint=qumulo.example.internal \
+  --set csi.enabled=true \
+  --set csi.snapshots.enabled=true \
+  --set-string 'csi.allowedNetworks[0]=10.0.0.0/8'
+```
+
+Kustomize keeps the sidecar **out** of `deploy/csi` so a default apply stays
+safe. After the CRDs exist:
+
+```bash
+kubectl apply -k deploy/csi/snapshots
+```
+
+Kustomize layout: `deploy/csi/base/` holds the shared resources and owns
+the CSI image tag (`newTag`); `deploy/csi/kustomization.yaml` is a thin
+wrapper over `base` (13 objects) and `deploy/csi/snapshots` points at
+`../base` plus the snapshotter RBAC (15 objects — the extra two are the
+snapshotter ClusterRole and ClusterRoleBinding; the sidecar itself is a
+Deployment patch, not a new object). The snapshots overlay also sets
+`QUMULO_CSI_SNAPSHOTS_ENABLED=true` on the driver container; the default
+render (and Helm `csi.snapshots.enabled=false`) sets it to `"false"` and
+renders no snapshotter sidecar or `volumesnapshots` RBAC. The provisioner
+and snapshotter share the controller ServiceAccount, so that RBAC grants
+the provisioner the `volumesnapshots` `get`/`list`/`watch`/`update` it
+needs to bind a restore PVC (external-provisioner v6.3.0), retaining the
+existing VolumeSnapshotContent reads. Verify authorization as the rendered
+ServiceAccount before relying on restores.
+
+Neither packaging path creates a `VolumeSnapshotClass`. Worked example
+(class + snapshot + restore PVC): `deploy/csi/example-snapshots.yaml`
+(not part of any Kustomize render — kubeconform has no CRD schema for it).
+Restore PVCs may use either the NFS or SMB StorageClass; directory data is
+protocol-agnostic.
+
+Restore timeouts: a restore is **not** a synchronous copy bounded by the
+provisioner. `CreateVolume` starts a detached background copy job and waits
+for it only until the RPC context ends; the job keeps running (bounded by
+the restore timeout below) and the provisioner's retry joins the same job
+instead of restarting the copy. The provisioner `--timeout` therefore
+bounds how long one `CreateVolume` RPC waits before the provisioner
+retries and joins — it does not bound the copy. Both packages use the same
+provisioner default, `120s` (Helm `csi.controller.provisionerTimeout`;
+Kustomize `deploy/csi/base/controller.yaml` — the snapshots overlay keeps
+that value; edit the provisioner args list there to tune). The snapshotter
+default (`300s`; Helm `csi.controller.snapshotterTimeout`) bounds
+snapshot create/delete RPCs, not the restore copy.
+
+The copy itself is bounded by `QUMULO_CSI_RESTORE_TIMEOUT`, a Go duration
+such as `2h` or `1h30m` (the driver refuses values under one minute at
+startup). The driver's built-in default is `2h`. Helm exposes it as
+`csi.snapshots.restoreTimeout` (default `"2h"`, rendered as
+`QUMULO_CSI_RESTORE_TIMEOUT` only when snapshots are enabled); the
+Kustomize snapshots overlay sets the same env var (`"2h"`) on the driver
+container in `deploy/csi/snapshots/controller-patch.yaml` — edit that
+value to tune. Raise it for trees that plausibly need longer than 2 hours
+to copy and verify. There are no durable per-file checkpoints. A restart
+during copying starts a fresh attempt. A committed selection survives
+restart and can finish installation without recopying.
+
+### Restore fidelity and failure limits
+
+The PVC remains pending until verification and installation succeed.
+Neither an NFS export nor an SMB share is created for the staging tree.
+A regular-file copy must finish with an explicit remaining `length` of
+`"0"`. Each continuation must advance and keep the same source, stream
+and version. After checking the destination ID, type and size, the
+controller compares every byte against the snapshot in ranges of at most
+256 KiB. Short reads, inconsistent counts, missing evidence and mismatches
+block publication. Each directory page must identify the requested
+directory and supply a stable `child_count` matching the complete listing.
+
+For files and subdirectories the driver applies and checks POSIX mode,
+owner, group, access time, modification time and creation time. It
+finalizes directories after their children. Core assigns new file IDs,
+revision counters and change times. The new root uses the StorageClass
+mode and new timestamps. Its owner and group must match the source root.
+
+The following prevent readiness, including when discovered late in a copy.
+
+- Symlinks, devices, sockets, FIFOs, hard-linked files and unsupported names.
+- ACLs other than those Core generates from POSIX permissions, including
+  inherited explicit ACLs on the destination.
+- Enabled SMB extended attributes, named streams or user metadata.
+- Legal holds, nonempty retention periods, archival state or missing
+  evidence from the `retrieve-file-lock=true` attributes request.
+- Missing or unreadable metadata and attribute changes that fail read-back.
+
+Only metadata exposed through the qualified Core endpoints can be checked.
+Do not use this feature for workloads that require other extended attributes,
+retention or archival state, or a complete filesystem image.
+
+### Private staging and recovery
+
+The controller creates a mode `0700` sibling directory at
+`<basePath>/<protocol>/.csi-restore-<resource-name>`. Its
+`state-<rootID>-<fingerprint>` directory holds one file recording the
+lease or the selected directory ID. Each acquisition gets a newly created
+`attempt-<random>` tree and its own quota when enabled. A child creation
+conflict stops the copy. No retry opens or truncates an earlier attempt.
+
+The initial marker is `claim; restore=pending`. An active copy uses
+`claim; restore=pending; owner=<token>; lease=<n>`. Renewal increments
+the sequence about every 20 seconds. A released marker keeps the
+sequence and omits `owner=`. While another controller replica owns
+the copy, retries on its peer return `Aborted`. Takeover requires
+observing the exact same foreign lease for two minutes.
+An accepted write can outlive cancellation. It still addresses the
+old private file ID. Only the owner can rename its exact lease file to
+`ready-<winnerID>`. Any controller can then install that directory at the
+final path using Core RENAME with `clobber=false`. An existing target
+must have the selected ID. After creating the export or share the driver
+records `served-<winnerID>`. A completed retry needs no snapshot read.
+
+Failed attempts can consume capacity until cleanup. A permanent failure
+is cached for ten minutes. With `deleteData: "true"` the owner can claim
+unpublished staging for deletion after a permanent failure. Destructive
+volume deletion also removes matching private staging by ID after
+checking its served record. With `deleteData: "false"` the driver keeps
+the private directory. Ambiguous initial creation or interrupted cleanup
+can require operator recovery.
+
+Before manual recovery stop provisioning retries, quiesce all controller
+replicas and confirm no outstanding operations on Core. Check the original
+directory ID, fingerprint, marker state, actual volume and protocol
+resources together. Preserve any selected or served tree and all uncertain
+identities. Never delete a directory based on its name alone. Older preview
+builds could expose `restore=pending` through a normal export or share.
+Isolate those resources before upgrade. The new controller refuses to resume
+them. Do not mix preview and current restore writers.
+
+Before rollout verify exclusive create, atomic non-overwriting rename,
+stable file IDs and quotas across rename, snapshot-bound range reads,
+metadata responses, copy completion and failover with delayed operations
+on the exact Core build. Keep snapshots disabled until these checks pass.
+
+### Snapshot identifiers
+
+The compact snapshot handle has the form
+`qs2:<snapshot id>.<source directory id>.<32-hex name digest>.<mac>`.
+The MAC binds the ID to the endpoint and REST port. With two 20-digit
+numeric IDs the handle is 101 bytes. Encoding enforces a 128-byte limit.
+Legacy `qs1:` signed-JSON IDs from earlier lab builds still decode for
+delete/restore but are never emitted. Like volume IDs, `qs2:` IDs are
+authenticated with `qumulo-csi-handle-key`: back that Secret up and do
+not rotate it while any snapshot or PV created with it exists.
+
+### Retained-snapshot dependency (read before deleting a source PV)
+
+Restore reads the frozen snapshot by source directory ID. The driver
+conservatively protects the live directory and its PV while a driver-created
+snapshot (`csi-` name suffix) remains. `DeleteVolume` with `deleteData: true`
+fails `FAILED_PRECONDITION` while any such snapshot exists for the
+directory, and the PV/PVC stays pending deletion. This protection is
+deliberate and stays in place until restore by snapshot identity alone
+(no live source) is proven live.
+
+Release procedure, in order:
+
+1. Delete the `VolumeSnapshot` objects for the source (and any PVCs
+   restored from them that you no longer need).
+2. Wait until the snapshots are actually gone on Qumulo (`in_delete`
+   drained) and the VolumeSnapshot objects have disappeared — a delete
+   request returning 202 does not mean the snapshot has vanished.
+3. Only then delete the source PVC/PV; `DeleteVolume` now proceeds.
+
+Do not force-delete the PV or remove its finalizer to bypass the guard:
+that strands the Qumulo directory and, with `deleteData: true`, risks
+losing the only copy a retained snapshot restores from.
+
+### Delete snapshots before disabling snapshots
+
+Snapshots taken while the feature was enabled must be deleted **before**
+you disable it (`csi.snapshots.enabled=false`, or applying `deploy/csi`
+instead of `deploy/csi/snapshots`). While snapshots are enabled, the
+guard above blocks `DeleteVolume` (`deleteData: true`) until every
+driver-created snapshot of the source is gone, so the dependency is
+enforced. Once disabled, the driver stops advertising snapshots, stops
+creating them, and no longer calls the snapshot APIs before deleting a
+live directory — ordinary deletion proceeds — but the retained snapshots
+still exist on Qumulo with no way to restore from them and no guard
+keeping their source directory alive: deleting the source PV then
+tree-deletes the very directory those snapshots restore from.
+
+So, in order: delete every `VolumeSnapshot` (and any restored PVCs you
+no longer need), wait until the snapshots have actually vanished on
+Qumulo (`in_delete` drained), and only then disable the feature.
+`DeleteSnapshot` stays available while disabled, so snapshots missed
+beforehand can still be removed afterwards; to restore from a retained
+snapshot you must re-enable the feature first. Do not disable snapshots
+as a shortcut around the retained-snapshot guard.
+
+Users will see a `.snapshot/` directory inside NFS/SMB mounts. Restores skip
+that directory and never recurse into it.
+
+ListSnapshots is **not** implemented or advertised, in either mode. The
+driver never advertises `LIST_SNAPSHOTS` and does not implement the RPC,
+so it falls through to the embedded `Unimplemented` handler: a CSI
+volume ID is a signed handle that cannot be reconstructed from Core
+state, so a listing could not populate the required `source_volume_id`
+of every entry. When snapshots are enabled the driver advertises
+`CREATE_DELETE_SNAPSHOT` (`CreateSnapshot`, `DeleteSnapshot`, and
+restore as a `CreateVolume` content source); with snapshots disabled it
+advertises no snapshot capability, `CreateSnapshot` returns
+`Unimplemented`, and `DeleteSnapshot` alone stays available to clean up
+snapshots taken earlier.
+
+Cloning, group snapshots, snapshot expiry/scheduling, raw
+block volumes, Windows node mounting, tenant-aware preview APIs, and volume
+shrinking are not supported in this release.
 
 ## Network requirements
 

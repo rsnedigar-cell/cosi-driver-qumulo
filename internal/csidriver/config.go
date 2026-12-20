@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
@@ -24,6 +25,10 @@ const (
 	DefaultRESTPort       = "8000"
 	DefaultBasePath       = "/k8s-volumes"
 	DefaultVersionFloor   = "7.2.0"
+	// DefaultRestoreTimeout bounds one in-process snapshot restore job. The
+	// job is detached from individual CreateVolume RPC deadlines so that the
+	// provisioner's retries join it instead of restarting the copy.
+	DefaultRestoreTimeout = 2 * time.Hour
 )
 
 // Config is process-level CSI configuration. A deployment is deliberately
@@ -52,6 +57,15 @@ type Config struct {
 	HandleVerificationKeyFiles []string
 	DebugReflection            bool
 	MetricsAddress             string
+	// SnapshotsEnabled gates CSI snapshot support as one unit: capability
+	// advertisement, CreateSnapshot, ListSnapshots, restore from a snapshot
+	// and the snapshot guard in DeleteVolume. DeleteSnapshot stays available
+	// so snapshots taken while enabled can still be removed after disabling.
+	SnapshotsEnabled bool
+	// RestoreTimeout bounds a background snapshot restore job.
+	RestoreTimeout time.Duration
+	// configErrors records unparsable environment values for Validate.
+	configErrors []string
 }
 
 func ConfigFromEnv(version string) Config {
@@ -81,6 +95,21 @@ func ConfigFromEnv(version string) Config {
 		HandleVerificationKeyFiles: splitList(os.Getenv("QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES")),
 		DebugReflection:            envBool("QUMULO_CSI_DEBUG_REFLECTION", false),
 		MetricsAddress:             strings.TrimSpace(os.Getenv("QUMULO_CSI_METRICS_ADDRESS")),
+		RestoreTimeout:             DefaultRestoreTimeout,
+	}
+	if raw := strings.TrimSpace(os.Getenv("QUMULO_CSI_SNAPSHOTS_ENABLED")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			cfg.configErrors = append(cfg.configErrors, fmt.Sprintf("QUMULO_CSI_SNAPSHOTS_ENABLED %q is not a boolean", raw))
+		}
+		cfg.SnapshotsEnabled = enabled
+	}
+	if raw := strings.TrimSpace(os.Getenv("QUMULO_CSI_RESTORE_TIMEOUT")); raw != "" {
+		timeout, err := time.ParseDuration(raw)
+		if err != nil {
+			cfg.configErrors = append(cfg.configErrors, fmt.Sprintf("QUMULO_CSI_RESTORE_TIMEOUT %q is not a duration", raw))
+		}
+		cfg.RestoreTimeout = timeout
 	}
 	if cfg.Mode == "node" {
 		// Nodes verify signed handles against the endpoint and data server, but
@@ -91,6 +120,7 @@ func ConfigFromEnv(version string) Config {
 		cfg.CAFile = ""
 		cfg.InsecureSkipTLSVerify = false
 		cfg.DefaultAllowedNetworks = nil
+		cfg.SnapshotsEnabled = false
 	}
 	return cfg
 }
@@ -139,6 +169,15 @@ func (c *Config) Validate() error {
 	if c.Mode != "controller" && c.Mode != "node" && c.Mode != "all" {
 		return fmt.Errorf("invalid CSI service mode %q", c.Mode)
 	}
+	if len(c.configErrors) > 0 {
+		return fmt.Errorf("invalid CSI configuration: %s", strings.Join(c.configErrors, "; "))
+	}
+	if c.RestoreTimeout == 0 {
+		c.RestoreTimeout = DefaultRestoreTimeout
+	}
+	if c.RestoreTimeout < time.Minute {
+		return fmt.Errorf("snapshot restore timeout %s must be at least one minute", c.RestoreTimeout)
+	}
 	if c.Mode == "node" {
 		c.BasePath = ""
 		c.VersionFloor = ""
@@ -146,6 +185,7 @@ func (c *Config) Validate() error {
 		c.CAFile = ""
 		c.InsecureSkipTLSVerify = false
 		c.DefaultAllowedNetworks = nil
+		c.SnapshotsEnabled = false
 	}
 	if len(c.HandleKey) < 32 {
 		return fmt.Errorf("CSI handle signing key is unavailable")
@@ -224,6 +264,15 @@ type volumeOptions struct {
 	SMBTrustee           qumulo.Identity
 	RequestedCapacity    int64
 	CapacityLimit        int64
+	// ContentSource is the canonical snapshot identity of a restore request.
+	// It is part of the immutable specification fingerprint, so a retry with
+	// a different (or no) source conflicts before any mutation. Nil keeps the
+	// legacy fingerprint of plain volumes unchanged.
+	ContentSource *contentSourceSpec
+	// RestorePending reports, or requests, a claim whose restored content is
+	// not yet verified. Such a claim is never returned as a usable volume.
+	RestorePending bool
+	LegacyPending  bool // preview build already exported unverified data
 }
 
 var modePattern = regexp.MustCompile(`^0[0-7]{3}$`)
@@ -284,6 +333,12 @@ func parseVolumeOptions(cfg Config, name string, params map[string]string) (volu
 	base, err := validatedVolumePath("basePath", baseInput, false)
 	if err != nil {
 		return volumeOptions{}, err
+	}
+
+	for _, component := range strings.Split(strings.ToLower(base), "/") {
+		if strings.HasPrefix(component, ".csi-restore-") || strings.HasPrefix(component, ".csi-snapshot-") {
+			return volumeOptions{}, fmt.Errorf("basePath overlaps private CSI state")
+		}
 	}
 
 	mode := strings.TrimSpace(params["directoryMode"])

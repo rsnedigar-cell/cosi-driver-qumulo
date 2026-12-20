@@ -92,8 +92,7 @@ func (c *Connection) CreateGrantRecord(ctx context.Context, file string, aead ci
 		return ErrGrantRecord
 	}
 	sealed := aead.Seal(nil, nil, plain, []byte(file))
-	var attrs FileAttributes
-	_, err = c.DoJSON(ctx, http.MethodPost, filePath(path.Dir(file), "/entries/"), nil, nil, map[string]string{"name": path.Base(file), "action": "CREATE_FILE"}, &attrs)
+	attrs, err := c.CreateFile(ctx, path.Dir(file), path.Base(file))
 	if err != nil {
 		return err
 	}

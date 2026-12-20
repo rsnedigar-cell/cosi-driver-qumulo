@@ -231,7 +231,8 @@
         "serviceAccount",
         "controller",
         "node",
-        "storageClasses"
+        "storageClasses",
+        "snapshots"
       ],
       "properties": {
         "enabled": {
@@ -279,6 +280,19 @@
         "insecureSkipTLSVerify": {
           "type": "boolean"
         },
+        "snapshots": {
+          "type": "object",
+          "required": ["enabled", "image", "restoreTimeout"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "image": { "type": "string", "minLength": 1 },
+            "restoreTimeout": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
+            }
+          }
+        },
         "rbac": {
           "type": "object",
           "required": [
@@ -319,6 +333,8 @@
           "type": "object",
           "required": [
             "replicaCount",
+            "provisionerTimeout",
+            "snapshotterTimeout",
             "provisionerImage",
             "resizerImage",
             "livenessImage",
@@ -329,6 +345,14 @@
             "replicaCount": {
               "type": "integer",
               "minimum": 1
+            },
+            "provisionerTimeout": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
+            },
+            "snapshotterTimeout": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
             },
             "provisionerImage": {
               "type": "string",

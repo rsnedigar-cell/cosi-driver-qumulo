@@ -80,6 +80,38 @@ Live-proven on Core **7.9.2.2** (2026-08-17):
   and directory quota, and ordered teardown that removed the exports,
   shares, and backing directories (`deleteData: "true"`).
 
+CSI volume snapshots (create/delete/restore-copy) are **unit-tested against
+the fake server only**. They are not live-verified, and live qualification
+is a separate gate (council §7 checklist item 5: multi-page tree,
+multi-chunk file, hash comparison after changing the live source,
+interrupted-restore retry preserving existing destination data, deletion
+polled to completion). Packaging is fixed: `deploy/csi/base/` owns the
+shared resources and image tag, `deploy/csi` wraps it (13 objects) and
+`deploy/csi/snapshots` adds the snapshotter RBAC (15 objects), including
+the provisioner-required `volumesnapshots` `get`/`list`/`watch`/`update`
+on the shared controller ServiceAccount. Helm likewise gates the sidecar,
+that RBAC, and `QUMULO_CSI_SNAPSHOTS_ENABLED` on `csi.snapshots.enabled`
+(default false), bounds snapshotter RBAC names to 63 chars, and exposes
+`csi.snapshots.restoreTimeout` (`QUMULO_CSI_RESTORE_TIMEOUT`, default
+`2h`; the restore copy runs as a detached background job bounded by it
+that provisioner retries join, while `csi.controller.provisionerTimeout`
+— `120s` in both packages — bounds only how long one `CreateVolume` RPC
+waits; no durable restore checkpoints exist yet, so a controller restart
+recopies). A retained
+snapshot keeps its source PV pending deletion because restore still
+requires the live source directory — delete VolumeSnapshots first and
+wait for them to vanish (procedure in `docs/csi.md`); keep that protection
+until independent restore is proven. Assumed REST shapes pending a live lock:
+
+| Surface | Assumed shape |
+|---|---|
+| `POST /v3/snapshots/` | `{name_suffix, source_file_id, expiration: null}` → snapshot object; visible name `<id>_<suffix>` |
+| `GET /v3/snapshots/` | Required `filter` query; `{entries, paging}`; `id` is a JSON number |
+| `DELETE /v3/snapshots/{id}` | 202; 404 treated as success |
+| Directory listing | `GET /v1/files/{ref}/entries/?snapshot=<id>` |
+| File restore | `POST /v1/files/{dest}/copy-chunk` with `source_id` + `source_snapshot`; continuations bind and forward `source_stream_id`/`source_etag` |
+| Feature floor | Directory snapshots gated at Core 5.3.3 (pending confirmation of the v3 introducing version) |
+
 Remaining validation gaps, stated plainly: AD/LDAP SMB trustees were not
 exercised (local trustee only; explicitly deprioritized by the project
 owner); the arm64 image has never run on ARM hardware; and the

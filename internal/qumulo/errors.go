@@ -42,6 +42,12 @@ var ErrResourceClaimConflict = errors.New("protocol resource is claimed by a dif
 // matching message text, which keeps gRPC status codes stable when wording
 // changes.
 var (
+	// ErrSnapshotList means snapshot absence could not be established.
+	ErrSnapshotList = errors.New("snapshot listing failed")
+	// ErrSnapshotDeletionInProgress means accepted deletion has not been confirmed absent.
+	ErrSnapshotDeletionInProgress = errors.New("snapshot deletion in progress")
+	// ErrIncompleteDirectory means a directory listing could not be proven complete.
+	ErrIncompleteDirectory = errors.New("directory listing incomplete")
 	// ErrS3Disabled means the cluster's S3 server is turned off.
 	ErrS3Disabled = errors.New("S3 server is disabled on this Qumulo cluster")
 	// ErrVersionBelowFloor means the cluster is older than the configured

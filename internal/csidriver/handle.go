@@ -12,7 +12,289 @@ import (
 	"strings"
 )
 
-const volumeHandlePrefix = "qv1:"
+const (
+	volumeHandlePrefix = "qv1:"
+	// snapshotHandlePrefix is the original signed-JSON snapshot ID emitted by
+	// the unreleased feature branch. It is still decoded so that snapshots
+	// taken by lab builds remain deletable and restorable, but it is never
+	// emitted: its ~320-byte encoding exceeds the CSI 128-byte string limit.
+	snapshotHandlePrefix = "qs1:"
+	// snapshotHandleV2Prefix is the compact authenticated snapshot ID:
+	//
+	//	qs2:<snapshot id>.<source directory id>.<32 hex name digest>.<mac>
+	//
+	// The endpoint and REST port are bound by the MAC rather than carried in
+	// the ID, and the MAC is a 128-bit truncated HMAC-SHA256. The worst case
+	// (20-digit IDs) is 101 bytes, inside the CSI 128-byte limit.
+	snapshotHandleV2Prefix = "qs2:"
+	snapshotV2MACBytes     = 16
+	// snapshotNameDigestHex is the length of the hex SHA-256 prefix of the
+	// CSI snapshot name used as the Qumulo name suffix (128 bits).
+	snapshotNameDigestHex = 32
+	// maxCSIIdentifierBytes is the CSI v1.13 general string size limit.
+	maxCSIIdentifierBytes = 128
+)
+
+type snapshotHandle struct {
+	Endpoint        string `json:"endpoint"`
+	RESTPort        string `json:"restPort"`
+	SnapshotID      string `json:"snapshotID"`
+	SourceDirectory string `json:"sourceDirectoryID"`
+	// SourceFSPath is only present in legacy qs1 IDs.
+	SourceFSPath string `json:"sourceFSPath"`
+	NameSuffix   string `json:"nameSuffix"`
+}
+
+// encode returns the compact qs2 snapshot ID.
+func (h snapshotHandle) encode(key []byte) (string, error) {
+	if len(key) < 32 {
+		return "", fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
+	}
+	if err := h.validateCommon(); err != nil {
+		return "", err
+	}
+	digest, ok := strings.CutPrefix(h.NameSuffix, qumuloSnapshotPrefix)
+	if !ok || !isLowerHex(digest, snapshotNameDigestHex) {
+		return "", fmt.Errorf("snapshot name suffix cannot be encoded compactly")
+	}
+	body := h.SnapshotID + "." + h.SourceDirectory + "." + digest
+	id := snapshotHandleV2Prefix + body + "." + signSnapshotV2(h.Endpoint, h.RESTPort, body, key)
+	if len(id) > maxCSIIdentifierBytes {
+		return "", fmt.Errorf("snapshot ID would exceed %d bytes", maxCSIIdentifierBytes)
+	}
+	return id, nil
+}
+
+// encodeLegacy returns the qs1 signed-JSON form. It exists only so tests can
+// prove that IDs issued by earlier builds still decode.
+func (h snapshotHandle) encodeLegacy(key []byte) (string, error) {
+	if len(key) < 32 {
+		return "", fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
+	}
+	if err := h.validateLegacy(); err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(h)
+	if err != nil {
+		return "", fmt.Errorf("encode snapshot handle: %w", err)
+	}
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	return snapshotHandlePrefix + payload + "." + signPrefixedHandle(snapshotHandlePrefix, payload, key), nil
+}
+
+func signSnapshotV2(endpoint, restPort, body string, key []byte) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(snapshotHandleV2Prefix))
+	_, _ = mac.Write([]byte(strings.ToLower(endpointHost(endpoint))))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(restPort))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(body))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:snapshotV2MACBytes])
+}
+
+func handleKeys(cfg Config) [][]byte {
+	keys := make([][]byte, 0, 1+len(cfg.HandleVerificationKeys))
+	for _, key := range append([][]byte{cfg.HandleKey}, cfg.HandleVerificationKeys...) {
+		if len(key) >= 32 {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// decodeSnapshotHandle authenticates a qs2 (current) or qs1 (legacy) snapshot
+// ID with the active signing key or any retained verification key. Every
+// failure is a malformed or tampered ID; callers map it to InvalidArgument.
+func decodeSnapshotHandle(raw string, cfg Config) (snapshotHandle, error) {
+	if len(cfg.HandleKey) < 32 {
+		return snapshotHandle{}, fmt.Errorf("CSI handle signing key is unavailable")
+	}
+	switch {
+	case strings.HasPrefix(raw, snapshotHandleV2Prefix):
+		return decodeSnapshotHandleV2(raw, cfg)
+	case strings.HasPrefix(raw, snapshotHandlePrefix):
+		return decodeSnapshotHandleV1(raw, cfg)
+	default:
+		return snapshotHandle{}, fmt.Errorf("invalid snapshot ID format")
+	}
+}
+
+func decodeSnapshotHandleV2(raw string, cfg Config) (snapshotHandle, error) {
+	if len(raw) > maxCSIIdentifierBytes {
+		return snapshotHandle{}, fmt.Errorf("invalid snapshot ID format")
+	}
+	if strings.TrimSpace(cfg.Endpoint) == "" {
+		return snapshotHandle{}, fmt.Errorf("snapshot IDs require a configured Qumulo endpoint")
+	}
+	port, err := configuredRESTPort(cfg.Endpoint, cfg.RESTPort)
+	if err != nil {
+		return snapshotHandle{}, fmt.Errorf("snapshot REST port does not match this driver instance")
+	}
+	parts := strings.Split(strings.TrimPrefix(raw, snapshotHandleV2Prefix), ".")
+	if len(parts) != 4 {
+		return snapshotHandle{}, fmt.Errorf("invalid snapshot ID format")
+	}
+	body := parts[0] + "." + parts[1] + "." + parts[2]
+	verified := false
+	for _, key := range handleKeys(cfg) {
+		if hmac.Equal([]byte(parts[3]), []byte(signSnapshotV2(cfg.Endpoint, port, body, key))) {
+			verified = true
+		}
+	}
+	if !verified {
+		return snapshotHandle{}, fmt.Errorf("snapshot ID signature is invalid")
+	}
+	if !isLowerHex(parts[2], snapshotNameDigestHex) {
+		return snapshotHandle{}, fmt.Errorf("snapshot name suffix is invalid")
+	}
+	h := snapshotHandle{
+		Endpoint:        endpointHost(cfg.Endpoint),
+		RESTPort:        port,
+		SnapshotID:      parts[0],
+		SourceDirectory: parts[1],
+		NameSuffix:      qumuloSnapshotPrefix + parts[2],
+	}
+	if err := h.validateCommon(); err != nil {
+		return snapshotHandle{}, err
+	}
+	return h, nil
+}
+
+func decodeSnapshotHandleV1(raw string, cfg Config) (snapshotHandle, error) {
+	encoded := strings.TrimPrefix(raw, snapshotHandlePrefix)
+	payloadPart, signature, ok := strings.Cut(encoded, ".")
+	verified := false
+	for _, key := range handleKeys(cfg) {
+		if hmac.Equal([]byte(signature), []byte(signPrefixedHandle(snapshotHandlePrefix, payloadPart, key))) {
+			verified = true
+		}
+	}
+	if !ok || signature == "" || !verified {
+		return snapshotHandle{}, fmt.Errorf("snapshot ID signature is invalid")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(payloadPart)
+	if err != nil {
+		return snapshotHandle{}, fmt.Errorf("decode snapshot ID: %w", err)
+	}
+	var h snapshotHandle
+	dec := json.NewDecoder(strings.NewReader(string(payload)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&h); err != nil {
+		return snapshotHandle{}, fmt.Errorf("decode snapshot ID: %w", err)
+	}
+	if err := h.validateLegacy(); err != nil {
+		return snapshotHandle{}, err
+	}
+	if cfg.Endpoint != "" && !sameEndpoint(h.Endpoint, cfg.Endpoint) {
+		return snapshotHandle{}, fmt.Errorf("snapshot endpoint does not match this driver instance")
+	}
+	if cfg.Endpoint != "" {
+		configuredPort, err := configuredRESTPort(cfg.Endpoint, cfg.RESTPort)
+		if err != nil || h.RESTPort != configuredPort {
+			return snapshotHandle{}, fmt.Errorf("snapshot REST port does not match this driver instance")
+		}
+	}
+	return h, nil
+}
+
+// validateCommon checks the identity fields shared by both formats: a
+// canonical positive snapshot ID, a safe source directory ID and a
+// driver-owned name suffix.
+func (h snapshotHandle) validateCommon() error {
+	if h.Endpoint == "" || h.RESTPort == "" || h.SnapshotID == "" || h.SourceDirectory == "" || h.NameSuffix == "" {
+		return fmt.Errorf("snapshot ID is missing required fields")
+	}
+	if !validSnapshotNumber(h.SnapshotID) {
+		return fmt.Errorf("snapshot ID does not name a positive Qumulo snapshot")
+	}
+	if !validFileIDToken(h.SourceDirectory) {
+		return fmt.Errorf("snapshot source directory ID is invalid")
+	}
+	if !strings.HasPrefix(h.NameSuffix, qumuloSnapshotPrefix) || len(h.NameSuffix) == len(qumuloSnapshotPrefix) || strings.ContainsAny(h.NameSuffix, "\x00\r\n/_") {
+		return fmt.Errorf("snapshot name suffix is not driver-owned")
+	}
+	if strings.ContainsAny(h.Endpoint, "\x00\r\n") {
+		return fmt.Errorf("snapshot endpoint is unsafe")
+	}
+	port, err := strconv.ParseUint(h.RESTPort, 10, 16)
+	if err != nil || port == 0 {
+		return fmt.Errorf("snapshot REST port is invalid")
+	}
+	return nil
+}
+
+func (h snapshotHandle) validateLegacy() error {
+	if err := h.validateCommon(); err != nil {
+		return err
+	}
+	if h.SourceFSPath == "" || strings.ContainsAny(h.SourceFSPath, "\x00\r\n") || !strings.HasPrefix(h.SourceFSPath, "/") || h.SourceFSPath == "/" || path.Clean(h.SourceFSPath) != h.SourceFSPath {
+		return fmt.Errorf("snapshot filesystem path is unsafe")
+	}
+	return nil
+}
+
+// sourceSpec is the canonical, format-independent identity of a snapshot
+// used as a CreateVolume content source. qs1 and qs2 IDs naming the same
+// snapshot produce the same specification.
+func (h snapshotHandle) sourceSpec() *contentSourceSpec {
+	return &contentSourceSpec{
+		Kind:              "snapshot",
+		Version:           1,
+		Endpoint:          strings.ToLower(endpointHost(h.Endpoint)),
+		RESTPort:          h.RESTPort,
+		SnapshotID:        h.SnapshotID,
+		SourceDirectoryID: h.SourceDirectory,
+		NameSuffix:        h.NameSuffix,
+	}
+}
+
+// validSnapshotNumber accepts a canonical positive decimal uint64.
+func validSnapshotNumber(id string) bool {
+	if id == "" || len(id) > 20 || id[0] == '0' {
+		return false
+	}
+	n, err := strconv.ParseUint(id, 10, 64)
+	return err == nil && n > 0
+}
+
+// validFileIDToken accepts an opaque Qumulo file ID that can never be read
+// as a path, an escape, or an ID separator.
+func validFileIDToken(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerHex(value string, length int) bool {
+	if len(value) != length {
+		return false
+	}
+	for _, r := range value {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// snapshotNameSuffix derives the Qumulo name suffix from the full CSI
+// snapshot name. 128 bits makes an accidental collision between two names
+// negligible; CreateSnapshot additionally reserves the suffix across every
+// source directory, so a collision could only surface as AlreadyExists and
+// never as a silent alias.
+func snapshotNameSuffix(csiName string) string {
+	sum := sha256.Sum256([]byte(csiName))
+	return qumuloSnapshotPrefix + hex.EncodeToString(sum[:snapshotNameDigestHex/2])
+}
+
+const qumuloSnapshotPrefix = "csi-"
 
 type volumeHandle struct {
 	Protocol        protocol `json:"protocol"`
@@ -121,8 +403,12 @@ func decodeVolumeHandle(raw string, cfg Config) (volumeHandle, error) {
 }
 
 func signVolumeHandle(payload string, key []byte) string {
+	return signPrefixedHandle(volumeHandlePrefix, payload, key)
+}
+
+func signPrefixedHandle(prefix, payload string, key []byte) string {
 	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write([]byte(volumeHandlePrefix))
+	_, _ = mac.Write([]byte(prefix))
 	_, _ = mac.Write([]byte(payload))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }

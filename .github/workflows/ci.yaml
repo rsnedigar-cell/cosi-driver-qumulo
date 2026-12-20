@@ -58,6 +58,7 @@ jobs:
         run: |
           kubectl kustomize deploy/kustomize > "${RUNNER_TEMP}/cosi-kustomize.yaml"
           kubectl kustomize deploy/csi > "${RUNNER_TEMP}/csi-kustomize.yaml"
+          kubectl kustomize deploy/csi/snapshots > "${RUNNER_TEMP}/csi-snapshots-kustomize.yaml"
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
           version: "v3.18.6"
@@ -95,17 +96,73 @@ jobs:
             exit 1
           fi
           grep -q 'QUMULO_CA_FILE' "${RUNNER_TEMP}/helm.yaml" || { echo "helm render missing QUMULO_CA_FILE" >&2; exit 1; }
+          helm template ci-snap deploy/helm/cosi-driver-qumulo \
+            --namespace qumulo-cosi \
+            --set csi.enabled=true \
+            --set csi.snapshots.enabled=true \
+            --set qumulo.endpoint=qumulo.example.com \
+            --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
+            --set csi.storageClasses.smb.credentialsSecret=qumulo-smb-credentials \
+            > "${RUNNER_TEMP}/helm-snapshots.yaml"
+          helm lint --strict deploy/helm/cosi-driver-qumulo \
+            --set csi.enabled=true \
+            --set csi.snapshots.enabled=true \
+            --set qumulo.endpoint=qumulo.example.com \
+            --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
+            --set csi.storageClasses.smb.credentialsSecret=qumulo-smb-credentials
+          # Snapshot gating: sidecar, volumesnapshots RBAC and the driver
+          # env appear only with csi.snapshots.enabled=true.
+          grep -q 'name: csi-snapshotter' "${RUNNER_TEMP}/helm-snapshots.yaml"
+          grep -q 'resources: \["volumesnapshots"\]' "${RUNNER_TEMP}/helm-snapshots.yaml"
+          grep -A1 'QUMULO_CSI_SNAPSHOTS_ENABLED' "${RUNNER_TEMP}/helm-snapshots.yaml" | grep -q '"true"'
+          if grep -q 'name: csi-snapshotter' "${RUNNER_TEMP}/helm.yaml"; then
+            echo "snapshotter sidecar rendered with snapshots disabled" >&2; exit 1
+          fi
+          if grep -q 'volumesnapshots' "${RUNNER_TEMP}/helm.yaml"; then
+            echo "volumesnapshots RBAC rendered with snapshots disabled" >&2; exit 1
+          fi
+          grep -A1 'QUMULO_CSI_SNAPSHOTS_ENABLED' "${RUNNER_TEMP}/helm.yaml" | grep -q '"false"'
+          grep -A1 'QUMULO_CSI_RESTORE_TIMEOUT' "${RUNNER_TEMP}/helm-snapshots.yaml" | grep -q '"2h"'
+          if grep -q 'QUMULO_CSI_RESTORE_TIMEOUT' "${RUNNER_TEMP}/helm.yaml"; then
+            echo "QUMULO_CSI_RESTORE_TIMEOUT rendered with snapshots disabled" >&2; exit 1
+          fi
+          # snapshots.enabled without csi.enabled must fail, not render empty.
+          if helm template ci deploy/helm/cosi-driver-qumulo \
+              --set csi.snapshots.enabled=true \
+              --set qumulo.endpoint=qumulo.example.com > /dev/null 2>&1; then
+            echo "chart accepted csi.snapshots.enabled=true with csi.enabled=false" >&2; exit 1
+          fi
+          # Schema must reject a non-boolean snapshots.enabled.
+          if helm template ci deploy/helm/cosi-driver-qumulo \
+              --set csi.enabled=true \
+              --set qumulo.endpoint=qumulo.example.com \
+              --set csi.snapshots.enabled=banana > /dev/null 2>&1; then
+            echo "chart accepted non-boolean csi.snapshots.enabled" >&2; exit 1
+          fi
+          # Kustomize object counts: base wrapper 13, snapshots overlay
+          # +2 snapshotter RBAC objects (sidecar is a patch) = 15. The
+          # namespace is a separate bootstrap (deploy/namespace.yaml).
+          csi_count=$(grep -c '^kind:' "${RUNNER_TEMP}/csi-kustomize.yaml")
+          snap_count=$(grep -c '^kind:' "${RUNNER_TEMP}/csi-snapshots-kustomize.yaml")
+          if [ "${csi_count}" != "13" ] || [ "${snap_count}" != "15" ]; then
+            echo "unexpected Kustomize counts: csi=${csi_count} (want 13), snapshots=${snap_count} (want 15)" >&2; exit 1
+          fi
+          grep -q -- '- volumesnapshots' "${RUNNER_TEMP}/csi-snapshots-kustomize.yaml"
+          if grep -q 'volumesnapshots' "${RUNNER_TEMP}/csi-kustomize.yaml"; then
+            echo "default CSI render grants volumesnapshots without snapshots overlay" >&2; exit 1
+          fi
           long_name=$(printf 'a%.0s' {1..63})
           helm template long-name deploy/helm/cosi-driver-qumulo \
             --namespace qumulo-cosi \
             --set fullnameOverride="${long_name}" \
             --set csi.enabled=true \
+            --set csi.snapshots.enabled=true \
             --set qumulo.endpoint=qumulo.example.com \
             --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
             --set csi.storageClasses.smb.credentialsSecret=qumulo-smb-credentials \
             > "${RUNNER_TEMP}/helm-long-name.yaml"
           awk '/^  name: / { if (length($2) > 63) { print "overlong metadata.name: " $2 > "/dev/stderr"; bad=1 } } END { exit bad }' "${RUNNER_TEMP}/helm-long-name.yaml"
-          for suffix in csi-controller csi-node csi-provisioner csi-leader-election; do
+          for suffix in csi-controller csi-node csi-provisioner csi-leader-election snapshotter; do
             grep -Eq "^  name: .*-${suffix}$" "${RUNNER_TEMP}/helm-long-name.yaml"
           done
       - name: Deployment-contract preflight
@@ -116,8 +173,10 @@ jobs:
             -strict -summary -kubernetes-version 1.25.0 \
             "${RUNNER_TEMP}/cosi-kustomize.yaml" \
             "${RUNNER_TEMP}/csi-kustomize.yaml" \
+            "${RUNNER_TEMP}/csi-snapshots-kustomize.yaml" \
             "${RUNNER_TEMP}/helm.yaml" \
             "${RUNNER_TEMP}/helm-csi-only.yaml" \
+            "${RUNNER_TEMP}/helm-snapshots.yaml" \
             "${RUNNER_TEMP}/helm-long-name.yaml"
       - name: Validate Kubernetes schemas (current 1.38.0)
         run: |
@@ -125,8 +184,10 @@ jobs:
             -strict -summary -kubernetes-version 1.38.0 \
             "${RUNNER_TEMP}/cosi-kustomize.yaml" \
             "${RUNNER_TEMP}/csi-kustomize.yaml" \
+            "${RUNNER_TEMP}/csi-snapshots-kustomize.yaml" \
             "${RUNNER_TEMP}/helm.yaml" \
             "${RUNNER_TEMP}/helm-csi-only.yaml" \
+            "${RUNNER_TEMP}/helm-snapshots.yaml" \
             "${RUNNER_TEMP}/helm-long-name.yaml"
 
   image-check:
@@ -201,7 +262,7 @@ jobs:
           app_version=$(awk '$1 == "appVersion:" { gsub(/\"/, "", $2); print $2; exit }' deploy/helm/cosi-driver-qumulo/Chart.yaml)
           values_tag=$(awk '$1 == "tag:" { gsub(/\"/, "", $2); print $2; exit }' deploy/helm/cosi-driver-qumulo/values.yaml)
           kustomize_tag=$(awk '$1 == "newTag:" { gsub(/\"/, "", $2); print $2; exit }' deploy/kustomize/kustomization.yaml)
-          csi_kustomize_tag=$(awk '$1 == "newTag:" { gsub(/\"/, "", $2); print $2; exit }' deploy/csi/kustomization.yaml)
+          csi_kustomize_tag=$(awk '$1 == "newTag:" { gsub(/\"/, "", $2); print $2; exit }' deploy/csi/base/kustomization.yaml)
           make_tag=$(awk '/^TAG \?=/ { print $3; exit }' Makefile)
           cosi_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-cosi-driver/main.go)
           csi_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-csi-driver/main.go)

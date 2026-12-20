@@ -59,6 +59,16 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- printf "%s-csi-provisioner" $prefix -}}
 {{- end -}}
 
+{{- /* Dedicated bounded name for the snapshotter ClusterRole/Binding.
+Never append "-snapshotter" to csiProvisionerName: that helper is already
+63 chars at the limit, so a 63-char fullnameOverride rendered 75-char
+RBAC names. "-snapshotter" is 12 chars, so the prefix is capped at 51
+and the result is always <=63 and a valid DNS1123 subdomain. */ -}}
+{{- define "cosi-driver-qumulo.csiSnapshotterName" -}}
+{{- $prefix := include "cosi-driver-qumulo.fullname" . | trunc 51 | trimSuffix "-" -}}
+{{- printf "%s-snapshotter" $prefix -}}
+{{- end -}}
+
 {{- define "cosi-driver-qumulo.csiLeaderElectionName" -}}
 {{- $prefix := include "cosi-driver-qumulo.fullname" . | trunc 43 | trimSuffix "-" -}}
 {{- printf "%s-csi-leader-election" $prefix -}}

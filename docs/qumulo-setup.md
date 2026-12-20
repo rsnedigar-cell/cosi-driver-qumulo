@@ -37,8 +37,9 @@ Do not skip a missing privilege.
 | `PRIVILEGE_QUOTA_READ` / `_WRITE` | Optional per-bucket quota |
 | `PRIVILEGE_FS_DELETE_TREE_READ` / `_WRITE` | Poll and submit COSI `purgeOnDelete` and CSI `deleteData` jobs. **WRITE bypasses filesystem permissions and can delete anywhere on the cluster.** |
 | `PRIVILEGE_S3_UPLOADS_READ` / `_WRITE` | List and abort multipart uploads before bucket deletion |
-| `PRIVILEGE_NFS_EXPORT_READ` / `_WRITE` | CSI NFS export reconciliation |
+| `PRIVILEGE_NFS_EXPORT_READ` / `_WRITE` | CSI NFS export reconciliation (CSI also reads both export and share inventories) |
 | `PRIVILEGE_SMB_SHARE_READ` / `_WRITE` | CSI SMB share reconciliation |
+| `PRIVILEGE_SNAPSHOT_READ` / `_WRITE` | CSI volume snapshots only (`csi.snapshots.enabled=true` / `deploy/csi/snapshots`); not granted by the role helper unless `QUMULO_SNAPSHOT_PRIVILEGES=1` is set |
 
 `PRIVILEGE_ACCESS_TOKENS_WRITE` remains admin-only. Use an administrator once
 to mint the driver's token; do not add that privilege to the driver role.

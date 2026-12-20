@@ -301,11 +301,26 @@ func (c *Connection) doRequest(ctx context.Context, method, pth string, query ur
 			}
 			continue
 		}
-		respBody, readErr := readBody(resp)
-		_ = resp.Body.Close()
-		if readErr != nil && resp.StatusCode < 400 {
-			// Never decode a truncated or unreadable success body.
-			return resp.Header, fmt.Errorf("qumulo response from %s: %w", pth, readErr)
+		var respBody []byte
+		if accept == "application/octet-stream" && resp.StatusCode < 400 {
+			// A transport error after a partial read must never count as
+			// verified bytes, even if the prefix has the expected length.
+			respBody, err = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+			_ = resp.Body.Close()
+			if err != nil {
+				return resp.Header, fmt.Errorf("read file data: %w", err)
+			}
+			if len(respBody) > 1<<20 || resp.StatusCode != http.StatusOK {
+				return resp.Header, fmt.Errorf("invalid file data response")
+			}
+		} else {
+			var readErr error
+			respBody, readErr = readBody(resp)
+			_ = resp.Body.Close()
+			if readErr != nil && resp.StatusCode < 400 {
+				// Never decode a truncated or unreadable success body.
+				return resp.Header, fmt.Errorf("qumulo response from %s: %w", pth, readErr)
+			}
 		}
 
 		switch {
@@ -588,6 +603,3 @@ func LoadCABundle(path string) ([]byte, error) {
 	}
 	return os.ReadFile(path)
 }
-
-// Discard unused import guard: io is used via readBody in errors.go (same package).
-var _ = io.EOF

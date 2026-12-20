@@ -1,3 +1,6 @@
+{{- if and .Values.csi.snapshots.enabled (not .Values.csi.enabled) }}
+{{- fail "csi.snapshots.enabled=true requires csi.enabled=true: snapshots render the CSI controller, snapshotter sidecar and volumesnapshots RBAC, none of which exist while CSI is disabled; set csi.enabled=true (with qumulo.endpoint and csi.allowedNetworks) or set csi.snapshots.enabled=false" }}
+{{- end }}
 {{- if .Values.csi.enabled }}
 apiVersion: apps/v1
 kind: Deployment
@@ -57,7 +60,7 @@ spec:
             - --leader-election-namespace=$(POD_NAMESPACE)
             - --extra-create-metadata=true
             - --feature-gates=VolumeAttributesClass=false
-            - --timeout=120s
+            - {{ printf "--timeout=%s" .Values.csi.controller.provisionerTimeout }}
             - --worker-threads=10
           env:
             - name: POD_NAMESPACE
@@ -80,6 +83,37 @@ spec:
             - name: kube-api-access
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
+        {{- if .Values.csi.snapshots.enabled }}
+        - name: csi-snapshotter
+          image: {{ .Values.csi.snapshots.image }}
+          args:
+            - --v=2
+            - --csi-address=/csi/csi.sock
+            - --leader-election=true
+            - --leader-election-namespace=$(POD_NAMESPACE)
+            - {{ printf "--timeout=%s" .Values.csi.controller.snapshotterTimeout }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            {{- toYaml .Values.csi.controller.sidecarResources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        {{- end }}
         - name: csi-resizer
           image: {{ .Values.csi.controller.resizerImage }}
           args:
@@ -157,6 +191,18 @@ spec:
               value: {{ .Values.csi.caFile | quote }}
             - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
               value: {{ .Values.csi.insecureSkipTLSVerify | quote }}
+            # Gate driver snapshot capability to match the sidecar:
+            # rendered always ("false" by default) so disabling the
+            # snapshotter also stops advertising/creating snapshots.
+            - name: QUMULO_CSI_SNAPSHOTS_ENABLED
+              value: {{ ternary "true" "false" .Values.csi.snapshots.enabled | quote }}
+            {{- if .Values.csi.snapshots.enabled }}
+            # Bound for the detached background restore copy (provisioner
+            # retries join it). Rendered only with snapshots enabled so
+            # the snapshots-off render is unchanged.
+            - name: QUMULO_CSI_RESTORE_TIMEOUT
+              value: {{ .Values.csi.snapshots.restoreTimeout | quote }}
+            {{- end }}
           livenessProbe:
             exec:
               command:
