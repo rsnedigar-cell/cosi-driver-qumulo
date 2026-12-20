@@ -224,7 +224,6 @@ func TestLiveSnapshotRestoreREST(t *testing.T) {
 			t.Fatalf("CreateSnapshot custom: %v", err)
 		}
 		customID := custom.GetSnapshot().GetSnapshotId()
-		defer driver.DeleteSnapshot(context.Background(), &csi.DeleteSnapshotRequest{SnapshotId: customID})
 		bad, err := create("snap-custom-"+suffix, customID)
 		if err == nil {
 			deleteVolume(bad)
@@ -234,7 +233,9 @@ func TestLiveSnapshotRestoreREST(t *testing.T) {
 			t.Fatalf("custom ACL restore failed for another reason: %v", err)
 		}
 		t.Logf("custom ACL restore refused: %v", err)
-		driver.DeleteSnapshot(context.Background(), &csi.DeleteSnapshotRequest{SnapshotId: customID})
+		if _, err := driver.DeleteSnapshot(context.Background(), &csi.DeleteSnapshotRequest{SnapshotId: customID}); err != nil {
+			t.Fatalf("DeleteSnapshot custom: %v", err)
+		}
 	}
 
 	deleteVolume(restored)
@@ -243,5 +244,6 @@ func TestLiveSnapshotRestoreREST(t *testing.T) {
 		t.Fatalf("DeleteSnapshot: %v", err)
 	}
 	snapID = ""
+	time.Sleep(1500 * time.Millisecond)
 	t.Log("live snapshot restore flow complete")
 }

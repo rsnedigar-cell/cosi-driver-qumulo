@@ -160,7 +160,7 @@ func (b *qumuloBackend) NewRestoreAttempt(ctx context.Context, h volumeHandle) (
 	if err != nil {
 		return nil, err
 	}
-	if !validFileIDToken(a.ID) || a.ID == h.DirectoryID || a.Type != qumulo.FileTypeDirectory || a.Path != path.Join(h.FSPath, name) {
+	if !validFileIDToken(a.ID) || a.ID == h.DirectoryID || a.Type != qumulo.FileTypeDirectory || path.Clean(a.Path) != path.Join(h.FSPath, name) {
 		return nil, errVolumeIdentityChanged
 	}
 	return a, nil
@@ -183,12 +183,13 @@ func (b *qumuloBackend) InstallRestore(ctx context.Context, h volumeHandle, fina
 	if a.Type != qumulo.FileTypeDirectory {
 		return nil, errVolumeIdentityChanged
 	}
-	if a.Path != final {
-		suffix, ok := strings.CutPrefix(path.Base(a.Path), "attempt-")
-		if path.Dir(a.Path) != h.FSPath || !ok || !isLowerHex(suffix, 32) {
+	apath := path.Clean(a.Path)
+	if apath != path.Clean(final) {
+		suffix, ok := strings.CutPrefix(path.Base(apath), "attempt-")
+		if path.Dir(apath) != path.Clean(h.FSPath) || !ok || !isLowerHex(suffix, 32) {
 			return nil, errVolumeIdentityChanged
 		}
-		if err = b.renameExclusive(ctx, a.Path, path.Dir(final), path.Base(final)); err != nil {
+		if err = b.renameExclusive(ctx, apath, path.Dir(final), path.Base(final)); err != nil {
 			// Another finisher or a lost response must prove the same ID.
 			existing, getErr := b.conn.FileAttributes(ctx, final)
 			if getErr != nil || existing.ID != s.Winner {
