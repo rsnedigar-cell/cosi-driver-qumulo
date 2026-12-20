@@ -162,7 +162,7 @@ func (m *memRestoreFS) copyChunk(_ context.Context, dstID string, body copyChunk
 		dst.size = off + n
 	}
 	m.record("copy:" + dst.path)
-	resp := copyChunkBody{}
+	resp := copyChunkBody{Length: "0"}
 	if remaining := length - n; remaining > 0 {
 		next := strconv.FormatInt(off+n, 10)
 		resp = copyChunkBody{SourceID: body.SourceID, SourceSnapshot: json.RawMessage("7"), SourceOffset: next, TargetOffset: next, Length: strconv.FormatInt(remaining, 10)}
@@ -642,4 +642,30 @@ func TestIsPermanentRestoreError(t *testing.T) {
 			t.Fatalf("%v must keep the staging for retry", err)
 		}
 	}
+}
+
+func (m *memRestoreFS) metadata(_ context.Context, id, snapshot string) (restoreMetadata, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := m.dst[id]
+	if snapshot == "7" {
+		n = m.src[id]
+	}
+	if n == nil {
+		return restoreMetadata{}, errRestoreIncomplete
+	}
+	const ts = "2026-04-10T12:00:01.111Z"
+	return restoreMetadata{ID: id, Type: n.typ, Size: flexInt64{n.size, true}, Mode: n.mode, Owner: n.owner, Group: n.group, Access: ts, Modified: ts, Created: ts}, nil
+}
+func (m *memRestoreFS) readRange(_ context.Context, id, snapshot string, offset, length int64) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := m.dst[id]
+	if snapshot == "7" {
+		n = m.src[id]
+	}
+	if n == nil || offset+length > n.size || length > verifyRangeBytes {
+		return nil, errRestoreIncomplete
+	}
+	return make([]byte, length), nil
 }

@@ -69,9 +69,31 @@ func TestQumuloRestoreFSWireContract(t *testing.T) {
 				io.WriteString(w, `{"source_id":"101","source_snapshot":7,"source_offset":"9","target_offset":"9","length":"3","source_stream_id":"1","source_etag":"e-77"}`)
 				return
 			}
-			io.WriteString(w, `{}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/200/info/attributes":
-			io.WriteString(w, `{"id":"200","type":"FS_FILE_TYPE_FILE","size":"12"}`)
+			io.WriteString(w, `{"length":"0"}`)
+		case r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/v1/files/200/") || strings.HasPrefix(r.URL.Path, "/v1/files/101/")):
+			parts := strings.SplitN(r.URL.Path, "/", 5)
+			id, suffix := parts[3], parts[4]
+			if (id == "101" && r.URL.Query().Get("snapshot") != "7") || (id == "200" && r.URL.Query().Has("snapshot")) {
+				t.Errorf("wrong snapshot binding: %s", r.URL)
+			}
+			switch suffix {
+			case "info/attributes":
+				io.WriteString(w, `{"id":"`+id+`","type":"FS_FILE_TYPE_FILE","size":"12","mode":"0644","owner":"500","group":"513","num_links":1,"extended_attributes":{},"access_time":"2026-01-01T00:00:00Z","modification_time":"2026-01-01T00:00:00Z","creation_time":"2026-01-01T00:00:00Z"}`)
+			case "info/acl":
+				io.WriteString(w, `{"generated":true,"acl":{}}`)
+			case "streams/":
+				io.WriteString(w, `[]`)
+			case "user-metadata/":
+				io.WriteString(w, `{"entries":[]}`)
+			case "data":
+				if r.URL.Query().Get("offset") != "0" || r.URL.Query().Get("length") != "12" || r.URL.Query().Get("skip-atime-update") != "true" || r.Header.Get("Accept") != "application/octet-stream" {
+					t.Error("wrong range request")
+				}
+				w.Header().Set("Content-Type", "application/octet-stream")
+				io.WriteString(w, "abcdefghijkl")
+			default:
+				t.Errorf("unexpected suffix %s", suffix)
+			}
 		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/v1/files/%2Fvols%2Fr%2Fa/info/attributes":
 			io.WriteString(w, `{"id":"200","type":"FS_FILE_TYPE_FILE","size":"99"}`)
 		case r.Method == http.MethodPatch && r.URL.Path == "/v1/files/200/info/attributes":
@@ -358,5 +380,48 @@ func TestCheckVolumeReportsPendingRestoreClaim(t *testing.T) {
 	other.ContentSource = &contentSourceSpec{Kind: "snapshot", Version: 1, Endpoint: "q.example", RESTPort: "8000", SnapshotID: "6", SourceDirectoryID: "file-9", NameSuffix: snapshotNameSuffix("s")}
 	if err := b.CheckVolume(context.Background(), &other); !errors.Is(err, errVolumeConflict) {
 		t.Fatalf("changed source against a restore claim: %v", err)
+	}
+}
+
+func TestRestoreMetadataRequiresPositiveEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint, reply string
+		want                  error
+	}{
+		{"hard link", "info/attributes", `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","extended_attributes":{},"num_links":2}`, errRestoreUnsupported},
+		{"SMB flag", "info/attributes", `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","extended_attributes":{"hidden":true},"num_links":1}`, errRestoreUnsupported},
+		{"explicit ACL", "info/acl", `{"generated":false,"acl":{}}`, errRestoreUnsupported},
+		{"ACL omitted", "info/acl", `{}`, errRestoreIncomplete},
+		{"named stream", "streams/", `[{"id":"1","size":"0"}]`, errRestoreUnsupported},
+		{"unknown streams", "streams/", `null`, errRestoreIncomplete},
+		{"user metadata", "user-metadata/", `{"entries":[{"type":"GENERIC","key":"x"}]}`, errRestoreUnsupported},
+		{"incomplete metadata", "user-metadata/", `{"entries":[],"paging":{"next":"?after=x"}}`, errRestoreIncomplete},
+		{"missing metadata", "user-metadata/", `{}`, errRestoreIncomplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := wireConnection(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Query().Get("snapshot") != "9" {
+					t.Errorf("metadata was not bound to snapshot: %s", r.URL)
+				}
+				suffix := strings.TrimPrefix(r.URL.Path, "/v1/files/17/")
+				if suffix == tc.endpoint {
+					io.WriteString(w, tc.reply)
+					return
+				}
+				switch suffix {
+				case "info/attributes":
+					io.WriteString(w, `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","extended_attributes":{},"num_links":1}`)
+				case "info/acl":
+					io.WriteString(w, `{"generated":true,"acl":{}}`)
+				case "streams/":
+					io.WriteString(w, `[]`)
+				default:
+					t.Errorf("unexpected metadata request %s", suffix)
+				}
+			})
+			if _, err := (&qumuloRestoreFS{conn: conn}).metadata(context.Background(), "17", "9"); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v want %v", err, tc.want)
+			}
+		})
 	}
 }

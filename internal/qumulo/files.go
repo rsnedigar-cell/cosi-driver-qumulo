@@ -607,3 +607,32 @@ func sameStringsAsSet(left, right []string) bool {
 	slices.Sort(rcopy)
 	return slices.Equal(lcopy, rcopy)
 }
+
+// ReadFileRange reads a bounded range by immutable ID. snapshotID is empty
+// only when reading the live destination. Keep ranges below the REST client's
+// response limit so an oversized reply cannot look like an exact read.
+func (c *Connection) ReadFileRange(ctx context.Context, id, snapshotID string, offset, length int64) ([]byte, error) {
+	ref, err := fileIDRef(id)
+	if err != nil {
+		return nil, err
+	}
+	if offset < 0 || length <= 0 || length > 512<<10 {
+		return nil, fmt.Errorf("invalid file read range")
+	}
+	query := url.Values{"offset": {strconv.FormatInt(offset, 10)}, "length": {strconv.FormatInt(length, 10)}, "skip-atime-update": {"true"}}
+	if snapshotID != "" {
+		if err := validateSnapshotID(snapshotID); err != nil {
+			return nil, err
+		}
+		query.Set("snapshot", snapshotID)
+	}
+	var data []byte
+	headers, err := c.doRequest(ctx, http.MethodGet, ref+"/data", query, nil, nil, "application/octet-stream", &data)
+	if err != nil {
+		return nil, err
+	}
+	if kind, _, _ := strings.Cut(headers.Get("Content-Type"), ";"); kind != "application/octet-stream" {
+		return nil, fmt.Errorf("unexpected file data response type")
+	}
+	return data, nil
+}

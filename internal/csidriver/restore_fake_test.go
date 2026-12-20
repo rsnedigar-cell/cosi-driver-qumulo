@@ -778,3 +778,75 @@ func TestRestoredVolume020CompatibilityAndProtocolIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreRejectsSameSizeWrongContentAndMissingRemainingLength(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason   string
+		corrupt, empty bool
+	}{
+		{"same size wrong content", "differs or is short at offset 524288", true, false},
+		{"missing remaining length", "omitted remaining length", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSharedFake(t)
+			d := f.replica()
+			src, err := f.create(d, "source", "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := bytes.Repeat([]byte("a"), 2*verifyRangeBytes+13)
+			file := f.volPath(src) + "/large"
+			f.srv.SeedFile(file, qumulo.FileTypeFile, original)
+			snapshot := f.snapshot(d, "bad-copy", src.Volume.VolumeId)
+			f.srv.SeedFile(file, qumulo.FileTypeFile, []byte("live contents have since changed"))
+			f.setKnobs(func(s *fakequmulo.Server) { s.CorruptLastCopyByte = tc.corrupt; s.CopyEmptyReply = tc.empty })
+			if _, err := f.create(d, "target", snapshot, nil); status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("incomplete verification: %v", err)
+			}
+			if exports, err := f.conn.ListNFSExports(context.Background()); err != nil || len(exports) != 1 {
+				t.Fatalf("unverified volume exposed: %v", err)
+			}
+			f.barrier()
+			var previous string
+			for p, data := range f.srv.FileBodies {
+				if strings.Contains(p, "/.csi-restore-") && strings.HasSuffix(p, "/large") {
+					if len(data) != len(original) || bytes.Equal(data, original) == tc.corrupt {
+						t.Fatal("invalid same-size test fixture")
+					}
+					previous = p
+				}
+			}
+			if previous == "" {
+				t.Fatal("unverified attempt missing")
+			}
+			f.setKnobs(func(s *fakequmulo.Server) { s.CorruptLastCopyByte = false; s.CopyEmptyReply = false })
+			retry, err := f.create(f.replica(), "target", snapshot, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			final := f.volPath(retry) + "/large"
+			if got, _ := f.body(final); got != string(original) || f.fileID(previous) == f.fileID(final) {
+				t.Fatal("did not independently restore and verify a fresh file")
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsExplicitSnapshotACLEvenAfterSourceChanges(t *testing.T) {
+	f := newSharedFake(t)
+	d := f.replica()
+	src, err := f.create(d, "source", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := f.volPath(src)
+	f.setKnobs(func(s *fakequmulo.Server) { s.ACLs[root] = &qumulo.ACL{Control: []string{"PRESENT"}} })
+	snap := f.snapshot(d, "explicit-acl", src.Volume.VolumeId)
+	f.setKnobs(func(s *fakequmulo.Server) { delete(s.ACLs, root) })
+	if _, err := f.create(d, "dest", snap, nil); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "explicit ACL") {
+		t.Fatalf("snapshot ACL was ignored: %v", err)
+	}
+	if exports, err := f.conn.ListNFSExports(context.Background()); err != nil || len(exports) != 1 {
+		t.Fatalf("published despite ACL mismatch: %v", err)
+	}
+}

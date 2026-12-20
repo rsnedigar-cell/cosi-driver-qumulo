@@ -31,15 +31,9 @@ import (
 //     with child_count is an error, as is a copy-chunk continuation that
 //     changes source (file, snapshot, stream or source ETag), fails to
 //     progress, or leaves a destination whose size differs from the source.
-//   - Explicit fidelity. Regular files and directories are restored. Each
-//     file's mode (and owner/group when Core reports them) is applied after
-//     its content is verified; each directory's after all of its content, so
-//     the deepest directories are finalized first. A missing mode or a failed
-//     attribute write fails the restore. Symlinks, devices, FIFOs and sockets,
-//     and names the REST client cannot create, fail the restore with
-//     errRestoreUnsupported instead of being silently skipped. ACLs, extended
-//     attributes, named streams, timestamps and hard-link identity are not
-//     preserved (documented limitation).
+//   - Verify file bytes in bounded ranges and finalize permissions and
+//     timestamps deepest first. Reject unsupported objects and metadata,
+//     including on the root. See restore_verify.go.
 //   - Each job creates fresh objects by parent ID. A conflict aborts
 //     the copy without opening any pre-existing child. Only an entirely
 //     verified attempt may be selected for installation.
@@ -122,6 +116,8 @@ type copyChunkBody struct {
 // objects are addressed by file ID; paths are used only for lookups inside
 // the owned destination tree.
 type restoreFS interface {
+	metadata(context.Context, string, string) (restoreMetadata, error)
+	readRange(context.Context, string, string, int64, int64) ([]byte, error)
 	listPage(ctx context.Context, directoryID, snapshotID, after string, limit int) (restorePage, error)
 	createDirectory(ctx context.Context, parentID, name string) (restoreAttrs, error)
 	createFile(ctx context.Context, parentID, name string) (restoreAttrs, error)
@@ -217,7 +213,7 @@ func restoreSnapshotTree(ctx context.Context, fs restoreFS, req restoreRequest, 
 			if err != nil {
 				return fmt.Errorf("list snapshot directory %s: %w", top.srcID, err)
 			}
-			if page.DirectoryID != "" && page.DirectoryID != top.srcID {
+			if page.DirectoryID != top.srcID {
 				return fmt.Errorf("%w: listing of %s returned directory %s", errRestoreIncomplete, top.srcID, page.DirectoryID)
 			}
 			if len(page.Entries) > lim.PageSize {
@@ -241,6 +237,9 @@ func restoreSnapshotTree(ctx context.Context, fs restoreFS, req restoreRequest, 
 			var files []restoreEntry
 			for _, entry := range page.Entries {
 				if entry.Name == ".snapshot" {
+					if entry.Type != restoreFileTypeDirectory || top.skipped != 0 {
+						return fmt.Errorf("%w: ambiguous .snapshot entry", errRestoreUnsupported)
+					}
 					top.skipped++
 					continue
 				}
@@ -283,10 +282,8 @@ func restoreSnapshotTree(ctx context.Context, fs restoreFS, req restoreRequest, 
 		// Every page and every subdirectory of this directory is done. Apply
 		// its final attributes now: post-order makes this deepest-first and
 		// after all content, so a restrictive mode cannot block the copy.
-		if top.final != nil {
-			if err := applyRestoreAttributes(ctx, fs, top.dstID, top.dstPath, *top.final); err != nil {
-				return err
-			}
+		if err := finalizeRestoreEntry(ctx, fs, req.SnapshotID, top.srcID, top.dstID, top.dstPath, top.final); err != nil {
+			return err
 		}
 		stack = stack[:len(stack)-1]
 	}
@@ -387,9 +384,9 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 		if err != nil {
 			return fmt.Errorf("copy %s from snapshot: %w", fsPath, err)
 		}
-		remaining := strings.TrimSpace(resp.Length)
-		if remaining == "" || remaining == "0" {
-			break // Core reports nothing left; the size check below verifies it.
+		remaining := resp.Length
+		if remaining == "" {
+			return fmt.Errorf("%w: copy of %s omitted remaining length", errRestoreIncomplete, fsPath)
 		}
 		if (resp.SourceID != "" && resp.SourceID != entry.ID) || resp.SourcePath != "" ||
 			(len(resp.SourceSnapshot) > 0 && strings.Trim(string(resp.SourceSnapshot), `" `) != req.SnapshotID) {
@@ -399,6 +396,14 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 		if !validCopyValidator(stream) || !validCopyValidator(etag) {
 			return fmt.Errorf("%w: copy continuation for %s carries an unusable source stream or ETag", errRestoreIncomplete, fsPath)
 		}
+		if remaining == "0" {
+			end := strconv.FormatInt(entry.Size, 10)
+			if (resp.SourceOffset != "" && resp.SourceOffset != end) || (resp.TargetOffset != "" && resp.TargetOffset != end) ||
+				(bound && ((stream != "" && stream != streamID) || (etag != "" && etag != sourceETag))) {
+				return fmt.Errorf("%w: inconsistent final copy response", errRestoreIncomplete)
+			}
+			break
+		}
 		if !bound {
 			streamID, sourceETag, bound = stream, etag, true
 		} else if stream != streamID || etag != sourceETag {
@@ -407,7 +412,7 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 		next, errOffset := strconv.ParseInt(resp.SourceOffset, 10, 64)
 		target, errTarget := strconv.ParseInt(firstNonEmpty(strings.TrimSpace(resp.TargetOffset), resp.SourceOffset), 10, 64)
 		left, errLength := strconv.ParseInt(remaining, 10, 64)
-		if errOffset != nil || errTarget != nil || errLength != nil || target != next || next <= offset || next > entry.Size || left < 0 || next+left != entry.Size {
+		if errOffset != nil || errTarget != nil || errLength != nil || target != next || next <= offset || next > entry.Size || left <= 0 || left != entry.Size-next {
 			return fmt.Errorf("%w: copy continuation for %s is inconsistent or stalled", errRestoreIncomplete, fsPath)
 		}
 		offset = next
@@ -416,10 +421,13 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 	if err != nil {
 		return fmt.Errorf("verify restored file %s: %w", fsPath, err)
 	}
-	if (final.ID != "" && final.ID != attrs.ID) || final.Type != restoreFileTypeFile || final.Size != entry.Size {
+	if final.ID != attrs.ID || final.Type != restoreFileTypeFile || final.Size != entry.Size {
 		return fmt.Errorf("%w: %s has %d bytes after copy, snapshot has %d", errRestoreIncomplete, fsPath, final.Size, entry.Size)
 	}
-	return applyRestoreAttributes(ctx, fs, attrs.ID, fsPath, entry)
+	if err := verifyRestoreBytes(ctx, fs, req.SnapshotID, entry.ID, attrs.ID, entry.Size); err != nil {
+		return fmt.Errorf("verify %s: %w", fsPath, err)
+	}
+	return finalizeRestoreEntry(ctx, fs, req.SnapshotID, entry.ID, attrs.ID, fsPath, &entry)
 }
 
 // validCopyValidator accepts an opaque source_stream_id or source_etag echoed
@@ -434,23 +442,6 @@ func validCopyValidator(v string) bool {
 		}
 	}
 	return true
-}
-
-func applyRestoreAttributes(ctx context.Context, fs restoreFS, fileID, fsPath string, entry restoreEntry) error {
-	if !restoreModePattern.MatchString(entry.Mode) {
-		return fmt.Errorf("%w: snapshot reported no usable mode for %s", errRestoreIncomplete, fsPath)
-	}
-	attrs := map[string]string{"mode": entry.Mode}
-	if entry.Owner != "" {
-		attrs["owner"] = entry.Owner
-	}
-	if entry.Group != "" {
-		attrs["group"] = entry.Group
-	}
-	if err := fs.setAttributes(ctx, fileID, attrs); err != nil {
-		return fmt.Errorf("apply restored permissions to %s: %w", fsPath, err)
-	}
-	return nil
 }
 
 // restorableName rejects names the REST client refuses to create (see
@@ -627,6 +618,9 @@ func (q *qumuloRestoreFS) createFile(ctx context.Context, parentID, name string)
 	attrs, err := q.conn.CreateFile(ctx, parentID, name)
 	if err != nil {
 		return restoreAttrs{}, err
+	}
+	if attrs.Size != "" && attrs.Size != "0" {
+		return restoreAttrs{}, fmt.Errorf("%w: newly created file was not empty", errRestoreIncomplete)
 	}
 	return restoreAttrs{ID: attrs.ID, Type: attrs.Type}, nil
 }

@@ -37,6 +37,7 @@ type Server struct {
 	Users           map[string]*userState
 	Quota           map[string]int64
 	Files           map[string]string // path → file id
+	fileMetadata    map[string]fakeMetadata
 	FileData        map[string][]byte // regular-file ID to contents
 	ACLs            map[string]*qumulo.ACL
 	Modes           map[string]string
@@ -83,19 +84,38 @@ type Server struct {
 	CopyChunkSize           int
 	CopyStall               bool
 	CopyEmptyReply          bool
+	CorruptLastCopyByte     bool
 	SnapshotDeletePolls     int
 	snapshotDeleteRemaining map[int]int
 	FailSnapshotList        bool
 	snapshotSeq             atomic.Int64
 }
 
+type fakeMetadata struct {
+	Owner    string `json:"owner"`
+	Group    string `json:"group"`
+	Access   string `json:"access_time"`
+	Modified string `json:"modification_time"`
+	Created  string `json:"creation_time"`
+}
+
+func (s *Server) metadataFor(id string) fakeMetadata {
+	if m, ok := s.fileMetadata[id]; ok {
+		return m
+	}
+	const ts = "2026-04-10T12:00:01.111Z"
+	return fakeMetadata{"500", "513", ts, ts, ts}
+}
+
 type fakeNode struct {
-	ID   string
-	Path string
-	Name string
-	Type string
-	Mode string
-	Body []byte
+	Metadata    fakeMetadata
+	ExplicitACL bool
+	ID          string
+	Path        string
+	Name        string
+	Type        string
+	Mode        string
+	Body        []byte
 }
 
 type bucketState struct {
@@ -145,6 +165,7 @@ func New() *Server {
 		snapshotDeleteRemaining: map[int]int{},
 		treeDeleteJobs:          map[string]*treeDeleteState{},
 		FileData:                map[string][]byte{},
+		fileMetadata:            map[string]fakeMetadata{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/session/login", s.login)
@@ -552,7 +573,7 @@ func (s *Server) groups(w http.ResponseWriter, r *http.Request) {
 
 func parseFileRef(r *http.Request) (path, suffix string) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/files/")
-	for _, suf := range []string{"/info/attributes", "/info/acl", "/copy-chunk", "/aggregates/", "/entries/", "/entries", "/data"} {
+	for _, suf := range []string{"/info/attributes", "/info/acl", "/copy-chunk", "/aggregates/", "/entries/", "/entries", "/data", "/streams/", "/user-metadata/"} {
 		if i := strings.LastIndex(rest, suf); i >= 0 && i+len(suf) == len(rest) {
 			raw := rest[:i]
 			if dec, err := url.PathUnescape(raw); err == nil {
@@ -641,9 +662,16 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "no file")
 		return
 	}
-	fileType := "FS_FILE_TYPE_DIRECTORY"
-	if _, regular := s.FileData[id]; regular {
-		fileType = "FS_FILE_TYPE_FILE"
+	fileType, body, meta := s.FileTypes[p], s.FileBodies[p], s.metadataFor(id)
+	explicitACL := s.ACLs[p] != nil
+	if snap := r.URL.Query().Get("snapshot"); snap != "" {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(405)
+			return
+		}
+		n, _ := strconv.Atoi(snap)
+		node := s.SnapshotTrees[n][p]
+		fileType, body, meta, explicitACL = node.Type, node.Body, node.Metadata, node.ExplicitACL
 	}
 	switch suffix {
 	case "/entries/", "/entries":
@@ -655,6 +683,10 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 	case "/copy-chunk":
 		s.copyChunk(w, r, p)
 		return
+	case "/streams/":
+		writeJSON(w, 200, []any{})
+	case "/user-metadata/":
+		writeJSON(w, 200, map[string]any{"entries": []any{}})
 	case "/data":
 		if fileType != "FS_FILE_TYPE_FILE" {
 			w.WriteHeader(400)
@@ -666,8 +698,18 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusNotAcceptable)
 				return
 			}
+			if r.URL.Query().Has("offset") || r.URL.Query().Has("length") {
+				offset, e1 := strconv.Atoi(r.URL.Query().Get("offset"))
+				length, e2 := strconv.Atoi(r.URL.Query().Get("length"))
+				if e1 != nil || e2 != nil || offset < 0 || length < 0 {
+					w.WriteHeader(400)
+					return
+				}
+				body = body[min(offset, len(body)):]
+				body = body[:min(length, len(body))]
+			}
 			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write(s.FileData[id])
+			_, _ = w.Write(body)
 		case http.MethodPut:
 			if r.Header.Get("Accept") != "application/json" {
 				w.WriteHeader(http.StatusNotAcceptable)
@@ -699,12 +741,22 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			if typ == "" {
 				typ = qumulo.FileTypeDirectory
 			}
-			writeJSON(w, 200, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: typ, Mode: mode, Size: strconv.Itoa(len(body))})
+			writeJSON(w, 200, struct {
+				qumulo.FileAttributes
+				Group    string          `json:"group"`
+				Access   string          `json:"access_time"`
+				Modified string          `json:"modification_time"`
+				Created  string          `json:"creation_time"`
+				Links    int             `json:"num_links"`
+				Extended map[string]bool `json:"extended_attributes"`
+			}{qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: typ, Mode: mode, Size: strconv.Itoa(len(body)), Owner: meta.Owner}, meta.Group, meta.Access, meta.Modified, meta.Created, 1, map[string]bool{"hidden": false}})
 		case http.MethodPatch:
-			var in struct {
+			in := struct {
 				Mode string `json:"mode"`
-			}
+				fakeMetadata
+			}{fakeMetadata: meta}
 			_ = json.NewDecoder(r.Body).Decode(&in)
+			s.fileMetadata[id] = in.fakeMetadata
 			if in.Mode != "" {
 				s.Modes[p] = in.Mode
 			}
@@ -723,7 +775,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			if acl == nil {
 				acl = &qumulo.ACL{Control: []string{"PRESENT"}, ACES: []qumulo.ACE{}}
 			}
-			writeJSON(w, 200, map[string]any{"generated": false, "acl": acl})
+			writeJSON(w, 200, map[string]any{"generated": !explicitACL, "acl": acl})
 		case http.MethodPut:
 			if s.ACLConflictN.Add(-1) >= 0 {
 				writeErr(w, http.StatusPreconditionFailed, qumulo.ErrClassRESTPrecondition, "injected ACL conflict")
@@ -777,6 +829,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(s.Files, p)
 		delete(s.FileData, id)
+		delete(s.fileMetadata, id)
 		delete(s.FileTypes, p)
 		delete(s.FileBodies, p)
 		delete(s.fileVerifiers, p)
@@ -1084,6 +1137,9 @@ func (s *Server) copyChunk(w http.ResponseWriter, r *http.Request, dest string) 
 		dst = append(dst, make([]byte, to+count-len(dst))...)
 	}
 	copy(dst[to:to+count], body[from:from+count])
+	if s.CorruptLastCopyByte && count > 0 && count == length {
+		dst[to+count-1] ^= 1
+	}
 	s.FileBodies[dest] = dst
 	s.FileData[s.Files[dest]] = dst
 	if s.CopyEmptyReply {
@@ -1113,7 +1169,7 @@ func (s *Server) liveNodes() map[string]fakeNode {
 		if typ == "" {
 			typ = qumulo.FileTypeDirectory
 		}
-		out[p] = fakeNode{ID: id, Path: p, Name: name, Type: typ, Mode: s.Modes[p], Body: s.FileBodies[p]}
+		out[p] = fakeNode{ID: id, Path: p, Name: name, Type: typ, Mode: s.Modes[p], Body: s.FileBodies[p], Metadata: s.metadataFor(id), ExplicitACL: s.ACLs[p] != nil}
 	}
 	return out
 }
@@ -1242,6 +1298,7 @@ func (s *Server) SeedFile(path, typ string, body []byte) {
 	s.FileTypes[path] = typ
 	if typ == qumulo.FileTypeFile {
 		s.FileBodies[path] = append([]byte(nil), body...)
+		s.FileData[s.Files[path]] = s.FileBodies[path]
 	}
 	if s.Modes[path] == "" {
 		s.Modes[path] = "0644"
@@ -1396,6 +1453,7 @@ func (s *Server) getTreeDelete(w http.ResponseWriter, id string) {
 			if path == target || strings.HasPrefix(path, prefix) {
 				delete(s.Files, path)
 				delete(s.FileData, fid)
+				delete(s.fileMetadata, fid)
 				delete(s.FileTypes, path)
 				delete(s.FileBodies, path)
 				delete(s.fileVerifiers, path)
