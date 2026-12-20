@@ -385,6 +385,12 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 		}
 		remaining := resp.Length
 		if remaining == "" {
+			// Core 7.11.0 answers HTTP 200 with a JSON null body when the
+			// copy is complete. Accept only a completely empty reply; the
+			// destination size and byte comparison below still verify it.
+			if emptyCopyReply(resp) {
+				break
+			}
 			return fmt.Errorf("%w: copy of %s omitted remaining length", errRestoreIncomplete, fsPath)
 		}
 		if (resp.SourceID != "" && resp.SourceID != entry.ID) || resp.SourcePath != "" ||
@@ -427,6 +433,14 @@ func copyRestoreFile(ctx context.Context, fs restoreFS, req restoreRequest, lim 
 		return fmt.Errorf("verify %s: %w", fsPath, err)
 	}
 	return finalizeRestoreEntry(ctx, fs, req.SnapshotID, entry.ID, attrs.ID, fsPath, &entry)
+}
+
+// emptyCopyReply reports whether a copy-chunk reply carried no fields at
+// all (JSON null or an empty body).
+func emptyCopyReply(r copyChunkBody) bool {
+	return r.SourceID == "" && r.SourcePath == "" && r.SourceStreamID == "" &&
+		len(bytes.TrimSpace(r.SourceSnapshot)) == 0 && r.SourceOffset == "" &&
+		r.TargetOffset == "" && r.Length == "" && r.SourceETag == ""
 }
 
 // validCopyValidator accepts an opaque source_stream_id or source_etag echoed

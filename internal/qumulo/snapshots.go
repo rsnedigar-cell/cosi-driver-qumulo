@@ -51,9 +51,11 @@ type snapshotListResponse struct {
 }
 
 type createSnapshotRequest struct {
-	NameSuffix   string  `json:"name_suffix"`
-	SourceFileID string  `json:"source_file_id"`
-	Expiration   *string `json:"expiration"`
+	NameSuffix   string `json:"name_suffix"`
+	SourceFileID string `json:"source_file_id"`
+	// Expiration is sent as "" for a snapshot that never expires. Core
+	// 7.11.0 requires the field and rejects null with HTTP 400.
+	Expiration string `json:"expiration"`
 }
 
 // CreateSnapshot takes an instantaneous directory snapshot.
@@ -68,8 +70,6 @@ func (c *Connection) CreateSnapshot(ctx context.Context, sourceFileID, nameSuffi
 	_, err := c.DoJSON(ctx, http.MethodPost, "/v3/snapshots/", nil, nil, createSnapshotRequest{
 		NameSuffix:   nameSuffix,
 		SourceFileID: sourceFileID,
-		// The schema describes null as a snapshot that never expires.
-		Expiration: nil,
 	}, &out)
 	if err != nil {
 		return nil, err

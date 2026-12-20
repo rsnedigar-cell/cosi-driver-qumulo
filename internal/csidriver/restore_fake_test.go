@@ -785,7 +785,9 @@ func TestRestoreRejectsSameSizeWrongContentAndMissingRemainingLength(t *testing.
 		corrupt, empty bool
 	}{
 		{"same size wrong content", "differs or is short at offset 524288", true, false},
-		{"missing remaining length", "omitted remaining length", false, true},
+		// Core 7.11.0 completes a copy with an empty (null) reply; an empty
+		// reply after a short or corrupt copy is still caught by verification.
+		{"empty completion reply with corrupt content", "differs or is short at offset 524288", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSharedFake(t)

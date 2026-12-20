@@ -32,7 +32,7 @@ func TestSnapshotWireContract(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		if string(body["expiration"]) != "null" || string(body["source_file_id"]) != `"42"` {
+		if string(body["expiration"]) != `""` || string(body["source_file_id"]) != `"42"` {
 			t.Errorf("request %#v", body)
 		}
 		fmt.Fprint(w, `{"id":123,"name":"123:csi-name","timestamp":"2026-01-01T00:00:00Z","source_file_id":"42","policy_id":null,"expiration":null,"in_delete":false}`)

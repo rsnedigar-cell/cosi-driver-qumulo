@@ -1219,7 +1219,7 @@ func (s *Server) snapshots(w http.ResponseWriter, r *http.Request) {
 			SourceFileID string  `json:"source_file_id"`
 			Expiration   *string `json:"expiration"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.SourceFileID == "" || in.NameSuffix == "" || (in.Expiration != nil && *in.Expiration == "") {
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.SourceFileID == "" || in.NameSuffix == "" || (in.Expiration == nil || *in.Expiration != "") {
 			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "invalid snapshot create")
 			return
 		}

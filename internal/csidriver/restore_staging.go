@@ -237,6 +237,11 @@ func restoreOverlap(final, existing string) bool {
 	under := func(child, parent string) bool {
 		return strings.HasPrefix(child+"/", strings.TrimRight(parent, "/")+"/")
 	}
+	// The cluster-wide default export and share on "/" cover every path
+	// and do not make a non-root restore target overlap a dedicated export.
+	if existing == "/" && path.Clean(final) != "/" {
+		return false
+	}
 	private := stagingPath(final)
 	return under(private, existing) || under(existing, private) || (existing != final && (under(final, existing) || under(existing, final)))
 }
