@@ -3,6 +3,7 @@ package qumulo
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -326,5 +327,151 @@ func TestInventoryCacheConcurrentMixedAccess(t *testing.T) {
 	wg.Wait()
 	if got := len(c.entries); got > 8 {
 		t.Fatalf("entries len = %d, exceeds MaxEntries", got)
+	}
+}
+
+func (c *InventoryCache[T]) flightCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.flights)
+}
+
+func TestInventoryCacheRejectsAlreadyCanceledContext(t *testing.T) {
+	c := newInventoryCacheWithClock[string](CacheConfig{TTL: time.Minute, MaxEntries: 4}, newTestClock().Now)
+
+	var calls atomic.Int32
+	loader := func(context.Context) (string, error) {
+		calls.Add(1)
+		return "value", nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	got, err := c.GetOrLoad(ctx, "exports", loader)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("GetOrLoad error = %v, want context.Canceled", err)
+	}
+	if got != "" {
+		t.Fatalf("GetOrLoad value = %q, want zero", got)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("loader calls = %d, want 0", calls.Load())
+	}
+	if n := c.flightCount(); n != 0 {
+		t.Fatalf("flights = %d, want 0", n)
+	}
+	if _, ok := c.Get("exports"); ok {
+		t.Fatal("canceled caller populated cache")
+	}
+}
+
+func TestInventoryCacheFlightTimeoutRetiresFlight(t *testing.T) {
+	c := newInventoryCacheWithClock[string](CacheConfig{
+		TTL:           time.Minute,
+		MaxEntries:    4,
+		FlightTimeout: 25 * time.Millisecond,
+	}, newTestClock().Now)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	blockingLoader := func(context.Context) (string, error) {
+		close(started)
+		<-release
+		return "too-late", nil
+	}
+
+	type result struct {
+		value string
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		v, err := c.GetOrLoad(context.Background(), "exports", blockingLoader)
+		done <- result{value: v, err: err}
+	}()
+	<-started
+
+	select {
+	case res := <-done:
+		if !errors.Is(res.err, context.DeadlineExceeded) {
+			t.Fatalf("timed-out flight error = %v, want context.DeadlineExceeded", res.err)
+		}
+		if res.value != "" {
+			t.Fatalf("timed-out flight value = %q, want zero", res.value)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("flight did not retire at FlightTimeout")
+	}
+
+	if n := c.flightCount(); n != 0 {
+		t.Fatalf("flights = %d, want 0 after timeout", n)
+	}
+	if _, ok := c.Get("exports"); ok {
+		t.Fatal("timed-out flight populated cache")
+	}
+
+	// The key is reusable immediately after the flight times out.
+	v, err := c.GetOrLoad(context.Background(), "exports", func() (string, error) {
+		return "fresh", nil
+	})
+	if err != nil || v != "fresh" {
+		t.Fatalf("post-timeout load = %q, %v; want fresh, nil", v, err)
+	}
+
+	// Let the abandoned loader goroutine finish cleanly.
+	close(release)
+	waitUntil(t, time.Second, func() bool { return c.flightCount() == 0 })
+}
+
+func TestInventoryCachePanickingLoaderReleasesAllWaiters(t *testing.T) {
+	c := newInventoryCacheWithClock[string](CacheConfig{
+		TTL:           time.Minute,
+		MaxEntries:    4,
+		FlightTimeout: time.Second,
+	}, newTestClock().Now)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	panickingLoader := func(context.Context) (string, error) {
+		close(started)
+		<-release
+		panic("loader exploded")
+	}
+
+	const callers = 4
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			_, err := c.GetOrLoad(context.Background(), "exports", panickingLoader)
+			errs <- err
+		}()
+	}
+	<-started
+	waitUntil(t, time.Second, func() bool { return c.Stats().Coalesced == callers-1 })
+	close(release)
+
+	for i := 0; i < callers; i++ {
+		select {
+		case err := <-errs:
+			if err == nil || !strings.Contains(err.Error(), "panic") {
+				t.Fatalf("panicking loader error = %v, want panic error", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("waiter %d was not released after loader panic", i)
+		}
+	}
+
+	if n := c.flightCount(); n != 0 {
+		t.Fatalf("flights = %d, want 0 after panic", n)
+	}
+	if _, ok := c.Get("exports"); ok {
+		t.Fatal("panicking loader populated cache")
+	}
+
+	v, err := c.GetOrLoad(context.Background(), "exports", func() (string, error) {
+		return "recovered", nil
+	})
+	if err != nil || v != "recovered" {
+		t.Fatalf("post-panic load = %q, %v; want recovered, nil", v, err)
 	}
 }

@@ -4,8 +4,9 @@ import "time"
 
 // CacheConfig tunes the per-array inventory cache and singleflight coalescing.
 type CacheConfig struct {
-	TTL        time.Duration
-	MaxEntries int
+	TTL           time.Duration
+	MaxEntries    int
+	FlightTimeout time.Duration
 }
 
 // BreakerState represents the state of a per-array circuit breaker.

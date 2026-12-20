@@ -51,6 +51,9 @@ func NewInventoryCache[T any](cfg CacheConfig) *InventoryCache[T] {
 }
 
 func newInventoryCacheWithClock[T any](cfg CacheConfig, now func() time.Time) *InventoryCache[T] {
+	if cfg.FlightTimeout <= 0 {
+		cfg.FlightTimeout = 30 * time.Second
+	}
 	if now == nil {
 		now = time.Now
 	}
@@ -150,17 +153,21 @@ func (c *InventoryCache[T]) Put(key string, value T) {
 // GetOrLoad returns a cached value for key or invokes loader to populate it.
 // Concurrent callers for the same key share a single loader invocation. A
 // caller's context cancellation only cancels that caller's wait; the shared
-// load continues for other waiters (and populates the cache if it succeeds).
+// load continues for other waiters under its own bounded FlightTimeout (and
+// populates the cache only if it succeeds before that timeout).
 //
 // loader may be either func(context.Context) (T, error) or func() (T, error).
 func (c *InventoryCache[T]) GetOrLoad(ctx context.Context, key string, loader any) (T, error) {
 	var zero T
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
 	load, err := adaptCacheLoader[T](loader)
 	if err != nil {
 		return zero, err
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 
 	c.mu.Lock()
@@ -184,12 +191,21 @@ func (c *InventoryCache[T]) GetOrLoad(ctx context.Context, key string, loader an
 	c.flights[key] = fl
 	c.mu.Unlock()
 
-	// The shared flight is detached from the first caller's cancellation so
-	// one caller giving up does not fail the load for the others.
-	baseCtx := context.WithoutCancel(ctx)
-	go c.runFlight(key, fl, baseCtx, load)
+	// The shared flight is detached from the first caller's cancellation and
+	// bounded by its own timeout so one caller giving up (or abandoning the
+	// request without a deadline) cannot leak a flight or strand waiters.
+	flightCtx, cancel := context.WithTimeout(context.Background(), c.cfg.FlightTimeout)
+	go func() {
+		defer cancel()
+		c.runFlight(key, fl, flightCtx, load)
+	}()
 
 	return waitCacheFlight(ctx, fl)
+}
+
+type cacheFlightResult[T any] struct {
+	value T
+	err   error
 }
 
 func (c *InventoryCache[T]) runFlight(key string, fl *inventoryCacheFlight[T], ctx context.Context, load func(context.Context) (T, error)) {
@@ -197,26 +213,44 @@ func (c *InventoryCache[T]) runFlight(key string, fl *inventoryCacheFlight[T], c
 		val T
 		err error
 	)
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				err = fmt.Errorf("qumulo: cache loader panic: %v", r)
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			val = zero
+			err = fmt.Errorf("qumulo: cache loader panic: %v", r)
+		}
+		c.mu.Lock()
+		if c.flights[key] == fl {
+			delete(c.flights, key)
+			if err == nil {
+				c.storeLocked(key, val)
 			}
-		}()
-		val, err = load(ctx)
+		}
+		fl.value = val
+		fl.err = err
+		c.mu.Unlock()
+		close(fl.done)
 	}()
 
-	c.mu.Lock()
-	if c.flights[key] == fl {
-		delete(c.flights, key)
-		if err == nil {
-			c.storeLocked(key, val)
-		}
+	results := make(chan cacheFlightResult[T], 1)
+	go func() {
+		var res cacheFlightResult[T]
+		defer func() {
+			if r := recover(); r != nil {
+				var zero T
+				res = cacheFlightResult[T]{value: zero, err: fmt.Errorf("qumulo: cache loader panic: %v", r)}
+			}
+			results <- res
+		}()
+		res.value, res.err = load(ctx)
+	}()
+
+	select {
+	case res := <-results:
+		val, err = res.value, res.err
+	case <-ctx.Done():
+		err = ctx.Err()
 	}
-	fl.value = val
-	fl.err = err
-	c.mu.Unlock()
-	close(fl.done)
 }
 
 func waitCacheFlight[T any](ctx context.Context, fl *inventoryCacheFlight[T]) (T, error) {

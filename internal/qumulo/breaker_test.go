@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"sync"
 	"testing"
 	"time"
@@ -18,7 +21,7 @@ func TestCircuitBreakerClosedOpenHalfOpenClosedTransitions(t *testing.T) {
 		HalfOpenMaxCalls: 1,
 	}, clock.Now)
 
-	boom := errors.New("dial tcp: connection reset by peer")
+	boom := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection reset by peer")}
 	if b.State() != BreakerClosed {
 		t.Fatalf("initial state = %s, want closed", b.State())
 	}
@@ -77,6 +80,12 @@ func TestCircuitBreakerClientErrorsDoNotTrip(t *testing.T) {
 		fmt.Errorf("wrapped: %w", &APIError{StatusCode: http.StatusNotFound, ErrorClass: ErrClassS3BucketNotFound}),
 		context.Canceled,
 		fmt.Errorf("request canceled: %w", context.Canceled),
+		context.DeadlineExceeded,
+		fmt.Errorf("request timed out: %w", context.DeadlineExceeded),
+		ErrQueueFull,
+		fmt.Errorf("admission rejected: %w", ErrQueueFull),
+		ErrAdmissionTimeout,
+		errors.New("caller-side validation failure"),
 	}
 	for _, target := range clientErrs {
 		for i := 0; i < 5; i++ {
@@ -100,9 +109,10 @@ func TestCircuitBreakerServerAndNetworkErrorsTrip(t *testing.T) {
 		{"http503", &APIError{StatusCode: http.StatusServiceUnavailable}},
 		{"http429", &APIError{StatusCode: http.StatusTooManyRequests}},
 		{"wrapped503", fmt.Errorf("list exports: %w", &APIError{StatusCode: http.StatusServiceUnavailable})},
-		{"network", errors.New("dial tcp 127.0.0.1:443: connect: connection refused")},
-		{"wrapped-net", fmt.Errorf("http request: %w", errors.New("EOF"))},
-		{"deadline", context.DeadlineExceeded},
+		{"net-error", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}},
+		{"wrapped-net", fmt.Errorf("http request: %w", &net.OpError{Op: "read", Net: "tcp", Err: io.ErrUnexpectedEOF})},
+		{"eof", io.EOF},
+		{"url-error", &url.Error{Op: "Get", URL: "https://example.invalid", Err: errors.New("broken pipe")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -135,7 +145,7 @@ func TestCircuitBreakerHalfOpenProbeLimitAndReopen(t *testing.T) {
 		HalfOpenMaxCalls: 2,
 	}, clock.Now)
 
-	boom := errors.New("connection reset")
+	boom := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}
 	if err := b.Execute(context.Background(), func() error { return boom }); !errors.Is(err, boom) {
 		t.Fatalf("trip error = %v", err)
 	}
@@ -210,7 +220,7 @@ func TestCircuitBreakerHalfOpenProbeCanceledDoesNotReopen(t *testing.T) {
 		ResetTimeout:     time.Second,
 		HalfOpenMaxCalls: 1,
 	}, clock.Now)
-	boom := errors.New("transport failed")
+	boom := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("transport failed")}
 	_ = b.Execute(context.Background(), func() error { return boom })
 	clock.Advance(time.Second)
 
@@ -268,5 +278,82 @@ func TestCircuitBreakerConcurrentClosedCalls(t *testing.T) {
 	wg.Wait()
 	if b.State() != BreakerClosed {
 		t.Fatalf("state = %s, want closed", b.State())
+	}
+}
+
+func TestCircuitBreakerCanceledContextDoesNotConsumeHalfOpenSlot(t *testing.T) {
+	clock := newTestClock()
+	b := NewCircuitBreakerWithClock(BreakerConfig{
+		FailureThreshold: 1,
+		ResetTimeout:     time.Second,
+		HalfOpenMaxCalls: 1,
+	}, clock.Now)
+	boom := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	if err := b.Execute(context.Background(), func() error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("trip error = %v", err)
+	}
+	clock.Advance(time.Second)
+	if b.State() != BreakerHalfOpen {
+		t.Fatalf("state after reset timeout = %s, want half_open", b.State())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	if err := b.Execute(ctx, func() error { called = true; return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Execute error = %v, want context.Canceled", err)
+	}
+	if called {
+		t.Fatal("fn ran for already-canceled context")
+	}
+	if b.State() != BreakerHalfOpen {
+		t.Fatalf("state after canceled caller = %s, want half_open", b.State())
+	}
+	// The canceled caller must not have consumed the single half-open probe.
+	if err := b.Execute(context.Background(), func() error { return nil }); err != nil {
+		t.Fatalf("real probe error = %v", err)
+	}
+	if b.State() != BreakerClosed {
+		t.Fatalf("state after real probe = %s, want closed", b.State())
+	}
+}
+
+func TestCircuitBreakerPanickingHalfOpenProbeRecovers(t *testing.T) {
+	clock := newTestClock()
+	b := NewCircuitBreakerWithClock(BreakerConfig{
+		FailureThreshold: 1,
+		ResetTimeout:     time.Second,
+		HalfOpenMaxCalls: 1,
+	}, clock.Now)
+	boom := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	if err := b.Execute(context.Background(), func() error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("trip error = %v", err)
+	}
+	clock.Advance(time.Second)
+	if b.State() != BreakerHalfOpen {
+		t.Fatalf("state after reset timeout = %s, want half_open", b.State())
+	}
+
+	panicVal := "probe exploded"
+	func() {
+		defer func() {
+			if got := recover(); got != panicVal {
+				t.Fatalf("recovered panic = %v, want %v", got, panicVal)
+			}
+		}()
+		_ = b.Execute(context.Background(), func() error { panic(panicVal) })
+	}()
+	if b.State() != BreakerOpen {
+		t.Fatalf("state after panicking probe = %s, want open", b.State())
+	}
+
+	// The breaker must recover after another reset timeout rather than being
+	// permanently stranded in half_open.
+	clock.Advance(time.Second)
+	if err := b.Execute(context.Background(), func() error { return nil }); err != nil {
+		t.Fatalf("recovery probe error = %v", err)
+	}
+	if b.State() != BreakerClosed {
+		t.Fatalf("state after recovery probe = %s, want closed", b.State())
 	}
 }

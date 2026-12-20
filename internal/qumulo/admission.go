@@ -12,6 +12,10 @@ import (
 // ErrQueueFull is returned when an array's admission queue is at capacity.
 var ErrQueueFull = errors.New("qumulo: admission queue is full")
 
+// ErrAdmissionTimeout is returned when waiting for an admission slot exceeds
+// WaitTimeout. It wraps context.DeadlineExceeded for errors.Is compatibility.
+var ErrAdmissionTimeout = fmt.Errorf("qumulo: admission wait timed out: %w", context.DeadlineExceeded)
+
 // AdmissionStats is a snapshot of admission-controller activity.
 type AdmissionStats struct {
 	Active    int
@@ -31,6 +35,12 @@ type arrayLimiter struct {
 	maxConcurrent int
 	maxQueue      int
 	waitTimeout   time.Duration
+
+	// key and refs are guarded by AdmissionController.mu. refs counts active
+	// and queued callers so the controller can evict an idle limiter from the
+	// arrays map without ever creating a second limiter for the same array.
+	key  string
+	refs int
 }
 
 // AdmissionController enforces per-array concurrency caps and a fair FIFO
@@ -57,19 +67,35 @@ func NewAdmissionController(cfg AdmissionConfig) *AdmissionController {
 	}
 }
 
+// limiter returns the array's limiter and increments its caller refcount.
+// The caller must pair this with dropLimiterRef once it is no longer active
+// or queued.
 func (c *AdmissionController) limiter(arrayKey string) *arrayLimiter {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if l, ok := c.arrays[arrayKey]; ok {
-		return l
+	l, ok := c.arrays[arrayKey]
+	if !ok {
+		l = &arrayLimiter{
+			key:           arrayKey,
+			maxConcurrent: c.cfg.MaxConcurrent,
+			maxQueue:      c.cfg.MaxQueue,
+			waitTimeout:   c.cfg.WaitTimeout,
+		}
+		c.arrays[arrayKey] = l
 	}
-	l := &arrayLimiter{
-		maxConcurrent: c.cfg.MaxConcurrent,
-		maxQueue:      c.cfg.MaxQueue,
-		waitTimeout:   c.cfg.WaitTimeout,
-	}
-	c.arrays[arrayKey] = l
+	l.refs++
 	return l
+}
+
+func (c *AdmissionController) dropLimiterRef(l *arrayLimiter) {
+	c.mu.Lock()
+	if l.refs > 0 {
+		l.refs--
+	}
+	if l.refs == 0 && c.arrays[l.key] == l {
+		delete(c.arrays, l.key)
+	}
+	c.mu.Unlock()
 }
 
 // Acquire reserves a concurrency slot for arrayKey. It blocks in FIFO order
@@ -94,6 +120,7 @@ func (c *AdmissionController) Acquire(ctx context.Context, arrayKey string) (fun
 	}
 	if len(l.waiters) >= l.maxQueue {
 		l.mu.Unlock()
+		c.dropLimiterRef(l)
 		c.rejected.Add(1)
 		return nil, ErrQueueFull
 	}
@@ -123,15 +150,19 @@ func (c *AdmissionController) Acquire(ctx context.Context, arrayKey string) (fun
 		if !l.cancelWaiter(w) {
 			// The slot was already handed off to us; pass it along.
 			c.release(l)
+		} else {
+			c.dropLimiterRef(l)
 		}
 		c.rejected.Add(1)
 		return nil, ctx.Err()
 	case <-timeoutCh:
 		if !l.cancelWaiter(w) {
 			c.release(l)
+		} else {
+			c.dropLimiterRef(l)
 		}
 		c.rejected.Add(1)
-		return nil, context.DeadlineExceeded
+		return nil, ErrAdmissionTimeout
 	}
 }
 
@@ -156,6 +187,7 @@ func (c *AdmissionController) release(l *arrayLimiter) {
 	}
 	l.mu.Unlock()
 	c.completed.Add(1)
+	c.dropLimiterRef(l)
 }
 
 func (l *arrayLimiter) cancelWaiter(target *admissionWaiter) bool {

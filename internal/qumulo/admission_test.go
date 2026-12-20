@@ -203,8 +203,8 @@ func TestAdmissionWaitTimeout(t *testing.T) {
 	start := time.Now()
 	_, err = a.Acquire(ctx, "array-a")
 	elapsed := time.Since(start)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("timed-out Acquire error = %v, want context.DeadlineExceeded", err)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrAdmissionTimeout) {
+		t.Fatalf("timed-out Acquire error = %v, want context.DeadlineExceeded/ErrAdmissionTimeout", err)
 	}
 	if elapsed < 15*time.Millisecond {
 		t.Fatalf("Acquire returned too early: %s", elapsed)
@@ -309,4 +309,111 @@ func TestAdmissionConcurrentStress(t *testing.T) {
 	if stats.Rejected != 0 {
 		t.Fatalf("stats.Rejected = %d, want 0", stats.Rejected)
 	}
+}
+
+func TestAdmissionEvictsIdleLimiters(t *testing.T) {
+	a := NewAdmissionController(AdmissionConfig{
+		MaxConcurrent: 1,
+		MaxQueue:      1,
+		WaitTimeout:   time.Second,
+	})
+	ctx := context.Background()
+	arraysLen := func() int {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.arrays)
+	}
+
+	rel, err := a.Acquire(ctx, "array-a")
+	if err != nil {
+		t.Fatalf("acquire active: %v", err)
+	}
+	if got := arraysLen(); got != 1 {
+		t.Fatalf("arrays len = %d while active, want 1", got)
+	}
+
+	acquired := make(chan func(), 1)
+	waiterDone := make(chan error, 1)
+	go func() {
+		relWaiter, err := a.Acquire(ctx, "array-a")
+		if err != nil {
+			waiterDone <- err
+			return
+		}
+		acquired <- relWaiter
+		waiterDone <- nil
+	}()
+	waitUntil(t, time.Second, func() bool { return a.Stats().Queued == 1 })
+	if got := arraysLen(); got != 1 {
+		t.Fatalf("arrays len = %d with active+queued, want 1", got)
+	}
+
+	// A queue-full rejection must not leak a ref on the existing limiter.
+	if _, err := a.Acquire(ctx, "array-a"); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("over-capacity error = %v, want ErrQueueFull", err)
+	}
+	if got := arraysLen(); got != 1 {
+		t.Fatalf("arrays len = %d after queue-full rejection, want 1", got)
+	}
+
+	// Releasing the active slot hands it to the queued caller on the same
+	// limiter, which must remain mapped until that caller also releases.
+	rel()
+	var relWaiter func()
+	select {
+	case relWaiter = <-acquired:
+	case err := <-waiterDone:
+		t.Fatalf("queued waiter failed: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("queued waiter was not granted the slot")
+	}
+	if got := arraysLen(); got != 1 {
+		t.Fatalf("arrays len = %d while waiter active, want 1", got)
+	}
+	relWaiter()
+	if err := <-waiterDone; err != nil {
+		t.Fatalf("waiter error = %v", err)
+	}
+
+	waitUntil(t, time.Second, func() bool {
+		s := a.Stats()
+		return s.Active == 0 && s.Queued == 0 && arraysLen() == 0
+	})
+	if got := arraysLen(); got != 0 {
+		t.Fatalf("arrays len = %d after work drained, want 0", got)
+	}
+
+	// A fresh acquire for the same array after eviction starts a clean limiter
+	// and is evicted again once released.
+	rel, err = a.Acquire(ctx, "array-a")
+	if err != nil {
+		t.Fatalf("reacquire after eviction: %v", err)
+	}
+	if got := arraysLen(); got != 1 {
+		t.Fatalf("arrays len = %d after reacquire, want 1", got)
+	}
+	rel()
+	waitUntil(t, time.Second, func() bool { return arraysLen() == 0 })
+
+	// Canceled waiters also relinquish their ref and allow eviction.
+	rel, err = a.Acquire(ctx, "array-b")
+	if err != nil {
+		t.Fatalf("acquire array-b: %v", err)
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	canceledErr := make(chan error, 1)
+	go func() {
+		_, err := a.Acquire(waitCtx, "array-b")
+		canceledErr <- err
+	}()
+	waitUntil(t, time.Second, func() bool { return a.Stats().Queued == 1 })
+	cancel()
+	if err := <-canceledErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waiter error = %v, want context.Canceled", err)
+	}
+	if got := arraysLen(); got != 1 {
+		t.Fatalf("arrays len = %d while array-b active, want 1", got)
+	}
+	rel()
+	waitUntil(t, time.Second, func() bool { return arraysLen() == 0 })
 }

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"sync"
 	"time"
 )
@@ -100,28 +103,44 @@ func (b *CircuitBreaker) admit() (gen uint64, probe bool, err error) {
 // func(context.Context) error.
 //
 // Only transport/network failures, HTTP 5xx, and HTTP 429 count as breaker
-// failures. Client 4xx responses and context.Canceled never trip the breaker.
-func (b *CircuitBreaker) Execute(ctx context.Context, fn any) error {
+// failures. Client 4xx responses, context cancellation/deadlines, and local
+// admission errors never trip the breaker.
+func (b *CircuitBreaker) Execute(ctx context.Context, fn any) (err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	call, err := adaptBreakerFunc(ctx, fn)
 	if err != nil {
 		return err
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	// Reject already-canceled callers before consuming a half-open slot or
+	// recording any outcome.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	gen, probe, err := b.admit()
 	if err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	defer func() {
+		if r := recover(); r != nil {
+			b.record(gen, probe, &breakerPanicError{recovered: r})
+			panic(r)
+		}
 		b.record(gen, probe, err)
-		return err
-	}
+	}()
 
-	callErr := call(ctx)
-	b.record(gen, probe, callErr)
-	return callErr
+	err = call(ctx)
+	return err
+}
+
+type breakerPanicError struct {
+	recovered any
+}
+
+func (e *breakerPanicError) Error() string {
+	return fmt.Sprintf("qumulo: breaker function panic: %v", e.recovered)
 }
 
 func (b *CircuitBreaker) record(gen uint64, probe bool, err error) {
@@ -169,16 +188,23 @@ func (b *CircuitBreaker) record(gen uint64, probe bool, err error) {
 }
 
 // shouldTripBreaker classifies whether err indicates an unhealthy backend.
-// 4xx client errors (other than 429) and context cancellation do not count.
+// Only HTTP 429/5xx API errors, typed network/transport errors, and panicking
+// operations count; local/caller errors (cancellation, deadlines, admission
+// rejection) and client 4xx API errors never trip the breaker.
 func shouldTripBreaker(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrQueueFull) ||
+		errors.Is(err, ErrAdmissionTimeout) ||
+		errors.Is(err, ErrCircuitOpen) {
 		return false
 	}
-	if errors.Is(err, ErrCircuitOpen) {
-		return false
+	var panicErr *breakerPanicError
+	if errors.As(err, &panicErr) {
+		return true
 	}
 	if api, ok := AsAPIError(err); ok {
 		if api == nil {
@@ -186,9 +212,18 @@ func shouldTripBreaker(err error) bool {
 		}
 		return api.IsRetryableServer()
 	}
-	// Anything else that is not an API error or cancellation is treated as a
-	// transport/network failure (including deadlines and wrapped dial errors).
-	return true
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return false
 }
 
 func adaptBreakerFunc(ctx context.Context, fn any) (func(context.Context) error, error) {
