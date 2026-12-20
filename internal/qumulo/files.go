@@ -19,6 +19,7 @@ type FileAttributes struct {
 	Name  string `json:"name,omitempty"`
 	Mode  string `json:"mode,omitempty"`
 	Owner string `json:"owner,omitempty"`
+	Group string `json:"group,omitempty"`
 	Type  string `json:"type,omitempty"`
 	Size  string `json:"size,omitempty"`
 }
