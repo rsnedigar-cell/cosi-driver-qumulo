@@ -22,7 +22,10 @@ certificate by default). REST stays on **8000**.
 
 The helper validates every required privilege against
 `qq auth_list_privileges` before making changes and fails closed when the Core
-version is incompatible. Do not skip a missing privilege.
+version is incompatible. It checks whole privilege values and requires a
+unique numeric local auth ID. Test both parsers from the repository root
+with `./hack/create-driver-role_test.sh` using stubbed qq responses.
+Do not skip a missing privilege.
 
 | Privilege | Why |
 |---|---|

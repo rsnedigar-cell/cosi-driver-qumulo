@@ -85,7 +85,7 @@ esac
 # Prefer python3; fall back to jq. Fail closed if neither is available.
 if command -v python3 >/dev/null 2>&1; then
   have_priv() { # $1=name, reads candidate JSON/text on stdin
-    python3 - "$1" <<'PYEOF'
+    python3 -c '
 import json, sys
 name = sys.argv[1]
 raw = sys.stdin.read()
@@ -101,30 +101,42 @@ try:
             for x in v.values(): walk(x)
     walk(data)
 except ValueError:
+    if raw.lstrip().startswith(("{", "[")):
+        sys.exit(1)
     names = set(raw.split())
 sys.exit(0 if name in names else 1)
-PYEOF
+' "$1"
   }
   json_auth_ids() { # emits one auth_id per line from JSON on stdin
-    python3 - <<'PYEOF'
+    python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 seen = []
 def walk(v):
     if isinstance(v, dict):
         for k, x in v.items():
-            if k == "auth_id" and isinstance(x, (int, str)) and str(x).isdigit():
+            if k == "auth_id":
+                if not isinstance(x, (int, str)) or not str(x).isascii() or not str(x).isdigit():
+                    sys.exit("Invalid auth_id")
                 if str(x) not in seen: seen.append(str(x))
             walk(x)
     elif isinstance(v, list):
         for x in v: walk(x)
 walk(data)
 print("\n".join(seen))
-PYEOF
+'
   }
 elif command -v jq >/dev/null 2>&1; then
-  have_priv() { jq -e --arg n "$1" 'paths(strings) | map(select(. == $n)) | length > 0' >/dev/null 2>&1 || grep -qx "$1"; }
-  json_auth_ids() { jq -r '[paths(scalars) as $p | select($p[-1] == "auth_id") | getpath($p) | tostring] | unique[]' 2>/dev/null; }
+  have_priv() {
+    jq -Rse --arg n "$1" '
+      . as $raw | try (fromjson | any(.. | strings; . == $n))
+      catch ($raw | if test("^\\s*[\\[{]") then false else any(scan("\\S+"); . == $n) end)
+    ' >/dev/null
+  }
+  json_auth_ids() {
+    jq -er '[.. | objects | select(has("auth_id")) | .auth_id | tostring |
+      if test("^[0-9]+$") then . else error("Invalid auth_id") end] | unique | join("\n")'
+  }
 else
   echo "create-driver-role.sh requires python3 or jq for structural JSON parsing" >&2
   exit 1
@@ -148,19 +160,23 @@ fi
 # Resolve the local identity before adding it: a same-named AD/LDAP identity
 # must never be mistaken for the local user. Do not use a bare name as --id;
 # qq identity lookup is by qualified name, auth_id is the immutable key.
-identity_json=$(qq auth_find_identity "local:$USER_NAME" --json 2>/dev/null || true)
-USER_AUTH_ID=$(printf '%s\n' "$identity_json" | json_auth_ids | sed -n '1p')
+if identity_json=$(qq auth_find_identity "local:$USER_NAME" --json 2>/dev/null); then
+  USER_AUTH_ID=$(printf '%s\n' "$identity_json" | json_auth_ids)
+else
+  USER_AUTH_ID=""
+fi
 if [ -z "$USER_AUTH_ID" ]; then
   qq auth_add_user --name "$USER_NAME"
   identity_json=$(qq auth_find_identity "local:$USER_NAME" --json)
-  USER_AUTH_ID=$(printf '%s\n' "$identity_json" | json_auth_ids | sed -n '1p')
+  USER_AUTH_ID=$(printf '%s\n' "$identity_json" | json_auth_ids)
 else
   echo "Using existing local user $USER_NAME"
 fi
-if [ -z "$USER_AUTH_ID" ]; then
-  echo "Could not resolve the immutable auth_id for local:$USER_NAME" >&2
-  exit 1
-fi
+case "$USER_AUTH_ID" in
+  ""|*[!0-9]*)
+    echo "Could not resolve a unique immutable auth_id for local:$USER_NAME" >&2
+    exit 1 ;;
+esac
 
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT HUP INT TERM
