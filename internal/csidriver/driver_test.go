@@ -1124,3 +1124,11 @@ func TestNodePublishUnmountsFailedVerification(t *testing.T) {
 		t.Fatalf("err=%v mounted=%v unmounts=%d", err, m.mounted, m.unmountCalls)
 	}
 }
+
+func TestCreateVolumeRejectsSnapshotContentSource(t *testing.T) {
+	d := New(Config{Name: DefaultDriverName, Mode: "controller", HandleKey: testHandleKey}, nil)
+	_, err := d.CreateVolume(context.Background(), &csi.CreateVolumeRequest{Name: "restore", VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "snapshot"}}}})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("unsupported snapshot source: %v", err)
+	}
+}

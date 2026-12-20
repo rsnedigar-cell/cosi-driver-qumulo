@@ -25,7 +25,7 @@ be combined:
 
 | Secret | Mounted or supplied to | Required keys | Purpose |
 |---|---|---|---|
-| `qumulo-cosi-creds` | COSI driver only | `token`, or `username` + `password`; optional `ca.crt` | COSI administrative Qumulo REST operations |
+| `qumulo-cosi-creds` | COSI driver only | `token` or `username` + `password`, optional `ca.crt`, recommended `grant.key` | COSI administrative Qumulo REST operations and [grant replay](install.md#protect-grant-replay-records) |
 | `qumulo-csi-creds` | CSI controller only; never CSI node | exactly one of `token` or `username` + `password`; optional `ca.crt` | CSI administrative Qumulo REST operations |
 | `qumulo-csi-handle-key` | CSI controller and every CSI node | `key`, at least 32 bytes | HMAC authentication of CSI volume handles |
 | `qumulo-smb-credentials` | Kubelet passes it only to SMB `NodePublishVolume` | `username` + `password`; optional `domain` | SMB data-plane mount authentication |
@@ -49,14 +49,29 @@ kubectl create secret generic qumulo-csi-handle-key \
 The key file must contain at least 32 bytes and be identical on every
 controller and node replica. Volume IDs are immutable, HMAC-SHA256-signed
 handles that bind the protocol, endpoint, data server, Qumulo directory and
-share/export identities, capacity, quota setting, and deletion policy.
+share/export identities, quota setting, and deletion policy.
 Tampered handles and handles for another configured endpoint are rejected.
 
-Back up this Secret with the cluster's persistent storage metadata. **Do not
-rotate or replace it while any PV created with it exists.** Losing the key
-makes existing handles unverifiable, so the driver cannot mount, expand, or
-delete those volumes. Key rotation requires an explicit handle-migration
-procedure, which this release does not provide.
+### Mixed versions and rollback
+
+Keep the same signing key on both sides of a 0.2.0 rollout. New `qv1`
+IDs use the 0.2.0 field set. A signed explicit `capacityBytes: 0` signals
+that the backend description must include the original directory ID.
+0.2.0 omitted zero and accepts explicit zero. Actual capacity is reported
+separately. Legacy handles retain their original description checks.
+The new driver also reads preview IDs containing `boundDirectory`, which
+0.2.0 cannot decode. Inventory those before rolling back.
+
+The old decoder can read new IDs, but the 0.2.0 controller expects an
+older export/share description. Keep a current controller for validation,
+expansion and deletion of bound volumes. Do not strip the directory suffix
+or edit a PV handle. Confirm real mounts and controller behavior in a
+staging rollout before allowing mixed versions.
+
+Back up the signing Secret with persistent storage metadata. New binaries
+can verify previous keys via `QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES`.
+Retain every needed verification key and defer signing-key changes until
+all 0.2.0 consumers are gone. Losing a required key prevents use of its IDs.
 
 Create the controller and SMB Secrets separately:
 
