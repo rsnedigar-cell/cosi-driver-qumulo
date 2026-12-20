@@ -2,6 +2,7 @@ package csidriver
 
 import (
 	"context"
+	"encoding/json"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -57,7 +58,7 @@ func (b *qumuloBackend) privateState(ctx context.Context, h volumeHandle) (resto
 	if err != nil {
 		return empty, err
 	}
-	if !acl.Generated {
+	if !isPosixOnlyQumuloACL(acl, root) {
 		return empty, fmt.Errorf("%w: staging permissions are not POSIX-only", errRestoreUnsupported)
 	}
 	listing, err := b.conn.ListDirectory(ctx, receiptPath(h), "")
@@ -278,4 +279,31 @@ func (b *qumuloBackend) CleanupRestoreStaging(ctx context.Context, h volumeHandl
 		return errVolumeIdentityChanged
 	}
 	return b.TreeDelete(ctx, root.ID)
+}
+
+
+func isPosixOnlyQumuloACL(acl *qumulo.ACL, attrs *qumulo.FileAttributes) bool {
+	if acl == nil || attrs == nil {
+		return false
+	}
+	if acl.Generated {
+		return true
+	}
+	raw, err := json.Marshal(struct {
+		Generated bool        `json:"generated"`
+		ACL       *qumulo.ACL `json:"acl"`
+	}{Generated: acl.Generated, ACL: acl})
+	if err != nil {
+		return false
+	}
+	var ra restoreACL
+	if err := json.Unmarshal(raw, &ra); err != nil {
+		return false
+	}
+	return posixEquivalentACL(ra, restoreMetadata{
+		Type:  attrs.Type,
+		Mode:  attrs.Mode,
+		Owner: attrs.Owner,
+		Group: attrs.Group,
+	})
 }
