@@ -53,6 +53,13 @@ func (b *qumuloBackend) privateState(ctx context.Context, h volumeHandle) (resto
 	if root.ID != h.DirectoryID || root.Type != qumulo.FileTypeDirectory || root.Mode != "0700" {
 		return empty, errVolumeIdentityChanged
 	}
+	acl, err := b.conn.GetACL(ctx, root.ID)
+	if err != nil {
+		return empty, err
+	}
+	if !acl.Generated {
+		return empty, fmt.Errorf("%w: staging permissions are not POSIX-only", errRestoreUnsupported)
+	}
 	listing, err := b.conn.ListDirectory(ctx, receiptPath(h), "")
 	if err != nil {
 		if api, ok := qumulo.AsAPIError(err); ok && api.IsNotFound() {
@@ -222,7 +229,11 @@ func (b *qumuloBackend) SealRestore(ctx context.Context, h volumeHandle) error {
 }
 
 func restoreOverlap(final, existing string) bool {
-	existing = path.Clean(existing)
+	if !path.IsAbs(existing) {
+		return true
+	}
+	final = strings.ToLower(final)
+	existing = strings.ToLower(path.Clean(existing))
 	under := func(child, parent string) bool {
 		return strings.HasPrefix(child+"/", strings.TrimRight(parent, "/")+"/")
 	}

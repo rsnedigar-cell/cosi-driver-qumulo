@@ -126,11 +126,11 @@ func (q *qumuloRestoreFS) metadata(ctx context.Context, id, snap string) (restor
 	if err := get("/user-metadata/", &user); err != nil {
 		return a, err
 	}
-	if user.Entries == nil || user.Paging.Next != "" {
-		return a, errRestoreIncomplete
-	}
 	if len(user.Entries) != 0 {
 		return a, fmt.Errorf("%w: user metadata on %s", errRestoreUnsupported, id)
+	}
+	if user.Entries == nil || user.Paging.Next != "" {
+		return a, errRestoreIncomplete
 	}
 	return a, nil
 }

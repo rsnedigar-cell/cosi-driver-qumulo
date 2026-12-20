@@ -62,9 +62,9 @@ func (d *Driver) verifyRestoreSource(ctx context.Context, backend storageBackend
 	return nil
 }
 
-// restoreIntoClaim copies the snapshot into the pending claim and publishes
-// it, under the claim ownership rules of restore_owner.go. On failure the
-// pending claim and its staging are kept so a retry can resume; only a
+// restoreIntoClaim copies into an exclusive attempt and commits its verified
+// identity. CreateVolume installs that winner before granting access. A
+// failed attempt is isolated from every subsequent copy. Only a
 // permanent failure on a deleteData volume, by the claim's owner, discards
 // staging.
 func (d *Driver) restoreIntoClaim(ctx context.Context, backend storageBackend, h volumeHandle, opts volumeOptions, src snapshotHandle, capacity int64, sourceErr error) error {

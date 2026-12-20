@@ -113,8 +113,7 @@ type copyChunkBody struct {
 }
 
 // restoreFS is the narrow filesystem surface the engine needs. Destination
-// objects are addressed by file ID; paths are used only for lookups inside
-// the owned destination tree.
+// objects are addressed by file ID. No copy operation reopens by path.
 type restoreFS interface {
 	metadata(context.Context, string, string) (restoreMetadata, error)
 	readRange(context.Context, string, string, int64, int64) ([]byte, error)

@@ -850,3 +850,60 @@ func TestRestoreRejectsExplicitSnapshotACLEvenAfterSourceChanges(t *testing.T) {
 		t.Fatalf("published despite ACL mismatch: %v", err)
 	}
 }
+
+type unavailableExportBackend struct{ *qumuloBackend }
+
+func (b unavailableExportBackend) EnsureNFS(context.Context, volumeOptions) (storageResource, error) {
+	return storageResource{}, &qumulo.APIError{StatusCode: 503}
+}
+
+func TestRestoreReadySelectionSurvivesControllerRestart(t *testing.T) {
+	f := newSharedFake(t)
+	a := f.replica()
+	snap, _, files := f.sourceWithSnapshot(a)
+	a.connector = wrappingConnector{inner: a.connector, wrap: func(q *qumuloBackend) storageBackend { return unavailableExportBackend{q} }}
+	if _, err := f.create(a, "target", snap, nil); status.Code(err) != codes.Unavailable {
+		t.Fatalf("export failure: %v", err)
+	}
+	final := "/k8s-volumes/nfs/" + volumeResourceName("target")
+	id := f.fileID(final)
+	if id == "" {
+		t.Fatal("verified tree was not installed")
+	}
+	if exports, err := f.conn.ListNFSExports(context.Background()); err != nil || len(exports) != 1 {
+		t.Fatalf("unexpected exports: %v", err)
+	}
+	f.setKnobs(func(s *fakequmulo.Server) { s.FailCopy = true })
+	got, err := f.create(f.replica(), "target", snap, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.fileID(f.volPath(got)) != id {
+		t.Fatal("verified selection changed on restart")
+	}
+	f.assertRestored(final, files)
+}
+
+func TestRestoreInstallDoesNotClobberCompetingDirectory(t *testing.T) {
+	f := newSharedFake(t)
+	a := f.replica()
+	snap, src, _ := f.sourceWithSnapshot(a)
+	job := f.startHeldRestore(a, snap, src)
+	final := "/k8s-volumes/nfs/" + volumeResourceName("pvc-restore")
+	f.srv.SeedFile(final, qumulo.FileTypeDirectory, nil)
+	f.srv.SeedFile(final+"/a.txt", qumulo.FileTypeFile, []byte("pre-existing"))
+	f.releaseHeld()
+	waitJob(t, job)
+	if job.err != nil {
+		t.Fatal(job.err)
+	}
+	if _, err := f.create(f.replica(), "pvc-restore", snap, nil); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("nonexclusive installation: %v", err)
+	}
+	if got, _ := f.body(final + "/a.txt"); got != "pre-existing" {
+		t.Fatal("foreign file changed")
+	}
+	if exports, err := f.conn.ListNFSExports(context.Background()); err != nil || len(exports) != 1 {
+		t.Fatalf("foreign directory exposed: %v", err)
+	}
+}

@@ -63,6 +63,8 @@ func TestParseVolumeOptionsRejectsUnknownAndUnsafePathParameters(t *testing.T) {
 	tests := []map[string]string{
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "deleteDat": "false"},
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "basePath": "/safe/../other"},
+		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "basePath": "/safe/.CSI-restore-a/private"},
+		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "basePath": "/safe/.csi-snapshot-1-2"},
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "basePath": "/safe\n"},
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "nfsExportPrefix": "relative"},
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "nfsExportPrefix": "/safe/../other"},

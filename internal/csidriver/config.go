@@ -335,6 +335,12 @@ func parseVolumeOptions(cfg Config, name string, params map[string]string) (volu
 		return volumeOptions{}, err
 	}
 
+	for _, component := range strings.Split(strings.ToLower(base), "/") {
+		if strings.HasPrefix(component, ".csi-restore-") || strings.HasPrefix(component, ".csi-snapshot-") {
+			return volumeOptions{}, fmt.Errorf("basePath overlaps private CSI state")
+		}
+	}
+
 	mode := strings.TrimSpace(params["directoryMode"])
 	if mode == "" {
 		mode = "0777"
