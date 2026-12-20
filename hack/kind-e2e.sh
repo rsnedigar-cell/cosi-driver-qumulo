@@ -149,6 +149,13 @@ grep -q 'region: "us-east-1"' deploy/examples/bucketclass.yaml || fail "bucketcl
 
 echo "== preflight: CSI image tag =="
 grep -q 'cosi-driver-qumulo:0.2.0-csi' "$TMP/csi.yaml" || fail "CSI kustomize render must use the -csi image tag"
+# CSI Kustomize must NOT hard-code QUMULO_CA_FILE either: a mounted ca.crt
+# is auto-detected and a Secret without ca.crt must still start.
+if grep -q 'QUMULO_CA_FILE' "$TMP/csi.yaml"; then
+  fail "kustomize CSI render must not hard-code QUMULO_CA_FILE (mounted ca.crt is auto-detected)"
+fi
+grep -q 'mountPath: /etc/qumulo/credentials' "$TMP/csi.yaml" \
+  || fail "kustomize CSI render missing credentials mount"
 
 echo "== preflight: CSI-only Helm render =="
 if grep -q 'name: objectstorage-provisioner-sidecar' "$TMP/helm-csi-only.yaml"; then

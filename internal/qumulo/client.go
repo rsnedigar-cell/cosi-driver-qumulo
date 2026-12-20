@@ -301,8 +301,12 @@ func (c *Connection) doRequest(ctx context.Context, method, pth string, query ur
 			}
 			continue
 		}
-		respBody := readBody(resp)
+		respBody, readErr := readBody(resp)
 		_ = resp.Body.Close()
+		if readErr != nil && resp.StatusCode < 400 {
+			// Never decode a truncated or unreadable success body.
+			return resp.Header, fmt.Errorf("qumulo response from %s: %w", pth, readErr)
+		}
 
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized && c.creds.HasPassword() && !relogged:
@@ -464,10 +468,13 @@ func (c *Connection) doLogin(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("login: %w", err)
 	}
-	b := readBody(resp)
+	b, readErr := readBody(resp)
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		return parseAPIError(resp.StatusCode, b)
+	}
+	if readErr != nil {
+		return fmt.Errorf("login: %w", readErr)
 	}
 	if err := json.Unmarshal(b, &out); err != nil {
 		return fmt.Errorf("decode login: %w", err)

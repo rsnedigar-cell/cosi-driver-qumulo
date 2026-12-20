@@ -223,10 +223,37 @@ func parseAPIError(status int, body []byte) *APIError {
 	return api
 }
 
-func readBody(resp *http.Response) []byte {
+// Response body limits. Error envelopes stay small; successful JSON
+// responses (and opaque file data) may be large on clusters with many
+// users, buckets, exports or shares, so they get a much higher cap.
+const (
+	maxErrorBodyBytes   = 1 << 20  // 1 MiB
+	maxSuccessBodyBytes = 64 << 20 // 64 MiB
+)
+
+// ErrResponseTooLarge means a successful response exceeded the body cap.
+// The body is never returned truncated.
+var ErrResponseTooLarge = errors.New("Qumulo response body exceeds the driver size limit")
+
+// readBody reads the response body. Error responses (>= 400) are capped at
+// 1 MiB as before. Successful responses are read up to 64 MiB; a larger
+// body or a read failure is an explicit error so callers never decode
+// silently truncated data.
+func readBody(resp *http.Response) ([]byte, error) {
 	if resp == nil || resp.Body == nil {
-		return nil
+		return nil, nil
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	return b
+	if resp.StatusCode >= 400 {
+		// A partial error body still yields a usable status-based error.
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		return b, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxSuccessBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read response body: %w", err)
+	}
+	if len(b) > maxSuccessBodyBytes {
+		return nil, fmt.Errorf("%w (%d bytes)", ErrResponseTooLarge, maxSuccessBodyBytes)
+	}
+	return b, nil
 }
