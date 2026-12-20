@@ -139,6 +139,48 @@ func GrantAuthID(s qumulo.PolicyStatement) string {
 	return ""
 }
 
+// StaleLocalGrant matches a driver grant statement whose local:<username>
+// principal Core 7.11 returned for an identity that has since been removed
+// (the statement was classified as stale when the policy was read). It
+// returns the statement's access mode. Restricted statements never match.
+func StaleLocalGrant(s qumulo.PolicyStatement, username string) (string, bool) {
+	name, ok := qumulo.StaleLocalGrantName(s)
+	if !ok || username == "" || name != username || s.Sid != qumulo.DriverPolicySID(username) {
+		return "", false
+	}
+	if s.Effect != "Allow" || s.Resource != nil || len(s.Condition) > 0 || len(s.Extra) > 0 {
+		return "", false
+	}
+	got, ok := actionStrings(s.Action)
+	if !ok {
+		return "", false
+	}
+	for mode, actions := range Actions {
+		if EqualActions(got, actions) {
+			return mode, true
+		}
+	}
+	return "", false
+}
+
+// RemoveStaleLocalGrant drops statements with sid that are stale local-name
+// grants of username left by a removed identity.
+func RemoveStaleLocalGrant(p *qumulo.Policy, sid, username string) {
+	if p == nil {
+		return
+	}
+	dst := p.Statement[:0]
+	for _, s := range p.Statement {
+		if s.Sid == sid {
+			if _, ok := StaleLocalGrant(s, username); ok {
+				continue
+			}
+		}
+		dst = append(dst, s)
+	}
+	p.Statement = dst
+}
+
 // GrantMatchesMode checks a replay against the entire original grant. A
 // fresh RPC cannot broaden a read-only restriction with the same SID.
 func GrantMatchesMode(s qumulo.PolicyStatement, authID, mode string) bool {

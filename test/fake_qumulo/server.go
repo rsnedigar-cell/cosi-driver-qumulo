@@ -490,6 +490,8 @@ func (s *Server) keys(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case id == "" && r.Method == http.MethodGet:
 		user := r.URL.Query().Get("user")
+		// Core 7.11 accepts ?user=auth_id:<id> and answers 404 for a bare auth_id.
+		user = strings.TrimPrefix(user, "auth_id:")
 		var entries []qumulo.AccessKey
 		for _, u := range s.Users {
 			// ?user= accepts an auth_id or a name.

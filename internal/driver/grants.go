@@ -73,15 +73,39 @@ func (d *Driver) upsertGrant(ctx context.Context, conn *qumulo.Connection, local
 		// A deleted local account can leave its original grant behind.
 		// Replace only an exact driver grant with a matching prior receipt.
 		previous := ""
+		stale := false
 		for _, s := range p.Statement {
 			if s.Sid != sid {
 				continue
 			}
 			owner := policy.GrantAuthID(s)
-			if owner == "" || previous != "" || !policy.GrantMatchesMode(s, owner, class.AccessMode) {
+			if owner == "" {
+				// Core 7.11 returns principals by local name. A driver
+				// grant whose name principal belongs to a removed identity
+				// of the same username is replaced like any other prior
+				// grant of that username.
+				if _, ok := policy.StaleLocalGrant(s, local.Name); ok && previous == "" && !stale {
+					stale = true
+					continue
+				}
+				return fmt.Errorf("%w: duplicate or restricted grant statement", qumulo.ErrPolicyMalformed)
+			}
+			if previous != "" || stale || !policy.GrantMatchesMode(s, owner, class.AccessMode) {
 				return fmt.Errorf("%w: duplicate or restricted grant statement", qumulo.ErrPolicyMalformed)
 			}
 			previous = owner
+		}
+		if stale {
+			// The removed identity's auth ID is not recoverable from the
+			// name, so require this account's own creation record instead.
+			proof, err := receiptID(ctx, conn, d.grantDir(local.Name, local.ID))
+			if err != nil {
+				return err
+			}
+			if proof == "" {
+				return fmt.Errorf("%w: grant statement belongs to another identity", qumulo.ErrPolicyMalformed)
+			}
+			policy.RemoveStaleLocalGrant(p, sid, local.Name)
 		}
 		if previous != "" && previous != local.ID {
 			proof, err := receiptID(ctx, conn, d.grantDir(local.Name, previous))
