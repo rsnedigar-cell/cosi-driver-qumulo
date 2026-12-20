@@ -312,3 +312,16 @@ func writeTreeDeleteNotFound(t *testing.T, w http.ResponseWriter) {
 		Description: "tree-delete job not found",
 	})
 }
+
+func TestTreeDeleteSubmit404RequiresOriginalIDGone(t *testing.T) {
+	conn := newProtocolTestConnection(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/files/42/info/attributes" {
+			writeProtocolJSON(t, w, http.StatusOK, FileAttributes{ID: "42"})
+			return
+		}
+		writeTreeDeleteNotFound(t, w)
+	})
+	if err := conn.TreeDelete(context.Background(), "42"); !errors.Is(err, ErrDeletionUnverified) {
+		t.Fatalf("submission 404 with surviving target: %v", err)
+	}
+}

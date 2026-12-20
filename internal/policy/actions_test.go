@@ -138,36 +138,41 @@ func TestUpsertEquivalentStatementIsNoOp(t *testing.T) {
 	}
 }
 
-func TestUpsertCollapsesDuplicatesAndLeavesOthersIntact(t *testing.T) {
+func TestUpsertRejectsRestrictedOrDuplicateSIDAndLeavesOthersIntact(t *testing.T) {
 	sid := "cosi-cosi-0123456789abcdef0123456789abcdef"
 	operator := qumulo.PolicyStatement{
 		Sid: "operator", Effect: "Allow", Principal: qumulo.QumuloPrincipal("9"), Action: "s3:GetObject",
 		Condition: json.RawMessage(`{"Bool":{"aws:SecureTransport":"true"}}`),
 	}
-	p := &qumulo.Policy{Statement: []qumulo.PolicyStatement{
-		{Sid: sid, Effect: "Allow", Principal: qumulo.QumuloPrincipal("7"), Action: []string{"s3:GetObject"}},
-		operator,
-		{Sid: sid, Effect: "Deny", Principal: qumulo.QumuloPrincipal("7"), Action: []string{"s3:*"}},
-	}}
-	if err := UpsertStatement(p, sid, "7", "ro", "b"); err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Statement) != 2 || p.Statement[0].Sid != sid || p.Statement[1].Sid != "operator" {
-		t.Fatalf("duplicates not collapsed in place: %+v", p.Statement)
-	}
-	if string(p.Statement[1].Condition) != string(operator.Condition) || p.Statement[1].Action != "s3:GetObject" {
-		t.Fatalf("operator statement altered: %+v", p.Statement[1])
-	}
-	if p.Version == "" {
-		t.Fatal("a changed policy must carry a Version")
-	}
-	// A driver-sid statement with a Condition is not equivalent and is replaced.
-	p.Statement[0].Condition = json.RawMessage(`{"x":{}}`)
-	if err := UpsertStatement(p, sid, "7", "ro", "b"); err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Statement[0].Condition) != 0 {
-		t.Fatal("conditioned driver statement was treated as equivalent")
+	grant := qumulo.PolicyStatement{Sid: sid, Effect: "Allow", Principal: qumulo.QumuloPrincipal("7"), Action: Actions[ModeRW]}
+	for name, restriction := range map[string]qumulo.PolicyStatement{
+		"deny":            {Sid: sid, Effect: "Deny", Principal: grant.Principal, Action: []string{"s3:*"}},
+		"condition":       {Sid: sid, Effect: "Allow", Principal: grant.Principal, Action: grant.Action, Condition: json.RawMessage(`{"x":{}}`)},
+		"resource":        {Sid: sid, Effect: "Allow", Principal: grant.Principal, Action: grant.Action, Resource: "private/*"},
+		"partial":         {Sid: sid, Effect: "Allow", Principal: grant.Principal, Action: []string{"s3:GetObject"}},
+		"other-principal": {Sid: sid, Effect: "Allow", Principal: qumulo.QumuloPrincipal("8"), Action: grant.Action},
+		"extension":       {Sid: sid, Effect: "Allow", Principal: grant.Principal, Action: grant.Action, Extra: map[string]json.RawMessage{"NotAction": json.RawMessage(`"s3:DeleteObject"`)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, duplicate := range []bool{true, false} {
+				p := &qumulo.Policy{Statement: []qumulo.PolicyStatement{operator, restriction}}
+				if duplicate {
+					p.Statement = append([]qumulo.PolicyStatement{grant}, p.Statement...)
+				}
+				before, _ := json.Marshal(p)
+				if err := UpsertStatement(p, sid, "7", "ro", "b"); err == nil {
+					t.Fatal("accepted restricted statement")
+				}
+				after, _ := json.Marshal(p)
+				if string(before) != string(after) {
+					t.Fatal("failed grant changed the policy")
+				}
+				RemoveStatementForAuthID(p, sid, "7")
+				if len(p.Statement) != 2 || StatementJSON(p.Statement[0]) != StatementJSON(operator) || StatementJSON(p.Statement[1]) != StatementJSON(restriction) {
+					t.Fatal("revoke discarded protected content")
+				}
+			}
+		})
 	}
 }
 

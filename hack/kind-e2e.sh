@@ -73,6 +73,7 @@ kubectl kustomize deploy/csi/snapshots > "$TMP/csi-snapshots.yaml"
 kubectl kustomize hack/e2e > "$TMP/e2e.yaml"
 helm template ci deploy/helm/cosi-driver-qumulo \
   --set qumulo.endpoint=qumulo.example.com \
+  --set qumulo.policyIfMatchVerified=true \
   --set qumulo.caFile=/etc/qumulo/credentials/ca.crt \
   --set csi.enabled=true \
   --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
@@ -121,6 +122,10 @@ grep -A1 'QUMULO_INSECURE_SKIP_TLS_VERIFY' "$TMP/helm.yaml" | grep -q 'false' \
   || fail "helm render must default insecureSkipTLSVerify=false"
 
 echo "== preflight: Helm opt-in env wiring =="
+grep -A1 'name: QUMULO_POLICY_IF_MATCH_VERIFIED' "$TMP/helm.yaml" | grep -q '"true"' || fail "Helm policy verification flag not wired"
+for manifest in "$TMP/cosi.yaml" "$TMP/helm-cosi-default.yaml"; do
+  grep -A1 'name: QUMULO_POLICY_IF_MATCH_VERIFIED' "$manifest" | grep -q '"false"' || fail "policy enforcement must be qualified explicitly"
+done
 for var in QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP \
            QUMULO_CREDENTIALS_SECRET_NAME QUMULO_CREDENTIALS_SECRET_NAMESPACE; do
   grep -q "$var" "$TMP/helm-optins.yaml" || fail "helm render missing $var when opt-ins set"
@@ -365,6 +370,7 @@ fi
 [ "$MODE" = "--cluster" ] || fail "unknown mode: $MODE (use --preflight or --cluster)"
 [ "${KIND_E2E:-}" = "1" ] || fail "cluster mode requires KIND_E2E=1"
 [ -n "${QUMULO_ENDPOINT:-}" ] || fail "cluster mode requires QUMULO_ENDPOINT"
+[ "${QUMULO_POLICY_IF_MATCH_VERIFIED:-false}" = true ] || [ "${QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES:-false}" = true ] || fail "qualify policy If-Match enforcement or configure exclusive policy ownership (docs/install.md)"
 command -v kind >/dev/null || fail "kind not found"
 
 NS="${KIND_E2E_NAMESPACE:-qumulo-cosi}"
@@ -459,6 +465,8 @@ kubectl apply -k deploy/kustomize
 # Patch endpoint/ports/TLS from the environment (the stock overlay carries
 # the example hostname). No QUMULO_CA_FILE: mounted ca.crt is auto-detected.
 kubectl -n "$NS" set env deploy/qumulo-cosi-driver \
+  "QUMULO_POLICY_IF_MATCH_VERIFIED=${QUMULO_POLICY_IF_MATCH_VERIFIED:-false}" \
+  "QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES=${QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES:-false}" \
   "QUMULO_ENDPOINT=${QUMULO_ENDPOINT}" \
   "QUMULO_REST_PORT=${REST_PORT_E2E}" \
   "QUMULO_S3_PORT=${S3_PORT_E2E}" \

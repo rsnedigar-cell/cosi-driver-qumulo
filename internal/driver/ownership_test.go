@@ -95,31 +95,27 @@ func TestPendingCreates(t *testing.T) {
 }
 
 func TestPartitionReplayKeys(t *testing.T) {
-	one := []qumulo.AccessKey{{AccessKeyID: "A"}}
-	keep, retire := partitionReplayKeys(one)
-	if len(keep) != 1 || len(retire) != 0 {
-		t.Fatalf("below the limit nothing is retired: keep=%v retire=%v", keep, retire)
-	}
-	listed := []qumulo.AccessKey{{AccessKeyID: "A"}, {AccessKeyID: "B"}}
-	keep, retire = partitionReplayKeys(listed)
-	if keep[0].AccessKeyID != "A" || len(retire) != 1 || retire[0].AccessKeyID != "B" {
-		t.Fatalf("listing order: keep=%v retire=%v", keep, retire)
-	}
-	timed := []qumulo.AccessKey{
-		{AccessKeyID: "new", CreationTime: "2026-05-02T00:00:00Z"},
-		{AccessKeyID: "old", CreationTime: "2026-05-01T00:00:00.5Z"},
-	}
-	keep, retire = partitionReplayKeys(timed)
-	if keep[0].AccessKeyID != "old" || retire[0].AccessKeyID != "new" {
-		t.Fatalf("creation_time order: keep=%v retire=%v", keep, retire)
-	}
-	mixed := []qumulo.AccessKey{
-		{AccessKeyID: "first", CreationTime: "garbage"},
-		{AccessKeyID: "second", CreationTime: "2020-01-01T00:00:00Z"},
-	}
-	keep, _ = partitionReplayKeys(mixed)
-	if keep[0].AccessKeyID != "first" {
-		t.Fatalf("unparseable times must fall back to listing order: %v", keep)
+	// All of these inventories previously drove key retirement decisions.
+	// Neither ordering nor timestamps are evidence of delivery.
+	for _, listed := range [][]qumulo.AccessKey{
+		{{AccessKeyID: "A"}},
+		{{AccessKeyID: "A"}, {AccessKeyID: "B"}},
+		{{AccessKeyID: "new", CreationTime: "2026-05-02T00:00:00Z"}, {AccessKeyID: "old", CreationTime: "2026-05-01T00:00:00.5Z"}},
+		{{AccessKeyID: "first", CreationTime: "garbage"}, {AccessKeyID: "second", CreationTime: "2020-01-01T00:00:00Z"}},
+	} {
+		for i := range listed {
+			listed[i].Owner.AuthID = "1"
+		}
+		for _, delivered := range listed {
+			delivered.SecretAccessKey = "fixture"
+			got, err := credentialForReplay(listed, &delivered, "1")
+			if err != nil || got == nil || got.AccessKeyID != delivered.AccessKeyID {
+				t.Fatal("delivery record lost to key ordering")
+			}
+		}
+		if got, err := credentialForReplay(listed, nil, "1"); got != nil || (err == nil) != (len(listed) < 2) {
+			t.Fatal("unknown keys were treated as safe to replace")
+		}
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
@@ -36,12 +37,14 @@ type Server struct {
 	Users           map[string]*userState
 	Quota           map[string]int64
 	Files           map[string]string // path → file id
+	FileData        map[string][]byte // regular-file ID to contents
 	ACLs            map[string]*qumulo.ACL
 	Modes           map[string]string
 	Exports         map[string]*fileProtocolResource
 	Shares          map[string]*fileProtocolResource
 	fileProtocolSeq int64
 	fileSeq         uint64
+	bucketSeq       int64
 	TreeJobs        []string // submitted job history
 
 	// TreeDeletePolls controls how many RUNNING responses a newly submitted
@@ -141,6 +144,7 @@ func New() *Server {
 		SnapshotTrees:           map[int]map[string]fakeNode{},
 		snapshotDeleteRemaining: map[int]int{},
 		treeDeleteJobs:          map[string]*treeDeleteState{},
+		FileData:                map[string][]byte{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/session/login", s.login)
@@ -253,11 +257,22 @@ func (s *Server) buckets(w http.ResponseWriter, r *http.Request) {
 			if path == "" {
 				path = "/" + in.Name
 			}
+			if existing, exists := s.lookupFile(path); exists {
+				s.Files[path] = existing
+			} else {
+				if in.CreateFSPath != nil && !*in.CreateFSPath {
+					writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "missing bucket root")
+					return
+				}
+				s.Files[path] = "fid-" + in.Name
+			}
+			s.bucketSeq++
 			b := &bucketState{
 				Bucket: qumulo.Bucket{
-					Name:       in.Name,
-					Path:       path,
-					Versioning: "Unversioned",
+					Name:         in.Name,
+					CreationTime: time.Unix(1700000000, s.bucketSeq).UTC().Format(time.RFC3339Nano),
+					Path:         path,
+					Versioning:   "Unversioned",
 				},
 				Policy:  qumulo.EmptyPolicy(),
 				ETag:    1,
@@ -270,7 +285,6 @@ func (s *Server) buckets(w http.ResponseWriter, r *http.Request) {
 				b.Policy = qumulo.EmptyPolicy()
 			}
 			s.Buckets[in.Name] = b
-			s.Files[path] = "fid-" + in.Name
 			writeJSON(w, 200, b.Bucket)
 		default:
 			w.WriteHeader(405)
@@ -538,8 +552,8 @@ func (s *Server) groups(w http.ResponseWriter, r *http.Request) {
 
 func parseFileRef(r *http.Request) (path, suffix string) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/files/")
-	for _, suf := range []string{"/info/attributes", "/info/acl", "/copy-chunk", "/aggregates/", "/entries/", "/entries"} {
-		if i := strings.Index(rest, suf); i >= 0 {
+	for _, suf := range []string{"/info/attributes", "/info/acl", "/copy-chunk", "/aggregates/", "/entries/", "/entries", "/data"} {
+		if i := strings.LastIndex(rest, suf); i >= 0 && i+len(suf) == len(rest) {
 			raw := rest[:i]
 			if dec, err := url.PathUnescape(raw); err == nil {
 				raw = dec
@@ -627,6 +641,10 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, qumulo.ErrClassFSNoSuchEntry, "no file")
 		return
 	}
+	fileType := "FS_FILE_TYPE_DIRECTORY"
+	if _, regular := s.FileData[id]; regular {
+		fileType = "FS_FILE_TYPE_FILE"
+	}
 	switch suffix {
 	case "/entries/", "/entries":
 		s.fileEntries(w, r, p, id)
@@ -637,6 +655,34 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 	case "/copy-chunk":
 		s.copyChunk(w, r, p)
 		return
+	case "/data":
+		if fileType != "FS_FILE_TYPE_FILE" {
+			w.WriteHeader(400)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			if r.Header.Get("Accept") != "application/octet-stream" {
+				w.WriteHeader(http.StatusNotAcceptable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(s.FileData[id])
+		case http.MethodPut:
+			if r.Header.Get("Accept") != "application/json" {
+				w.WriteHeader(http.StatusNotAcceptable)
+				return
+			}
+			if r.Header.Get("Content-Type") != "application/octet-stream" {
+				w.WriteHeader(415)
+				return
+			}
+			s.FileData[id], _ = io.ReadAll(r.Body)
+			s.FileBodies[p] = s.FileData[id]
+			writeJSON(w, http.StatusOK, qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: fileType})
+		default:
+			w.WriteHeader(405)
+		}
 	case "/info/attributes":
 		switch r.Method {
 		case http.MethodGet:
@@ -730,6 +776,10 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		delete(s.Files, p)
+		delete(s.FileData, id)
+		delete(s.FileTypes, p)
+		delete(s.FileBodies, p)
+		delete(s.fileVerifiers, p)
 		delete(s.Modes, p)
 		delete(s.ACLs, p)
 		w.WriteHeader(http.StatusOK)
@@ -870,13 +920,17 @@ func (s *Server) fileEntries(w http.ResponseWriter, r *http.Request, parent, par
 			writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "invalid entry request")
 			return
 		}
+		if in.Action == "CREATE_FILE" && r.Header.Get("Content-Type") != "application/json" {
+			writeErr(w, 400, qumulo.ErrClassRESTInvalidRequest, "file create requires JSON")
+			return
+		}
 		child := parent
 		if parent == "/" {
 			child = "/" + in.Name
 		} else {
 			child = strings.TrimRight(parent, "/") + "/" + in.Name
 		}
-		if existing, exists := s.Files[child]; exists {
+		if existing, exists := s.lookupFile(child); exists {
 			if in.Action == "CREATE_FILE" && in.Verifier != "" && in.Verifier != "0" && s.fileVerifiers[child] == in.Verifier {
 				writeJSON(w, 200, qumulo.FileAttributes{ID: existing, Path: child, Name: in.Name, Type: qumulo.FileTypeFile, Mode: s.Modes[child]})
 				return
@@ -903,6 +957,7 @@ func (s *Server) fileEntries(w http.ResponseWriter, r *http.Request, parent, par
 		if in.Action == "CREATE_FILE" {
 			typ = qumulo.FileTypeFile
 			s.FileBodies[child] = []byte{}
+			s.FileData[id] = s.FileBodies[child]
 			if in.Verifier != "" && in.Verifier != "0" {
 				s.fileVerifiers[child] = in.Verifier
 			}
@@ -1004,6 +1059,7 @@ func (s *Server) copyChunk(w http.ResponseWriter, r *http.Request, dest string) 
 	}
 	copy(dst[to:to+count], body[from:from+count])
 	s.FileBodies[dest] = dst
+	s.FileData[s.Files[dest]] = dst
 	if s.CopyEmptyReply {
 		writeJSON(w, 200, map[string]any{})
 		return
@@ -1313,6 +1369,10 @@ func (s *Server) getTreeDelete(w http.ResponseWriter, id string) {
 		for path, fid := range s.Files {
 			if path == target || strings.HasPrefix(path, prefix) {
 				delete(s.Files, path)
+				delete(s.FileData, fid)
+				delete(s.FileTypes, path)
+				delete(s.FileBodies, path)
+				delete(s.fileVerifiers, path)
 				delete(s.Modes, path)
 				delete(s.ACLs, path)
 				delete(s.Quota, fid)

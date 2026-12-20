@@ -1,15 +1,12 @@
 package driver_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,13 +27,8 @@ import (
 
 const intentDir = "/k8s-buckets/.qumulo-cosi-create-intents"
 
-// fsProxy fronts the shared fake with the filesystem behaviour create
-// rollback and restart recovery depend on, which the fake does not model:
-// directory creation (POST /entries/), non-recursive unlink by file ID
-// (DELETE /v1/files/{id}) that Core refuses for a non-empty directory, and
-// file-ID attribute reads. It can also strip the policy ETag (Core 7.11
-// "missing-etag") and fail bucket unregistration, both switchable between
-// requests without touching the fake's unsynchronized fields.
+// fsProxy records file-ID and bucket delete attempts, can refuse unlink
+// of selected directories and can strip policy ETags or fail unregister.
 type fsProxy struct {
 	*httptest.Server
 	inner http.Handler
@@ -44,15 +36,15 @@ type fsProxy struct {
 	stripPolicyETag  atomic.Bool
 	failBucketDelete atomic.Bool
 
-	mu            sync.Mutex
-	dirs          map[string]qumulo.FileAttributes // directories created through the proxy, by path
-	ids           map[string]string                // file ID → path (proxy dirs and learned fake roots)
-	gone          map[string]bool                  // fake paths unlinked by ID
-	nonEmpty      map[string]bool                  // paths whose unlink Core refuses
-	fileDeletes   []string                         // file IDs Core unlinked
-	refusedDelete []string                         // file IDs whose unlink was refused
-	bucketDeletes []string                         // bucket DELETE attempts
-	seq           int
+	mu                  sync.Mutex
+	dirs                map[string]qumulo.FileAttributes // directories created through the proxy, by path
+	ids                 map[string]string                // file ID → path (proxy dirs and learned fake roots)
+	gone                map[string]bool                  // fake paths unlinked by ID
+	nonEmpty            map[string]bool                  // paths whose unlink Core refuses
+	fileDeletes         []string                         // file IDs Core unlinked
+	refusedDelete       []string                         // file IDs whose unlink was refused
+	bucketDeletes       []string                         // bucket DELETE attempts
+	registrationDeletes int
 }
 
 func newFSProxy(t *testing.T, fq *fakequmulo.Server) *fsProxy {
@@ -75,12 +67,6 @@ func writeProxyErr(w http.ResponseWriter, code int, class string) {
 	_ = json.NewEncoder(w).Encode(qumulo.APIError{ErrorClass: class, Description: class})
 }
 
-func writeProxyJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
 func (p *fsProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if strings.HasPrefix(path, "/v1/files/") && !strings.HasPrefix(path, "/v1/files/quotas/") {
@@ -97,20 +83,6 @@ func (p *fsProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeProxyErr(w, http.StatusServiceUnavailable, "internal_error")
 				return
 			}
-		}
-		if r.Method == http.MethodPost && rest == "" {
-			body, _ := io.ReadAll(r.Body)
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			rec := p.forward(r)
-			if rec.Code == http.StatusOK {
-				var in qumulo.CreateBucketRequest
-				_ = json.Unmarshal(body, &in)
-				p.mu.Lock()
-				delete(p.gone, strings.TrimRight(in.Path, "/"))
-				p.mu.Unlock()
-			}
-			p.copy(w, rec, false)
-			return
 		}
 		strip := r.Method == http.MethodGet && strings.HasSuffix(rest, "/policy") && p.stripPolicyETag.Load()
 		p.copy(w, p.forward(r), strip)
@@ -138,131 +110,39 @@ func (p *fsProxy) copy(w http.ResponseWriter, rec *httptest.ResponseRecorder, st
 	_, _ = w.Write(rec.Body.Bytes())
 }
 
+// Let the shared fake allocate every file ID, including the roots now
+// created exclusively before the bucket POST. Track and fault unlinks by ID.
 func (p *fsProxy) serveFiles(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.EscapedPath(), "/v1/files/")
-	rawRef, suffix, _ := strings.Cut(rest, "/")
-	ref, err := url.PathUnescape(rawRef)
-	if err != nil {
-		writeProxyErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest)
-		return
-	}
-	if strings.HasPrefix(ref, "/") {
-		p.servePathRef(w, r, strings.TrimRight(ref, "/"), suffix)
-		return
-	}
-	p.serveIDRef(w, r, ref, suffix)
-}
-
-func (p *fsProxy) servePathRef(w http.ResponseWriter, r *http.Request, fsPath, suffix string) {
-	if fsPath == "" {
-		fsPath = "/"
-	}
-	p.mu.Lock()
-	own, isOwn := p.dirs[fsPath]
-	isGone := p.gone[fsPath]
-	p.mu.Unlock()
-
-	switch {
-	case r.Method == http.MethodPost && suffix == "entries/":
-		var in struct {
-			Name   string `json:"name"`
-			Action string `json:"action"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		if in.Action != "CREATE_DIRECTORY" || in.Name == "" {
-			writeProxyErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest)
-			return
-		}
-		if !isOwn && (isGone || p.fakeAttrs(r, fsPath) == nil) {
-			writeProxyErr(w, http.StatusNotFound, qumulo.ErrClassFSNoSuchEntry)
-			return
-		}
-		child := strings.TrimRight(fsPath, "/") + "/" + in.Name
-		p.mu.Lock()
-		_, exists := p.dirs[child]
-		p.mu.Unlock()
-		if exists || (!p.isGone(child) && p.fakeAttrs(r, child) != nil) {
-			writeProxyErr(w, http.StatusConflict, qumulo.ErrClassFSEntryExists)
-			return
-		}
-		p.mu.Lock()
-		p.seq++
-		attrs := qumulo.FileAttributes{ID: fmt.Sprintf("dir-%d", p.seq), Path: child, Name: in.Name, Type: "FS_FILE_TYPE_DIRECTORY"}
-		p.dirs[child] = attrs
-		p.ids[attrs.ID] = child
-		p.mu.Unlock()
-		writeProxyJSON(w, attrs)
-	case isOwn && r.Method == http.MethodGet && suffix == "info/attributes":
-		writeProxyJSON(w, own)
-	case isGone:
-		writeProxyErr(w, http.StatusNotFound, qumulo.ErrClassFSNoSuchEntry)
-	case r.Method == http.MethodGet && suffix == "info/attributes":
-		rec := p.forward(r)
-		if rec.Code == http.StatusOK {
-			var attrs qumulo.FileAttributes
-			if json.Unmarshal(rec.Body.Bytes(), &attrs) == nil && attrs.ID != "" {
-				p.mu.Lock()
-				p.ids[attrs.ID] = fsPath
-				p.mu.Unlock()
-			}
-		}
-		p.copy(w, rec, false)
-	default:
-		p.copy(w, p.forward(r), false)
-	}
-}
-
-func (p *fsProxy) serveIDRef(w http.ResponseWriter, r *http.Request, id, suffix string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	fsPath, known := p.ids[id]
-	_, isOwn := p.dirs[fsPath]
-	if !known || p.gone[fsPath] || (!isOwn && strings.HasPrefix(id, "dir-")) {
-		writeProxyErr(w, http.StatusNotFound, qumulo.ErrClassFSNoSuchEntry)
+	id := strings.TrimPrefix(r.URL.Path, "/v1/files/")
+	fsPath := p.ids[id]
+	if r.Method == http.MethodDelete && p.nonEmpty[fsPath] {
+		p.refusedDelete = append(p.refusedDelete, id)
+		writeProxyErr(w, http.StatusConflict, qumulo.ErrClassFSDirNotEmpty)
 		return
 	}
-	switch {
-	case r.Method == http.MethodGet && suffix == "info/attributes":
-		writeProxyJSON(w, qumulo.FileAttributes{ID: id, Path: fsPath, Type: "FS_FILE_TYPE_DIRECTORY"})
-	case r.Method == http.MethodDelete && suffix == "":
-		hasChild := false
-		for other := range p.dirs {
-			if strings.HasPrefix(other, fsPath+"/") {
-				hasChild = true
+	rec := p.forward(r)
+	if rec.Code == http.StatusOK {
+		if r.Method == http.MethodDelete {
+			if strings.HasPrefix(fsPath, intentDir+"/registered-") {
+				p.registrationDeletes++
+			} else {
+				p.fileDeletes = append(p.fileDeletes, id)
+			}
+			p.gone[fsPath] = true
+			delete(p.ids, id)
+			delete(p.dirs, fsPath)
+		} else {
+			var a qumulo.FileAttributes
+			if json.Unmarshal(rec.Body.Bytes(), &a) == nil && a.ID != "" && a.Path != "" {
+				p.ids[a.ID] = a.Path
+				p.dirs[a.Path] = a
+				delete(p.gone, a.Path)
 			}
 		}
-		if p.nonEmpty[fsPath] || hasChild {
-			p.refusedDelete = append(p.refusedDelete, id)
-			writeProxyErr(w, http.StatusConflict, qumulo.ErrClassFSDirNotEmpty)
-			return
-		}
-		p.fileDeletes = append(p.fileDeletes, id)
-		if isOwn {
-			delete(p.dirs, fsPath)
-			delete(p.ids, id)
-		} else {
-			p.gone[fsPath] = true
-		}
-		w.WriteHeader(http.StatusOK)
-	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
-}
-
-// fakeAttrs reads a path from the fake, reusing the caller's credentials.
-func (p *fsProxy) fakeAttrs(orig *http.Request, fsPath string) *qumulo.FileAttributes {
-	ref := strings.ReplaceAll(url.PathEscape(fsPath), "/", "%2F")
-	req := httptest.NewRequest(http.MethodGet, "/v1/files/"+ref+"/info/attributes", nil)
-	req.Header.Set("Authorization", orig.Header.Get("Authorization"))
-	rec := p.forward(req)
-	if rec.Code != http.StatusOK {
-		return nil
-	}
-	var attrs qumulo.FileAttributes
-	if json.Unmarshal(rec.Body.Bytes(), &attrs) != nil {
-		return nil
-	}
-	return &attrs
+	p.copy(w, rec, false)
 }
 
 func (p *fsProxy) isGone(fsPath string) bool {
@@ -421,12 +301,16 @@ func TestCreate_RollbackKeepsNonEmptyRootAndRestartReadoptsIt(t *testing.T) {
 		t.Fatalf("durable intent must survive a partial rollback, got %v", left)
 	}
 
+	if p.registrationDeletes != 1 {
+		t.Fatal("rollback must remove exactly the registration receipt")
+	}
+	originalID := fq.Files[root]
 	resp, err := proxyDriver(t, p, fq, optIn).DriverCreateBucket(ctx, createReq(name, params))
 	if err != nil {
 		t.Fatalf("restarted driver must re-adopt the root this create made: %v", err)
 	}
 	id, _ := naming.ParseBucketID(resp.BucketId)
-	if id.RootFileID != "fid-"+name || !strings.HasPrefix(markerOf(fq, name), "qumulo-cosi-v1:"+name+":") {
+	if originalID == "" || id.RootFileID != originalID || !strings.HasPrefix(markerOf(fq, name), "qumulo-cosi-v1:"+name+":") {
 		t.Fatalf("re-adopted create incomplete: id=%+v marker=%q", id, markerOf(fq, name))
 	}
 	if left := p.intentEntries(); len(left) != 0 {
@@ -469,9 +353,10 @@ func TestCreate_InterruptedBeforeMarkerRecoversAfterRestart(t *testing.T) {
 			if p.isGone(root) {
 				t.Fatal("root of a still-registered bucket was removed")
 			}
-			if len(p.intentEntries()) != 1 {
-				t.Fatalf("want one durable intent, got %v", p.intentEntries())
+			if len(p.intentEntries()) != 2 {
+				t.Fatalf("want root and registration receipts, got %v", p.intentEntries())
 			}
+			originalID := fq.Files[root]
 			p.failBucketDelete.Store(false)
 			_, _, bucketDeletesBefore := p.counts()
 
@@ -500,7 +385,7 @@ func TestCreate_InterruptedBeforeMarkerRecoversAfterRestart(t *testing.T) {
 				t.Fatalf("restarted driver must finish its own interrupted create: %v", err)
 			}
 			id, _ := naming.ParseBucketID(resp.BucketId)
-			if !id.Managed || id.RootFileID != "fid-"+name || !strings.HasPrefix(markerOf(fq, name), "qumulo-cosi-v1:"+name+":") {
+			if !id.Managed || originalID == "" || id.RootFileID != originalID || !strings.HasPrefix(markerOf(fq, name), "qumulo-cosi-v1:"+name+":") {
 				t.Fatalf("recovered create incomplete: id=%+v marker=%q", id, markerOf(fq, name))
 			}
 			if left := p.intentEntries(); len(left) != 0 {

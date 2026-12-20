@@ -39,6 +39,7 @@ type Credentials struct {
 	Token    string
 	Username string
 	Password string
+	GrantKey string `json:"-"` // optional, independent COSI replay encryption material
 }
 
 func (c Credentials) HasToken() bool { return strings.TrimSpace(c.Token) != "" }
@@ -62,6 +63,9 @@ type DialConfig struct {
 	UserAgent   string
 	Timeout     time.Duration
 	Logger      *slog.Logger
+	// PolicyIfMatchVerified means the operator tested stale-write rejection
+	// on this Core build. An ETag alone does not establish enforcement.
+	PolicyIfMatchVerified bool
 	// AllowUnconditionalPolicyWrites permits bucket-policy mutations when Core
 	// supplies no ETag or ignores If-Match. It is safe only when this process
 	// is the single coordinated writer of driver-managed bucket policies (one
@@ -85,6 +89,7 @@ type Connection struct {
 	s3settings  *S3Settings
 
 	// allowUnconditionalPolicyWrites mirrors DialConfig; see there.
+	policyIfMatchVerified          bool
 	allowUnconditionalPolicyWrites bool
 	// policyValidatorsIneffective is set once Core is observed accepting a
 	// conditional policy write without changing the ETag, i.e. If-Match cannot
@@ -191,6 +196,7 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 		ua:                             ua,
 		log:                            log,
 		timeout:                        timeout,
+		policyIfMatchVerified:          cfg.PolicyIfMatchVerified,
 		allowUnconditionalPolicyWrites: cfg.AllowUnconditionalPolicyWrites,
 	}
 	if cfg.Credentials.HasToken() {
@@ -223,6 +229,12 @@ func (c *Connection) DoJSON(ctx context.Context, method, pth string, query url.V
 			return nil, fmt.Errorf("marshal request: %w", err)
 		}
 	}
+	return c.doRequest(ctx, method, pth, query, headers, body, "application/json", out)
+}
+
+// doRequest also carries opaque encrypted file data. Only the response
+// decoder and media type differ from ordinary JSON API requests.
+func (c *Connection) doRequest(ctx context.Context, method, pth string, query url.Values, headers http.Header, body []byte, mediaType string, out any) (http.Header, error) {
 	u := *c.baseURL
 	// File refs are a single segment with slashes percent-encoded
 	// (`/v1/files/%2Fk8s-buckets%2Fname/info/attributes`). Set Path +
@@ -257,10 +269,16 @@ func (c *Connection) DoJSON(ctx context.Context, method, pth string, query url.V
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Accept", "application/json")
+		// Core's file data PUT consumes octets but returns JSON. Only
+		// a data GET returns the raw contents of the file.
+		accept := "application/json"
+		if method == http.MethodGet {
+			accept = mediaType
+		}
+		req.Header.Set("Accept", accept)
 		req.Header.Set("User-Agent", c.ua)
-		if in != nil {
-			req.Header.Set(headerContentType, "application/json")
+		if body != nil {
+			req.Header.Set(headerContentType, mediaType)
 		}
 		for k, vs := range headers {
 			for _, v := range vs {
@@ -306,7 +324,9 @@ func (c *Connection) DoJSON(ctx context.Context, method, pth string, query url.V
 		case resp.StatusCode >= 400:
 			return resp.Header, parseAPIError(resp.StatusCode, respBody)
 		default:
-			if out != nil && len(respBody) > 0 {
+			if raw, ok := out.(*[]byte); ok && accept == "application/octet-stream" {
+				*raw = respBody
+			} else if out != nil && len(respBody) > 0 {
 				if err := json.Unmarshal(respBody, out); err != nil {
 					return resp.Header, fmt.Errorf("decode response from %s: %w", pth, err)
 				}
@@ -515,6 +535,7 @@ func CacheKey(endpoint, restPort string, creds Credentials, caBundle []byte, ins
 		creds.Token,
 		creds.Username,
 		creds.Password,
+		creds.GrantKey,
 		hex.EncodeToString(caSum[:]),
 		insecure,
 	}, "\x00")))

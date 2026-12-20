@@ -97,6 +97,9 @@ func main() {
 	if cfg.InsecureSkipTLS {
 		log.Warn("TLS verification of the Qumulo endpoint is disabled for every RPC", "env", config.EnvInsecureTLS)
 	}
+	if !cfg.AllowUnconditionalPolicyWrites && !cfg.PolicyIfMatchVerified {
+		log.Warn("managed creates and policy changes disabled until policy If-Match is qualified or exclusive ownership configured", "env", config.EnvPolicyIfMatchVerified)
+	}
 	if cfg.AllowUnconditionalPolicyWrites {
 		log.Warn("unconditional bucket-policy writes are allowed; run exactly one driver replica and no external policy editors", "env", config.EnvAllowUnconditionalPolicyWrites)
 	}

@@ -117,6 +117,7 @@ func newPolicyTestConnection(t *testing.T, ps *policyServer, allowUnconditional 
 func dialPolicyTestConnection(t *testing.T, url string, allowUnconditional bool) *Connection {
 	t.Helper()
 	conn, err := NewConnection(DialConfig{
+		PolicyIfMatchVerified:          true, // This fixture enforces stale If-Match conflicts.
 		Endpoint:                       url,
 		Credentials:                    Credentials{Token: "test-token"},
 		AllowUnconditionalPolicyWrites: allowUnconditional,
@@ -293,7 +294,7 @@ func TestMutateBucketPolicyEnvelopes(t *testing.T) {
 }
 
 func TestMutateBucketPolicyMalformedFailsClosed(t *testing.T) {
-	for _, doc := range []string{`{"statement":[]}`, `{"Statement":"x"}`, `[1]`, `{"policy":{},"Version":"x"}`} {
+	for _, doc := range []string{`{"statement":[]}`, `{"Statement":[{"Effect":"Deny","Effect":"Allow"}]}`, `{"Id":"one","Id":"two","Statement":[]}`, `{"Statement":"x"}`, `[1]`, `{"policy":{},"Version":"x"}`} {
 		ps := &policyServer{doc: []byte(doc), etag: 1, validators: "enforced"}
 		conn := newPolicyTestConnection(t, ps, true)
 		err := conn.MutateBucketPolicy(context.Background(), "bkt", upsertSID(driverSIDA, "1"))
@@ -378,8 +379,8 @@ func TestMutateBucketPolicyETagMatrix(t *testing.T) {
 	t.Run("ignored validators are detected and later writes refused", func(t *testing.T) {
 		ps := &policyServer{doc: []byte(`{"Statement":[]}`), etag: 1, validators: "ignored"}
 		conn := newPolicyTestConnection(t, ps, false)
-		if err := conn.MutateBucketPolicy(ctx, "bkt", upsertSID(driverSIDA, "1")); err != nil {
-			t.Fatal(err)
+		if err := conn.MutateBucketPolicy(ctx, "bkt", upsertSID(driverSIDA, "1")); !errors.Is(err, ErrConditionalWriteUnavailable) {
+			t.Fatalf("first unverified write reported success: %v", err)
 		}
 		if !conn.policyValidatorsKnownIneffective() {
 			t.Fatal("unchanged ETag after a successful write was not detected")
@@ -507,9 +508,8 @@ func TestMutateBucketPolicyConcurrentConnections(t *testing.T) {
 	}
 }
 
-// ResourceSpecified rejections strip Resource only from driver statements;
-// an operator statement carrying Resource makes the write fail closed.
-func TestPutBucketPolicyResourceSpecifiedOnlyTouchesDriverStatements(t *testing.T) {
+// A SID alone cannot authorize removal of a Resource restriction.
+func TestPutBucketPolicyResourceSpecifiedPreservesAllRestrictions(t *testing.T) {
 	var bodies [][]byte
 	conn := newProtocolTestConnection(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -520,14 +520,15 @@ func TestPutBucketPolicyResourceSpecifiedOnlyTouchesDriverStatements(t *testing.
 		}
 		w.WriteHeader(http.StatusOK)
 	})
+	conn.policyIfMatchVerified = true
 	driverOnly := &Policy{Version: "2012-10-17", Statement: []PolicyStatement{
 		{Sid: driverSIDA, Effect: "Allow", Principal: QumuloPrincipal("1"), Action: []string{"s3:GetObject"}, Resource: "arn:aws:s3:::bkt/*"},
 		{Sid: "operator", Effect: "Allow", Principal: QumuloPrincipal("2"), Action: []string{"s3:GetObject"}},
 	}}
-	if err := conn.PutBucketPolicy(context.Background(), "bkt", driverOnly, `"1"`); err != nil {
+	if err := conn.PutBucketPolicy(context.Background(), "bkt", driverOnly, `"1"`); !errors.Is(err, ErrPolicyMalformed) {
 		t.Fatal(err)
 	}
-	if len(bodies) != 2 || strings.Contains(string(bodies[1]), "Resource") || !strings.Contains(string(bodies[1]), `"operator"`) {
+	if len(bodies) != 1 || !strings.Contains(string(bodies[0]), "Resource") || !strings.Contains(string(bodies[0]), `"operator"`) || driverOnly.Statement[0].Resource == nil {
 		t.Fatalf("bodies=%s", bytes.Join(bodies, []byte("\n")))
 	}
 	bodies = nil
@@ -554,5 +555,51 @@ func TestIsDriverPolicySID(t *testing.T) {
 		if got := IsDriverPolicySID(sid); got != want {
 			t.Fatalf("IsDriverPolicySID(%q)=%v", sid, got)
 		}
+	}
+}
+
+func TestMutateBucketPolicyVerifiesCompleteProposal(t *testing.T) {
+	for _, change := range []string{"drop-unrelated-deny", "condition", "effect", "sid", "metadata", "ownership", "envelope"} {
+		t.Run(change, func(t *testing.T) {
+			ps := &policyServer{doc: []byte(operatorDoc), etag: 1, validators: "enforced", envelope: "object"}
+			ps.onPut = func(ps *policyServer) {
+				doc := decodeStored(t, ps.doc)
+				statements := doc["Statement"].([]any)
+				audit := statements[0].(map[string]any)
+				switch change {
+				case "drop-unrelated-deny":
+					doc["Statement"] = append(statements[:1], statements[2:]...)
+				case "condition":
+					delete(audit, "Condition")
+				case "effect":
+					statements[1].(map[string]any)["Effect"] = "Allow"
+				case "sid":
+					audit["Sid"] = "other"
+				case "metadata":
+					delete(doc, "Comment")
+				case "ownership":
+					delete(doc, "Id")
+				case "envelope":
+					ps.envelope = ""
+				}
+				ps.doc, _ = json.Marshal(doc)
+			}
+			conn := newPolicyTestConnection(t, ps, false)
+			err := conn.MutateBucketPolicy(context.Background(), "bkt", upsertSID(driverSIDA, "1"))
+			if !errors.Is(err, ErrPolicyMalformed) || ps.puts != 1 || !strings.Contains(string(ps.doc), driverSIDA) {
+				t.Fatalf("lossy read-back accepted or retried: err=%v puts=%d", err, ps.puts)
+			}
+		})
+	}
+}
+
+func TestMutateBucketPolicyUnverifiedChangingETagFailsBeforeWrite(t *testing.T) {
+	ps := &policyServer{doc: []byte(operatorDoc), etag: 1, validators: "ignored"}
+	ps.onPut = func(ps *policyServer) { ps.etag++ }
+	conn := newPolicyTestConnection(t, ps, false)
+	conn.policyIfMatchVerified = false
+	err := conn.MutateBucketPolicy(context.Background(), "bkt", upsertSID(driverSIDA, "1"))
+	if !errors.Is(err, ErrConditionalWriteUnavailable) || ps.puts != 0 {
+		t.Fatalf("unqualified conditional write: %v, puts=%d", err, ps.puts)
 	}
 }

@@ -38,7 +38,13 @@ a publicly trusted certificate. The lab-only escape hatch is
 (driver level only — a BucketClass `insecureSkipTLSVerify` that differs
 from it is rejected); never use it outside a disposable lab.
 
-COSI driver opt-ins (all default off/unset): `qumulo.allowUnconditionalPolicyWrites`
+Before enabling managed COSI creation or Grant,
+[qualify policy writes](../../../docs/install.md#qualify-policy-writes).
+Set `qumulo.policyIfMatchVerified=true` only after checking stale-write
+rejection on the target Core build. Otherwise use the exclusive writer
+option only if no other writer can intervene. Both default to false.
+
+Other COSI driver options include `qumulo.allowUnconditionalPolicyWrites`
 (policy writes without an ETag; render fails unless `replicaCount=1`),
 `qumulo.allowTokenPasswordOverlap` (transition-only tolerance for a
 token+password Secret — both drivers reject that combination by default),

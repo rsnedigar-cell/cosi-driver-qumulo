@@ -44,6 +44,7 @@ func writeFakeCA(t *testing.T, fq *fakequmulo.Server) string {
 func testDriverConfig(t *testing.T, fq *fakequmulo.Server) config.Driver {
 	t.Helper()
 	return config.Driver{
+		PolicyIfMatchVerified: true, // This fixture enforces stale If-Match conflicts.
 		Name:                  naming.DriverName,
 		DefaultEndpoint:       fq.URL,
 		DefaultRESTPort:       "",
@@ -273,7 +274,7 @@ func TestGrantRevoke_SecretKeysAndIdempotentRevoke(t *testing.T) {
 	if _, err := naming.ParseAccountID(g1.AccountId); err != nil {
 		t.Fatal(err)
 	}
-	// retry grant rotates keys and still returns a secret
+	// a retried grant returns the original secret
 	g2, err := d.DriverGrantBucketAccess(ctx, &cosi.DriverGrantBucketAccessRequest{
 		BucketId:           created.BucketId,
 		Name:               "photos-access",
@@ -284,7 +285,7 @@ func TestGrantRevoke_SecretKeysAndIdempotentRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	if g2.Credentials[naming.S3ProtocolKey].Secrets[naming.SecretAccessSecretKey] == "" {
-		t.Fatal("rotated grant missing secret")
+		t.Fatal("replayed grant missing secret")
 	}
 
 	// policy has a statement, no Resource, and an auth_id principal (7.9.2.2)

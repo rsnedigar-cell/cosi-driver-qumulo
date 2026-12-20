@@ -43,7 +43,8 @@ func TestDriverCreateIntentSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.Driver{
-		Name: naming.DriverName, DefaultEndpoint: proxy.URL, DefaultS3Port: "9000",
+		PolicyIfMatchVerified: true, // This fixture enforces stale If-Match conflicts.
+		Name:                  naming.DriverName, DefaultEndpoint: proxy.URL, DefaultS3Port: "9000",
 		DefaultRegion: "us-east-1", DefaultBasePath: "/k8s-buckets", VersionFloor: "7.2.0",
 		DriverNamespace: "qumulo-cosi", CAFile: caPath, CredentialsSecretName: "creds",
 	}

@@ -36,6 +36,8 @@ const (
 	// it; class parameters may only repeat the same reference.
 	EnvCredentialsSecretName      = "QUMULO_CREDENTIALS_SECRET_NAME"
 	EnvCredentialsSecretNamespace = "QUMULO_CREDENTIALS_SECRET_NAMESPACE"
+	// EnvPolicyIfMatchVerified records operator qualification of the exact Core build.
+	EnvPolicyIfMatchVerified = "QUMULO_POLICY_IF_MATCH_VERIFIED"
 	// EnvAllowUnconditionalPolicyWrites opts in to bucket-policy writes
 	// without a usable ETag. Only for a single coordinated writer.
 	EnvAllowUnconditionalPolicyWrites = "QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES"
@@ -65,6 +67,7 @@ var (
 // reads an unparsable value as false; LoadFromEnv rejects it, so a typo in
 // an opt-in (or opt-out) is never silently ignored.
 var strictBoolEnvs = []string{
+	EnvPolicyIfMatchVerified,
 	EnvInsecureTLS,
 	EnvAllowUnconditionalPolicyWrites,
 	EnvAllowTokenPasswordOverlap,
@@ -103,6 +106,7 @@ type Driver struct {
 	// environment.
 	CredentialsSecretName      string
 	CredentialsSecretNamespace string
+	PolicyIfMatchVerified      bool
 	// AllowUnconditionalPolicyWrites: see EnvAllowUnconditionalPolicyWrites.
 	AllowUnconditionalPolicyWrites bool
 	// AllowTokenPasswordOverlap: see EnvAllowTokenPasswordOverlap.
@@ -166,6 +170,7 @@ func FromEnv() Driver {
 
 		CredentialsSecretName:          strings.TrimSpace(os.Getenv(EnvCredentialsSecretName)),
 		CredentialsSecretNamespace:     strings.TrimSpace(os.Getenv(EnvCredentialsSecretNamespace)),
+		PolicyIfMatchVerified:          envBool(EnvPolicyIfMatchVerified),
 		AllowUnconditionalPolicyWrites: envBool(EnvAllowUnconditionalPolicyWrites),
 		AllowTokenPasswordOverlap:      envBool(EnvAllowTokenPasswordOverlap),
 		EnableGRPCReflection:           envBool(EnvEnableGRPCReflection),
@@ -689,7 +694,11 @@ func parseCredentialMaterial(lookup credentialLookup, source string, allowOverla
 		slog.Warn("credential source contains both a token and username/password; using the token because the overlap transition switch is enabled", "source", source, "switch", EnvAllowTokenPasswordOverlap)
 		username, password = "", ""
 	}
-	c := qumulo.Credentials{Token: token, Username: username, Password: password}
+	grantKey, _, err := lookup("grant.key")
+	if err != nil {
+		return qumulo.Credentials{}, nil, material, err
+	}
+	c := qumulo.Credentials{Token: token, Username: username, Password: password, GrantKey: grantKey}
 	var caBytes []byte
 	if caPresent {
 		caBytes = []byte(ca)

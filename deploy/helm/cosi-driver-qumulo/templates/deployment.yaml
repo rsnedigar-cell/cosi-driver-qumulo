@@ -86,6 +86,8 @@ spec:
             {{- end }}
             - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
               value: {{ .Values.qumulo.insecureSkipTLSVerify | quote }}
+            - name: QUMULO_POLICY_IF_MATCH_VERIFIED
+              value: {{ .Values.qumulo.policyIfMatchVerified | quote }}
             - name: QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES
               value: {{ .Values.qumulo.allowUnconditionalPolicyWrites | quote }}
             - name: QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP

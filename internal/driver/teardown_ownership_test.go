@@ -487,7 +487,7 @@ func TestCreate_ForeignPolicyIDRejected(t *testing.T) {
 // P1 #07: replayed grants never delete the key a consumer Secret may hold.
 // The sidecar keeps the Secret from the first delivered response, so the
 // first key must survive any number of replays, and Core's two-key limit is
-// respected by retiring only undelivered replay keys.
+// respected by returning the same persisted credential on replay.
 func TestGrant_ReplayKeepsFirstDeliveredKey(t *testing.T) {
 	d, fq, params := harness(t)
 	ctx := context.Background()
@@ -663,5 +663,191 @@ func TestGrantRevokePreserveOperatorPolicyContent(t *testing.T) {
 	stmts := fq.Buckets[bid.BucketName].Policy.Statement
 	if len(stmts) != 1 || stmts[0].Sid != "operator-audit" || string(stmts[0].Condition) != string(operator.Condition) {
 		t.Fatalf("operator statement altered: %+v", stmts)
+	}
+}
+
+func TestDelete_RetainedRootSurvivesIdenticalRetryAndRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		purge, retainContext, loseMarker bool
+	}{
+		{name: "recorded-retention"},
+		{name: "context-downgrade", purge: true, retainContext: true},
+		{name: "lost-marker", purge: true, loseMarker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, fq, params := harness(t)
+			params["deleteRootDir"] = "false"
+			if tc.purge {
+				params["purgeOnDelete"] = "true"
+			}
+			ctx := context.Background()
+			resp, err := d.DriverCreateBucket(ctx, createReq("bc-retry", params))
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, _ := naming.ParseBucketID(resp.BucketId)
+			if tc.loseMarker {
+				fq.Buckets[id.BucketName].Policy.SetID("")
+			}
+			fq.Files[id.RootPath+"/important"] = "child"
+			deleteParams := map[string]string{"purgeOnDelete": "true"}
+			if tc.retainContext {
+				deleteParams = map[string]string{"deleteRootDir": "false"}
+			}
+			req := &cosi.DriverDeleteBucketRequest{BucketId: resp.BucketId, DeleteContext: deleteParams}
+			for i := 0; i < 4; i++ {
+				if i == 2 {
+					d = newTestDriver(t, fq, nil)
+				}
+				if i == 3 {
+					req.DeleteContext = map[string]string{"purgeOnDelete": "true"}
+				}
+				if _, err := d.DriverDeleteBucket(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				if len(fq.Buckets) != 0 || len(fq.TreeJobs) != 0 || fq.Files[id.RootPath] != id.RootFileID || fq.Files[id.RootPath+"/important"] != "child" {
+					t.Fatalf("delete %d did not retain the original tree", i)
+				}
+			}
+		})
+	}
+}
+
+func TestDelete_InterruptedPurgeResumesAfterRestart(t *testing.T) {
+	d, fq, params := harness(t)
+	params["purgeOnDelete"] = "true"
+	ctx := context.Background()
+	resp, err := d.DriverCreateBucket(ctx, createReq("bc-resume", params))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := naming.ParseBucketID(resp.BucketId)
+	fq.FailTreeDeleteN.Store(1)
+	req := &cosi.DriverDeleteBucketRequest{BucketId: resp.BucketId}
+	if _, err := d.DriverDeleteBucket(ctx, req); err == nil || len(fq.Buckets) != 0 {
+		t.Fatal("wanted interruption after unregister")
+	}
+	if _, err := newTestDriver(t, fq, nil).DriverDeleteBucket(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if len(fq.TreeJobs) != 1 || fq.TreeJobs[0] != id.RootFileID || fq.Files[id.RootPath] != "" {
+		t.Fatal("did not resume authorized purge by original ID")
+	}
+}
+
+// The competing owner registers the same path after both existence checks,
+// just before our POST. Even ownership of the directory is insufficient.
+func TestCreate_CompetingRegistrationBetweenLookupAndPOST(t *testing.T) {
+	fq := fakequmulo.New711()
+	t.Cleanup(fq.Close)
+	const name = "bc-competing"
+	root := naming.RootPath("/k8s-buckets", name)
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: fq.URL, Credentials: qumulo.Credentials{Token: fq.Token}, TLS: qumulo.TLSConfig{InsecureSkipVerify: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	p := &fsProxy{Server: httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/s3/buckets/" {
+			once.Do(func() {
+				no := false
+				if _, err := conn.CreateBucket(r.Context(), qumulo.CreateBucketRequest{Name: name, Path: root, CreateFSPath: &no}); err != nil {
+					t.Errorf("competing POST: %v", err)
+				}
+			})
+		}
+		fq.Config.Handler.ServeHTTP(w, r)
+	}))}
+	t.Cleanup(p.Close)
+	params := proxyParams(p, fq)
+	params["quotaLimit"] = "1048576"
+	params["versioning"] = "Enabled"
+	d := proxyDriver(t, p, fq, nil)
+	for _, drv := range []*driver.Driver{d, d, proxyDriver(t, p, fq, nil)} {
+		if _, err := drv.DriverCreateBucket(context.Background(), createReq(name, params)); status.Code(err) != codes.AlreadyExists {
+			t.Fatalf("competing bucket adopted: %v", err)
+		}
+		b := fq.Buckets[name]
+		if b == nil || b.ETag != 1 || b.Policy.HasID() || b.Versioning != "Unversioned" || len(fq.Quota) != 0 || fq.Files[root] == "" {
+			t.Fatal("competing resource changed")
+		}
+	}
+}
+
+func TestCreate_RegistrationReceiptRejectsReplacementOnSameRoot(t *testing.T) {
+	ctx := context.Background()
+	fq := fakequmulo.New711()
+	t.Cleanup(fq.Close)
+	p := newFSProxy(t, fq)
+	p.failBucketDelete.Store(true)
+	fq.FailPolicyPut = true
+	const name = "bc-registration"
+	req := createReq(name, proxyParams(p, fq))
+	if _, err := proxyDriver(t, p, fq, nil).DriverCreateBucket(ctx, req); err == nil || len(p.intentEntries()) != 2 {
+		t.Fatal("expected interrupted create with both receipts")
+	}
+	fq.FailPolicyPut = false
+	p.failBucketDelete.Store(false)
+	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: fq.URL, Credentials: qumulo.Credentials{Token: fq.Token}, TLS: qumulo.TLSConfig{InsecureSkipVerify: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := fq.Buckets[name].Path
+	original := fq.Files[root]
+	if err := conn.DeleteBucket(ctx, name, false); err != nil {
+		t.Fatal(err)
+	}
+	createFS := false
+	if _, err := conn.CreateBucket(ctx, qumulo.CreateBucketRequest{Name: name, Path: root, CreateFSPath: &createFS}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxyDriver(t, p, fq, nil).DriverCreateBucket(ctx, req); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("reused old registration receipt: %v", err)
+	}
+	if fq.Buckets[name].ETag != 1 || fq.Files[root] != original || fq.Buckets[name].Policy.HasID() {
+		t.Fatal("replacement was changed")
+	}
+}
+
+func TestCreate_UnacknowledgedPOSTDoesNotProveRegistration(t *testing.T) {
+	fq := fakequmulo.New711()
+	t.Cleanup(fq.Close)
+	p := &fsProxy{Server: httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/s3/buckets/" {
+			rec := httptest.NewRecorder()
+			fq.Config.Handler.ServeHTTP(rec, r)
+			if rec.Code != 200 {
+				t.Error("bucket POST did not commit")
+			}
+			writeProxyErr(w, 503, "internal_error")
+			return
+		}
+		fq.Config.Handler.ServeHTTP(w, r)
+	}))}
+	t.Cleanup(p.Close)
+	d := proxyDriver(t, p, fq, nil)
+	ctx := context.Background()
+	req := createReq("bc-unacknowledged", proxyParams(p, fq))
+	if _, err := d.DriverCreateBucket(ctx, req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("expected ambiguous POST: %v", err)
+	}
+	for _, drv := range []*driver.Driver{d, proxyDriver(t, p, fq, nil)} {
+		if _, err := drv.DriverCreateBucket(ctx, req); status.Code(err) != codes.AlreadyExists {
+			t.Fatalf("ambiguous POST treated as registration proof: %v", err)
+		}
+		if b := fq.Buckets["bc-unacknowledged"]; b == nil || b.ETag != 1 || b.Policy.HasID() {
+			t.Fatal("ambiguous registration changed")
+		}
+	}
+}
+
+func TestCreate_UnqualifiedPolicyWriterDoesNotAllocateRoot(t *testing.T) {
+	fq := fakequmulo.New711()
+	t.Cleanup(fq.Close)
+	fq.PolicyValidator = "ignored"
+	d := newTestDriver(t, fq, func(c *config.Driver) { c.PolicyIfMatchVerified = false })
+	if _, err := d.DriverCreateBucket(context.Background(), createReq("bc-unverified", baseParams(fq))); status.Code(err) != codes.FailedPrecondition || len(fq.Files)+len(fq.Buckets) != 0 {
+		t.Fatalf("unqualified writer mutated cluster: %v", err)
 	}
 }

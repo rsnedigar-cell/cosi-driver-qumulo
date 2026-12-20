@@ -81,6 +81,9 @@ spec:
             # stays on by default; "true" is for disposable labs only.
             - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
               value: "false"
+            # Verify stale If-Match rejection on a disposable bucket first.
+            - name: QUMULO_POLICY_IF_MATCH_VERIFIED
+              value: "false"
             # COSI opt-ins (Helm: qumulo.*). Uncomment as needed:
             # - name: QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES
             #   value: "true"  # single replica only; policy writes without ETag
