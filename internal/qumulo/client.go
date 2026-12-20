@@ -114,7 +114,7 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 	if port == "" {
 		port = defaultRESTPort
 	}
-	raw := cfg.Endpoint
+	raw := bracketBareIPv6Endpoint(strings.TrimSpace(cfg.Endpoint))
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
@@ -135,14 +135,21 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 			return nil, fmt.Errorf("qumulo endpoint must use HTTPS (HTTP is allowed only for loopback tests)")
 		}
 	}
-	if u.Port() == "" {
-		u.Host = net.JoinHostPort(u.Hostname(), port)
-	}
 	effectivePort := u.Port()
+	if effectivePort == "" {
+		effectivePort = port
+	}
 	portNumber, err := strconv.ParseUint(effectivePort, 10, 16)
 	if err != nil || portNumber == 0 {
 		return nil, fmt.Errorf("invalid Qumulo REST port %q", effectivePort)
 	}
+	// Always rebuild the authority with JoinHostPort from the bare hostname,
+	// whether or not the endpoint spelled out a port. u.Hostname() strips
+	// IPv6 brackets, and JoinHostPort restores exactly one pair of them, so
+	// bare ("2001:db8::1"), bracketed ("[2001:db8::1]") and bracketed with
+	// port ("[2001:db8::1]:8443") endpoints all canonicalize to the same
+	// bracketed host:port instead of ever producing "2001:db8::1:8000".
+	u.Host = net.JoinHostPort(u.Hostname(), effectivePort)
 	u.Path = ""
 	u.RawQuery = ""
 	u.Fragment = ""
@@ -171,11 +178,15 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 	if timeout == 0 {
 		timeout = defaultTimeout
 	}
+	// Pool aggressively for concurrent provisioning: Go's default
+	// MaxIdleConnsPerHost (2) would churn a fresh TCP+TLS connection for
+	// nearly every concurrent RPC to the single Qumulo cluster.
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -203,6 +214,38 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 		c.bearer = strings.TrimSpace(cfg.Credentials.Token)
 	}
 	return c, nil
+}
+
+// bracketBareIPv6Endpoint brackets a bare IPv6 literal in the authority of
+// an endpoint so net/url can parse it. url.Parse rejects (or misreads) an
+// unbracketed authority with more than one colon, e.g. "2001:db8::1" or
+// "https://2001:db8::1". An authority already bracketed, a hostname, an
+// IPv4 literal, and a "host:port" pair (at most one colon) pass through
+// unchanged. A bare IPv6 literal cannot carry a port — the trailing colon
+// group is part of the address — so the whole multi-colon token is the
+// host and NewConnection supplies the port afterwards. A zone separator in
+// a bare literal is written "%25" as URL host syntax requires.
+func bracketBareIPv6Endpoint(raw string) string {
+	prefix, rest := "", raw
+	if i := strings.Index(raw, "://"); i >= 0 {
+		// Keep the scheme spelling, separator included, untouched.
+		prefix, rest = raw[:i+len("://")], raw[i+len("://"):]
+	}
+	authority, suffix := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority, suffix = rest[:i], rest[i:]
+	}
+	userinfo, hostport := "", authority
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		userinfo, hostport = authority[:i+1], authority[i+1:]
+	}
+	if strings.HasPrefix(hostport, "[") || strings.Count(hostport, ":") <= 1 {
+		return raw
+	}
+	if i := strings.Index(hostport, "%"); i >= 0 && !strings.HasPrefix(hostport[i:], "%25") {
+		hostport = hostport[:i] + "%25" + hostport[i+1:]
+	}
+	return prefix + userinfo + "[" + hostport + "]" + suffix
 }
 
 func (c *Connection) EndpointHost() string { return c.baseURL.Hostname() }

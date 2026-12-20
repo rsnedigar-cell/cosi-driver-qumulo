@@ -4,8 +4,11 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // Rotating any credential or TLS input must change the cache key, or the
@@ -168,5 +171,141 @@ func TestDoJSONReplaysPOSTOnceAfterRelogin(t *testing.T) {
 	}
 	if !out.OK || resourceCalls.Load() != 2 || loginCalls.Load() != 1 {
 		t.Fatalf("reauthenticated POST: ok=%v resourceCalls=%d loginCalls=%d", out.OK, resourceCalls.Load(), loginCalls.Load())
+	}
+}
+
+// The driver talks to a single cluster from many concurrent goroutines.
+// Go's default MaxIdleConnsPerHost (2) would churn a fresh TCP+TLS
+// connection for nearly every concurrent provisioning RPC; the transport
+// must pool idle connections instead.
+func TestNewConnectionTransportPooling(t *testing.T) {
+	conn, err := NewConnection(DialConfig{
+		Endpoint:    "https://qumulo.example.com:8000",
+		Credentials: Credentials{Token: "token"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := conn.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T, want *http.Transport", conn.http.Transport)
+	}
+	if tr.MaxIdleConns != 64 {
+		t.Errorf("MaxIdleConns = %d, want 64", tr.MaxIdleConns)
+	}
+	if tr.MaxIdleConnsPerHost != 32 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 32 (Go default is 2)", tr.MaxIdleConnsPerHost)
+	}
+	if tr.IdleConnTimeout != 90*time.Second {
+		t.Errorf("IdleConnTimeout = %v, want 90s", tr.IdleConnTimeout)
+	}
+}
+
+func TestNewConnectionIPv6Endpoints(t *testing.T) {
+	cases := []struct {
+		endpoint, restPort string
+		wantBase, wantHost string
+		wantPort           string
+	}{
+		// Bare IPv6 literal; the configured/default port is supplied
+		// afterwards and the host is bracketed by JoinHostPort.
+		{"2001:db8::1", "", "https://[2001:db8::1]:8000", "2001:db8::1", "8000"},
+		{"2001:db8::1", "8443", "https://[2001:db8::1]:8443", "2001:db8::1", "8443"},
+		// Bracketed literal without a port.
+		{"[2001:db8::1]", "", "https://[2001:db8::1]:8000", "2001:db8::1", "8000"},
+		// Bracketed literal with a port; the explicit port wins over the
+		// configured RESTPort, as it always has.
+		{"[2001:db8::1]:9443", "8000", "https://[2001:db8::1]:9443", "2001:db8::1", "9443"},
+		// Scheme-qualified spellings of the same endpoints.
+		{"https://2001:db8::1", "", "https://[2001:db8::1]:8000", "2001:db8::1", "8000"},
+		{"https://[2001:db8::1]", "", "https://[2001:db8::1]:8000", "2001:db8::1", "8000"},
+		{"https://[2001:db8::1]:8000", "", "https://[2001:db8::1]:8000", "2001:db8::1", "8000"},
+		{"https://[2001:db8::1]:8443", "8000", "https://[2001:db8::1]:8443", "2001:db8::1", "8443"},
+		// Loopback literals, including the HTTP-is-loopback-only path.
+		{"::1", "", "https://[::1]:8000", "::1", "8000"},
+		{"[::1]:8000", "", "https://[::1]:8000", "::1", "8000"},
+		{"http://[::1]:8123", "", "http://[::1]:8123", "::1", "8123"},
+		{"http://::1", "8123", "http://[::1]:8123", "::1", "8123"},
+		// Non-IPv6 endpoints are untouched.
+		{"qumulo.example.com", "", "https://qumulo.example.com:8000", "qumulo.example.com", "8000"},
+		{"192.0.2.10:8443", "", "https://192.0.2.10:8443", "192.0.2.10", "8443"},
+	}
+	for _, tc := range cases {
+		conn, err := NewConnection(DialConfig{
+			Endpoint:    tc.endpoint,
+			RESTPort:    tc.restPort,
+			Credentials: Credentials{Token: "token"},
+		})
+		if err != nil {
+			t.Errorf("NewConnection(%q, restPort %q): %v", tc.endpoint, tc.restPort, err)
+			continue
+		}
+		if got := conn.BaseURL(); got != tc.wantBase {
+			t.Errorf("NewConnection(%q).BaseURL() = %q, want %q", tc.endpoint, got, tc.wantBase)
+		}
+		if got := conn.EndpointHost(); got != tc.wantHost {
+			t.Errorf("NewConnection(%q).EndpointHost() = %q, want %q", tc.endpoint, got, tc.wantHost)
+		}
+		if got := conn.RESTPort(); got != tc.wantPort {
+			t.Errorf("NewConnection(%q).RESTPort() = %q, want %q", tc.endpoint, got, tc.wantPort)
+		}
+		// The canonical URL must re-parse to the same bare hostname; the
+		// malformed unbracketed spelling "https://2001:db8::1:8000"
+		// would not (its hostname/port split lands in the wrong place).
+		u, err := url.Parse(conn.BaseURL())
+		if err != nil {
+			t.Errorf("BaseURL %q does not re-parse: %v", conn.BaseURL(), err)
+			continue
+		}
+		if u.Hostname() != tc.wantHost || u.Port() != tc.wantPort {
+			t.Errorf("BaseURL %q re-parses to host %q port %q, want %q:%q", conn.BaseURL(), u.Hostname(), u.Port(), tc.wantHost, tc.wantPort)
+		}
+		if strings.Contains(conn.BaseURL(), "://2001:") || strings.Contains(conn.BaseURL(), "://::1") {
+			t.Errorf("BaseURL %q has an unbracketed IPv6 authority", conn.BaseURL())
+		}
+	}
+}
+
+func TestNewConnectionIPv6ZoneEndpoint(t *testing.T) {
+	// A zone is written "%25" in URL host syntax and "%" in the bare host
+	// form; either way the connection must come up bracketed with the
+	// zone preserved on the hostname. (Exact BaseURL spelling of the
+	// zone separator is url.URL's business, so assert the stable parts.)
+	for _, endpoint := range []string{"[fe80::1%25eth0]:8000", "fe80::1%eth0"} {
+		conn, err := NewConnection(DialConfig{
+			Endpoint:    endpoint,
+			Credentials: Credentials{Token: "token"},
+		})
+		if err != nil {
+			t.Fatalf("NewConnection(%q): %v", endpoint, err)
+		}
+		if got := conn.EndpointHost(); !strings.HasPrefix(got, "fe80::1%") {
+			t.Errorf("NewConnection(%q).EndpointHost() = %q, want fe80::1 with zone", endpoint, got)
+		}
+		if got := conn.RESTPort(); got != "8000" {
+			t.Errorf("NewConnection(%q).RESTPort() = %q, want 8000", endpoint, got)
+		}
+		if got := conn.BaseURL(); !strings.Contains(got, "[fe80::1") || !strings.HasSuffix(got, ":8000") {
+			t.Errorf("NewConnection(%q).BaseURL() = %q, want bracketed fe80 authority on :8000", endpoint, got)
+		}
+	}
+}
+
+func TestNewConnectionRejectsIPv6EndpointShapes(t *testing.T) {
+	for _, endpoint := range []string{
+		// Plain HTTP to a non-loopback IPv6 host stays rejected after
+		// bracketing, in both spellings.
+		"http://2001:db8::1",
+		"http://[2001:db8::1]:8000",
+		// Credentials in the authority stay rejected, bare or bracketed.
+		"https://user:password@[2001:db8::1]:8000",
+		"https://user:password@2001:db8::1",
+		// Port zero is invalid however the host is spelled.
+		"https://[2001:db8::1]:0",
+		"https://[2001:db8::1]:8000/unexpected/path",
+	} {
+		if _, err := NewConnection(DialConfig{Endpoint: endpoint, Credentials: Credentials{Token: "token"}}); err == nil {
+			t.Errorf("NewConnection(%q) unexpectedly succeeded", endpoint)
+		}
 	}
 }
