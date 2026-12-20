@@ -2,12 +2,14 @@ package csidriver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -17,6 +19,15 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 )
+
+const (
+	// readyzCacheTTL bounds how often kubelet probes can reach Qumulo Core.
+	readyzCacheTTL = 5 * time.Second
+	// readinessCheckTimeout bounds one uncached readiness check.
+	readinessCheckTimeout = 5 * time.Second
+)
+
+var errReadinessShuttingDown = errors.New("shutting down")
 
 func ListenAndServe(ctx context.Context, d *Driver) error {
 	if d == nil {
@@ -66,13 +77,13 @@ func ListenAndServe(ctx context.Context, d *Driver) error {
 		}
 	}
 
+	readiness := newReadinessProbe(d.readinessCheck)
 	if d.cfg.MetricsAddress != "" {
 		metricsListener, err := net.Listen("tcp", d.cfg.MetricsAddress)
 		if err != nil {
 			return fmt.Errorf("listen for CSI metrics: %w", err)
 		}
-		metricsMux := http.NewServeMux()
-		metricsMux.Handle("/metrics", promhttp.HandlerFor(d.metrics.registry, promhttp.HandlerOpts{}))
+		metricsMux := newHTTPMux(d, readiness)
 		metricsServer := &http.Server{Handler: metricsMux, ReadHeaderTimeout: 5 * time.Second}
 		defer metricsServer.Close()
 		go func() {
@@ -90,12 +101,150 @@ func ListenAndServe(ctx context.Context, d *Driver) error {
 	}()
 	select {
 	case <-ctx.Done():
+		readiness.shutdown()
 		server.GracefulStop()
 		return nil
 	case err := <-serveErr:
+		readiness.shutdown()
 		server.Stop()
 		return err
 	}
+}
+
+// readinessProbe serves /readyz. It caches the result of the configured
+// health check for readyzCacheTTL so frequent kubelet probes do not reach
+// Qumulo Core every time, and reports not-ready immediately once shutdown
+// begins.
+type readinessProbe struct {
+	mu           sync.Mutex
+	checkMu      sync.Mutex
+	check        func(context.Context) error
+	ttl          time.Duration
+	now          func() time.Time
+	checked      bool
+	checkedAt    time.Time
+	checkErr     error
+	shuttingDown bool
+}
+
+func newReadinessProbe(check func(context.Context) error) *readinessProbe {
+	return &readinessProbe{check: check, ttl: readyzCacheTTL, now: time.Now}
+}
+
+// shutdown makes every subsequent readiness answer 503.
+func (p *readinessProbe) shutdown() {
+	p.mu.Lock()
+	p.shuttingDown = true
+	p.mu.Unlock()
+}
+
+func (p *readinessProbe) ready(ctx context.Context) error {
+	p.mu.Lock()
+	if p.shuttingDown {
+		p.mu.Unlock()
+		return errReadinessShuttingDown
+	}
+	if p.check == nil {
+		p.mu.Unlock()
+		return nil
+	}
+	now := p.now()
+	if p.checked && p.ttl > 0 && now.Sub(p.checkedAt) < p.ttl {
+		err := p.checkErr
+		p.mu.Unlock()
+		return err
+	}
+	p.mu.Unlock()
+
+	// Serialize uncached checks so concurrent probes perform at most one.
+	p.checkMu.Lock()
+	defer p.checkMu.Unlock()
+
+	p.mu.Lock()
+	if p.shuttingDown {
+		p.mu.Unlock()
+		return errReadinessShuttingDown
+	}
+	now = p.now()
+	if p.checked && p.ttl > 0 && now.Sub(p.checkedAt) < p.ttl {
+		err := p.checkErr
+		p.mu.Unlock()
+		return err
+	}
+	check := p.check
+	p.mu.Unlock()
+
+	checkCtx, cancel := context.WithTimeout(ctx, readinessCheckTimeout)
+	defer cancel()
+	err := check(checkCtx)
+
+	p.mu.Lock()
+	if !p.shuttingDown {
+		p.checked, p.checkedAt, p.checkErr = true, p.now(), err
+	}
+	shuttingDown := p.shuttingDown
+	p.mu.Unlock()
+	if shuttingDown {
+		return errReadinessShuttingDown
+	}
+	return err
+}
+
+func (p *readinessProbe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if err := p.ready(r.Context()); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprintln(w, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintln(w, "ok")
+}
+
+func healthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintln(w, "ok")
+}
+
+func newHTTPMux(d *Driver, readiness *readinessProbe) *http.ServeMux {
+	if readiness == nil {
+		readiness = newReadinessProbe(nil)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(d.metrics.registry, promhttp.HandlerOpts{}))
+	mux.HandleFunc("/healthz", healthz)
+	mux.Handle("/readyz", readiness)
+	return mux
+}
+
+// readinessCheck is the default /readyz check. It validates the process-level
+// configuration and, on controllers, proves Core is reachable with a version
+// query. readinessProbe caches the result so probes do not flood Core.
+func (d *Driver) readinessCheck(ctx context.Context) error {
+	if strings.TrimSpace(d.cfg.Name) == "" {
+		return errors.New("CSI driver name is not configured")
+	}
+	if strings.TrimSpace(d.cfg.Address) == "" {
+		return errors.New("CSI endpoint is not configured")
+	}
+	if d.nodeEnabled() && strings.TrimSpace(d.cfg.NodeID) == "" {
+		return errors.New("node ID is not configured")
+	}
+	if !d.controllerEnabled() || d.connector == nil {
+		return nil
+	}
+	backend, err := d.connector.Connect(ctx, d.cfg.Endpoint, d.cfg.RESTPort, nil)
+	if err != nil {
+		return err
+	}
+	_, err = backend.EnsureVersion(ctx, d.cfg.VersionFloor)
+	return err
 }
 
 func newGRPCServer(d *Driver) *grpc.Server {

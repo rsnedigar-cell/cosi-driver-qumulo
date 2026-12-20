@@ -113,8 +113,9 @@ func TestSnapshotCapabilitiesAreGatedConsistently(t *testing.T) {
 			if hasControllerCapability(resp, csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT) != enabled {
 				t.Fatalf("CREATE_DELETE_SNAPSHOT advertised=%v with snapshots enabled=%v", !enabled, enabled)
 			}
-			// source_volume_id cannot be reconstructed from Core state, so
-			// ListSnapshots is never advertised (or served).
+			// LIST_SNAPSHOTS stays unadvertised: an unfiltered listing cannot
+			// reconstruct source_volume_id from Core state, so the capability
+			// is not claimed even though the RPC is served best-effort.
 			if hasControllerCapability(resp, csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS) {
 				t.Fatal("LIST_SNAPSHOTS advertised")
 			}
@@ -834,17 +835,177 @@ func TestPlainCreateRejectsUnfinishedRestoreClaim(t *testing.T) {
 
 // --- ListSnapshots ---
 
-// The CSI Snapshot message requires source_volume_id, which cannot be
-// reconstructed from Core state for an unfiltered listing. LIST_SNAPSHOTS is
-// therefore not advertised and the RPC is not served.
-func TestListSnapshotsIsNotServed(t *testing.T) {
-	d, _, _ := snapshotTestDriver(t)
+func listSnapshotsFixture(t *testing.T) (*Driver, *fakeBackend, Config, string, string, string) {
+	t.Helper()
+	d, backend, cfg := snapshotTestDriver(t)
 	volID := createTestVolume(t, d)
-	createTestSnapshot(t, d, "snap-1", volID)
-	for _, req := range []*csi.ListSnapshotsRequest{{}, {SourceVolumeId: volID}} {
-		if _, err := d.ListSnapshots(context.Background(), req); status.Code(err) != codes.Unimplemented {
-			t.Fatalf("ListSnapshots(%v): %v", req, err)
+	s1 := createTestSnapshot(t, d, "snap-1", volID)
+	s2 := createTestSnapshot(t, d, "snap-2", volID)
+	return d, backend, cfg, volID, s1, s2
+}
+
+func TestListSnapshotsRequiresSnapshotsEnabled(t *testing.T) {
+	d, _, _, _, _, _ := listSnapshotsFixture(t)
+	d.cfg.SnapshotsEnabled = false
+	if _, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("disabled: code=%s err=%v", status.Code(err), err)
+	}
+}
+
+func TestListSnapshotsAll(t *testing.T) {
+	d, backend, _, _, s1, s2 := listSnapshotsFixture(t)
+	// Foreign, legacy-format, deleting and invalid-timestamp snapshots are
+	// never listed.
+	backend.snapshots = append(backend.snapshots,
+		fakeSnapshot(90, "file-1", "manual-backup"),
+		fakeSnapshot(91, "file-1", "csi-0123456789abcdef"),
+	)
+	deleting := fakeSnapshot(92, "file-1", snapshotNameSuffix("snap-3"))
+	deleting.InDelete = true
+	backend.snapshots = append(backend.snapshots, deleting)
+	badTime := fakeSnapshot(93, "file-1", snapshotNameSuffix("snap-4"))
+	badTime.Timestamp = "not-a-time"
+	backend.snapshots = append(backend.snapshots, badTime)
+
+	resp, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := resp.GetEntries()
+	if len(entries) != 2 || entries[0].GetSnapshot().GetSnapshotId() != s1 || entries[1].GetSnapshot().GetSnapshotId() != s2 {
+		t.Fatalf("unfiltered list: %v", entries)
+	}
+	for _, entry := range entries {
+		snap := entry.GetSnapshot()
+		if !snap.GetReadyToUse() || snap.GetCreationTime() == nil || snap.GetSizeBytes() != 0 {
+			t.Fatalf("incomplete entry: %#v", snap)
 		}
+		// source_volume_id cannot be reconstructed without a request filter.
+		if snap.GetSourceVolumeId() != "" {
+			t.Fatalf("unfiltered entry invented a source volume ID: %q", snap.GetSourceVolumeId())
+		}
+	}
+}
+
+func TestListSnapshotsFilterBySourceVolume(t *testing.T) {
+	d, _, cfg, volID, s1, s2 := listSnapshotsFixture(t)
+	resp, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SourceVolumeId: volID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := resp.GetEntries()
+	if len(entries) != 2 {
+		t.Fatalf("entries=%d, want 2", len(entries))
+	}
+	for i, want := range []string{s1, s2} {
+		snap := entries[i].GetSnapshot()
+		if snap.GetSnapshotId() != want || snap.GetSourceVolumeId() != volID {
+			t.Fatalf("entry %d: id=%q source=%q, want id=%q source=%q", i, snap.GetSnapshotId(), snap.GetSourceVolumeId(), want, volID)
+		}
+		h, err := decodeSnapshotHandle(snap.GetSnapshotId(), cfg)
+		if err != nil || h.SourceDirectory != "file-1" {
+			t.Fatalf("entry %d decoded %+v err=%v", i, h, err)
+		}
+	}
+}
+
+func TestListSnapshotsFilterBySnapshotID(t *testing.T) {
+	d, _, _, volID, _, s2 := listSnapshotsFixture(t)
+	for _, req := range []*csi.ListSnapshotsRequest{
+		{SnapshotId: s2},
+		{SnapshotId: s2, SourceVolumeId: volID},
+	} {
+		resp, err := d.ListSnapshots(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := resp.GetEntries()
+		if len(entries) != 1 {
+			t.Fatalf("%+v: entries=%d, want 1", req, len(entries))
+		}
+		snap := entries[0].GetSnapshot()
+		if snap.GetSnapshotId() != s2 || !snap.GetReadyToUse() || snap.GetCreationTime() == nil {
+			t.Fatalf("%+v: unexpected entry %#v", req, snap)
+		}
+		if snap.GetSourceVolumeId() != req.GetSourceVolumeId() {
+			t.Fatalf("%+v: source=%q", req, snap.GetSourceVolumeId())
+		}
+	}
+}
+
+func TestListSnapshotsNotFoundAndInvalidFiltersAreEmpty(t *testing.T) {
+	d, backend, cfg, _, s1, _ := listSnapshotsFixture(t)
+	missing, err := (snapshotHandle{
+		Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, SnapshotID: "999",
+		SourceDirectory: "file-1", NameSuffix: snapshotNameSuffix("missing"),
+	}).encode(cfg.HandleKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherVolume := volumeHandle{
+		Protocol: protocolNFS, Endpoint: cfg.Endpoint, RESTPort: cfg.RESTPort, Server: cfg.DataServer,
+		FSPath: "/k8s-volumes/nfs/other", DirectoryID: "file-2", ResourceID: "nfs-2",
+		ResourceName: "/k8s/other", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1", BoundDirectory: true,
+	}
+	otherID, err := otherVolume.encode(cfg.HandleKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, req := range map[string]*csi.ListSnapshotsRequest{
+		"missing snapshot":         {SnapshotId: missing},
+		"tampered snapshot":        {SnapshotId: s1[:len(s1)-2] + "zz"},
+		"malformed snapshot":       {SnapshotId: "does-not-exist"},
+		"forged source volume":     {SourceVolumeId: "qv1:forged.sig"},
+		"mismatched source volume": {SnapshotId: s1, SourceVolumeId: otherID},
+	} {
+		resp, err := d.ListSnapshots(context.Background(), req)
+		if err != nil || len(resp.GetEntries()) != 0 {
+			t.Fatalf("%s: entries=%v err=%v", name, resp.GetEntries(), err)
+		}
+	}
+	// A snapshot that disappeared after being listed is simply absent.
+	backend.snapshots = backend.snapshots[1:]
+	resp, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SnapshotId: s1})
+	if err != nil || len(resp.GetEntries()) != 0 {
+		t.Fatalf("deleted snapshot: entries=%v err=%v", resp.GetEntries(), err)
+	}
+}
+
+func TestListSnapshotsPagination(t *testing.T) {
+	d, _, _, volID, s1, s2 := listSnapshotsFixture(t)
+	s3 := createTestSnapshot(t, d, "snap-3", volID)
+
+	page1, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{MaxEntries: 1})
+	if err != nil || len(page1.GetEntries()) != 1 || page1.GetEntries()[0].GetSnapshot().GetSnapshotId() != s1 || page1.GetNextToken() == "" {
+		t.Fatalf("page 1: %v err=%v", page1, err)
+	}
+	page2, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{MaxEntries: 1, StartingToken: page1.GetNextToken()})
+	if err != nil || len(page2.GetEntries()) != 1 || page2.GetEntries()[0].GetSnapshot().GetSnapshotId() != s2 || page2.GetNextToken() == "" {
+		t.Fatalf("page 2: %v err=%v", page2, err)
+	}
+	page3, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{MaxEntries: 1, StartingToken: page2.GetNextToken()})
+	if err != nil || len(page3.GetEntries()) != 1 || page3.GetEntries()[0].GetSnapshot().GetSnapshotId() != s3 || page3.GetNextToken() != "" {
+		t.Fatalf("page 3: %v err=%v", page3, err)
+	}
+	all, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{MaxEntries: 10})
+	if err != nil || len(all.GetEntries()) != 3 || all.GetNextToken() != "" {
+		t.Fatalf("single page: %v err=%v", all, err)
+	}
+	for _, token := range []string{"bogus", "0", "-1"} {
+		if _, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{StartingToken: token}); status.Code(err) != codes.Aborted {
+			t.Fatalf("token %q: code=%s err=%v", token, status.Code(err), err)
+		}
+	}
+	if _, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{MaxEntries: -1}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("negative max entries: %v", err)
+	}
+}
+
+func TestListSnapshotsBackendFailureIsNotAnEmptyList(t *testing.T) {
+	d, backend, _, _, _, _ := listSnapshotsFixture(t)
+	backend.snapshotListErr = &qumulo.APIError{StatusCode: 503}
+	if _, err := d.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("failed listing reported as empty: code=%s err=%v", status.Code(err), err)
 	}
 }
 

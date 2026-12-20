@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -441,4 +443,135 @@ func (d *Driver) waitSnapshotGone(ctx context.Context, backend storageBackend, h
 		case <-timer.C:
 		}
 	}
+}
+
+// ListSnapshots lists driver-owned, non-deleting snapshots in ascending
+// Qumulo snapshot ID order. starting_token is the Qumulo snapshot ID of the
+// last snapshot returned by the previous page.
+//
+// A CSI volume ID is a signed handle that carries StorageClass settings Core
+// does not store alongside a snapshot, so it cannot be reconstructed from
+// Core state. source_volume_id is therefore populated only when the request
+// filters by it. Unverifiable filters yield an empty list, as the CSI
+// specification requires for ListSnapshots.
+func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
+	if !d.controllerEnabled() {
+		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
+	}
+	if !d.cfg.SnapshotsEnabled {
+		return nil, status.Error(codes.Unimplemented, "snapshots are disabled in this driver (QUMULO_CSI_SNAPSHOTS_ENABLED=false)")
+	}
+	if req.GetMaxEntries() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "max_entries must not be negative")
+	}
+	var after uint64
+	if token := req.GetStartingToken(); token != "" {
+		if !validSnapshotNumber(token) {
+			return nil, status.Error(codes.Aborted, "starting_token is invalid")
+		}
+		after, _ = strconv.ParseUint(token, 10, 64)
+	}
+	empty := &csi.ListSnapshotsResponse{}
+	var source *volumeHandle
+	if id := req.GetSourceVolumeId(); id != "" {
+		h, err := decodeVolumeHandle(id, d.cfg)
+		if err != nil {
+			return empty, nil
+		}
+		source = &h
+	}
+	var wanted *snapshotHandle
+	if id := req.GetSnapshotId(); id != "" {
+		h, err := decodeSnapshotHandle(id, d.cfg)
+		if err != nil {
+			return empty, nil
+		}
+		wanted = &h
+	}
+	if source != nil && wanted != nil && source.DirectoryID != wanted.SourceDirectory {
+		return empty, nil
+	}
+	restPort, err := configuredRESTPort(d.cfg.Endpoint, d.cfg.RESTPort)
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	backend, err := d.connector.Connect(ctx, d.cfg.Endpoint, restPort, req.GetSecrets())
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	if wanted != nil {
+		snap, err := backend.GetSnapshot(ctx, wanted.SnapshotID)
+		if err != nil {
+			if isSnapshotNotFound(err) {
+				return empty, nil
+			}
+			return nil, toGRPCError(err)
+		}
+		if checkSnapshotIdentity(snap, wanted.SnapshotID, wanted.SourceDirectory, wanted.NameSuffix) != nil || uint64(snap.ID) <= after {
+			return empty, nil
+		}
+		creationTime, err := snapshotCreationTime(snap)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		return &csi.ListSnapshotsResponse{Entries: []*csi.ListSnapshotsResponse_Entry{{Snapshot: &csi.Snapshot{
+			SnapshotId:     req.GetSnapshotId(),
+			SourceVolumeId: req.GetSourceVolumeId(),
+			CreationTime:   creationTime,
+			ReadyToUse:     true,
+		}}}}, nil
+	}
+	directoryID := ""
+	if source != nil {
+		directoryID = source.DirectoryID
+	}
+	all, err := backend.ListSnapshots(ctx, directoryID)
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	candidates := make([]qumulo.Snapshot, 0, len(all))
+	for _, snap := range all {
+		digest, owned := strings.CutPrefix(snap.NameSuffix(), qumuloSnapshotPrefix)
+		if !owned || !isLowerHex(digest, snapshotNameDigestHex) || snap.InDelete || snap.ID <= 0 || uint64(snap.ID) <= after {
+			continue
+		}
+		if directoryID != "" && snap.SourceFileID != directoryID {
+			continue
+		}
+		candidates = append(candidates, snap)
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
+	resp := &csi.ListSnapshotsResponse{}
+	limit := int(req.GetMaxEntries())
+	for i := range candidates {
+		if limit > 0 && len(resp.Entries) == limit {
+			// The next page starts after the last candidate considered.
+			resp.NextToken = strconv.FormatUint(uint64(candidates[i-1].ID), 10)
+			break
+		}
+		snap := &candidates[i]
+		creationTime, err := snapshotCreationTime(snap)
+		if err != nil {
+			d.log.Warn("omitting snapshot with an invalid timestamp from ListSnapshots", "snapshot", snap.IDString(), "err", err)
+			continue
+		}
+		id, err := snapshotHandle{
+			Endpoint:        d.cfg.Endpoint,
+			RESTPort:        restPort,
+			SnapshotID:      snap.IDString(),
+			SourceDirectory: snap.SourceFileID,
+			NameSuffix:      snap.NameSuffix(),
+		}.encode(d.cfg.HandleKey)
+		if err != nil {
+			d.log.Warn("omitting snapshot that cannot be encoded from ListSnapshots", "snapshot", snap.IDString(), "err", err)
+			continue
+		}
+		resp.Entries = append(resp.Entries, &csi.ListSnapshotsResponse_Entry{Snapshot: &csi.Snapshot{
+			SnapshotId:     id,
+			SourceVolumeId: req.GetSourceVolumeId(),
+			CreationTime:   creationTime,
+			ReadyToUse:     true,
+		}})
+	}
+	return resp, nil
 }
