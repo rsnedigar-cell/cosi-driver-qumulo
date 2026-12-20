@@ -2,6 +2,7 @@ package csidriver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -28,10 +29,13 @@ type fakeSharedBackend struct {
 	exportsByPath map[string]*qumulo.NFSExport
 	sharesByName  map[string]*qumulo.SMBShare
 	quotas        map[string]int64
+	quotaVersions map[string]int64
 	nextID        int
 	nfsCreates    int
 	smbCreates    int
 	treeDeleted   []string
+	deletedPaths  []string
+	deletedTypes  []string
 }
 
 var _ SharedExportBackend = (*fakeSharedBackend)(nil)
@@ -43,6 +47,7 @@ func newFakeSharedBackend() *fakeSharedBackend {
 		exportsByPath: map[string]*qumulo.NFSExport{},
 		sharesByName:  map[string]*qumulo.SMBShare{},
 		quotas:        map[string]int64{},
+		quotaVersions: map[string]int64{},
 	}
 }
 
@@ -211,6 +216,8 @@ func (f *fakeSharedBackend) TreeDelete(ctx context.Context, fileID string) error
 		return fakeSharedNotFound("file id " + fileID)
 	}
 	f.treeDeleted = append(f.treeDeleted, fileID)
+	f.deletedPaths = append(f.deletedPaths, node.attrs.Path)
+	f.deletedTypes = append(f.deletedTypes, node.attrs.Type)
 	root := node.attrs.Path
 	for p, n := range f.byPath {
 		if p == root || strings.HasPrefix(p, root+"/") {
@@ -227,7 +234,20 @@ func copyNFSExport(e *qumulo.NFSExport) *qumulo.NFSExport {
 		return nil
 	}
 	out := *e
-	out.Restrictions = append([]qumulo.NFSRestriction(nil), e.Restrictions...)
+	out.Restrictions = nil
+	for _, r := range e.Restrictions {
+		copied := r
+		copied.HostRestrictions = append([]string(nil), r.HostRestrictions...)
+		if r.MapToUser != nil {
+			v := *r.MapToUser
+			copied.MapToUser = &v
+		}
+		if r.MapToGroup != nil {
+			v := *r.MapToGroup
+			copied.MapToGroup = &v
+		}
+		out.Restrictions = append(out.Restrictions, copied)
+	}
 	return &out
 }
 
@@ -267,13 +287,37 @@ func (f *fakeSharedBackend) CreateNFSExport(ctx context.Context, req qumulo.NFSE
 	return copyNFSExport(export), nil
 }
 
+func (f *fakeSharedBackend) ListNFSExports(ctx context.Context) ([]qumulo.NFSExport, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]qumulo.NFSExport, 0, len(f.exportsByPath))
+	for _, e := range f.exportsByPath {
+		out = append(out, *copyNFSExport(e))
+	}
+	return out, nil
+}
+
 func copySMBShare(s *qumulo.SMBShare) *qumulo.SMBShare {
 	if s == nil {
 		return nil
 	}
 	out := *s
-	out.Permissions = append([]qumulo.SMBSharePermission(nil), s.Permissions...)
-	out.NetworkPermissions = append([]qumulo.SMBNetworkPermission(nil), s.NetworkPermissions...)
+	out.Permissions = nil
+	for _, p := range s.Permissions {
+		copied := p
+		copied.Rights = append([]qumulo.SMBRight(nil), p.Rights...)
+		out.Permissions = append(out.Permissions, copied)
+	}
+	out.NetworkPermissions = nil
+	for _, p := range s.NetworkPermissions {
+		copied := p
+		copied.AddressRanges = append([]string(nil), p.AddressRanges...)
+		copied.Rights = append([]qumulo.SMBRight(nil), p.Rights...)
+		out.NetworkPermissions = append(out.NetworkPermissions, copied)
+	}
 	return &out
 }
 
@@ -302,16 +346,35 @@ func (f *fakeSharedBackend) CreateSMBShare(ctx context.Context, req qumulo.SMBSh
 	}
 	f.nextID++
 	share := &qumulo.SMBShare{
-		ID:                 fmt.Sprintf("smb-%d", f.nextID),
-		ShareName:          req.ShareName,
-		FSPath:             req.FSPath,
-		Description:        req.Description,
-		Permissions:        append([]qumulo.SMBSharePermission(nil), req.Permissions...),
-		NetworkPermissions: append([]qumulo.SMBNetworkPermission(nil), req.NetworkPermissions...),
+		ID:                            fmt.Sprintf("smb-%d", f.nextID),
+		ShareName:                     req.ShareName,
+		TenantID:                      req.TenantID,
+		FSPath:                        req.FSPath,
+		Description:                   req.Description,
+		Permissions:                   append([]qumulo.SMBSharePermission(nil), req.Permissions...),
+		NetworkPermissions:            append([]qumulo.SMBNetworkPermission(nil), req.NetworkPermissions...),
+		AccessBasedEnumerationEnabled: req.AccessBasedEnumerationEnabled,
+		DefaultFileCreateMode:         req.DefaultFileCreateMode,
+		DefaultDirectoryCreateMode:    req.DefaultDirectoryCreateMode,
+		BytesPerSector:                req.BytesPerSector,
+		RequireEncryption:             req.RequireEncryption,
 	}
 	f.sharesByName[req.ShareName] = share
 	f.smbCreates++
 	return copySMBShare(share), nil
+}
+
+func (f *fakeSharedBackend) ListSMBShares(ctx context.Context) ([]qumulo.SMBShare, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]qumulo.SMBShare, 0, len(f.sharesByName))
+	for _, s := range f.sharesByName {
+		out = append(out, *copySMBShare(s))
+	}
+	return out, nil
 }
 
 func (f *fakeSharedBackend) GetQuota(_ context.Context, fileID string) (*qumulo.Quota, error) {
@@ -321,9 +384,12 @@ func (f *fakeSharedBackend) GetQuota(_ context.Context, fileID string) (*qumulo.
 	if !ok {
 		return nil, fakeSharedNotFound("quota for " + fileID)
 	}
-	return &qumulo.Quota{ID: fileID, Limit: limit}, nil
+	return &qumulo.Quota{ID: fileID, Limit: limit, ETag: fmt.Sprintf(`"quota-%s-%d"`, fileID, f.quotaVersions[fileID])}, nil
 }
 
+// SetQuota is a test-seeding helper (seeding quotas directly); it is not
+// part of the SharedExportBackend interface, whose monotonic growth
+// operation is EnsureQuotaAtLeast.
 func (f *fakeSharedBackend) SetQuota(_ context.Context, fileID string, limit int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -331,7 +397,26 @@ func (f *fakeSharedBackend) SetQuota(_ context.Context, fileID string, limit int
 		return fakeSharedNotFound("file id " + fileID)
 	}
 	f.quotas[fileID] = limit
+	f.quotaVersions[fileID]++
 	return nil
+}
+
+// EnsureQuotaAtLeast mirrors Connection.EnsureQuotaAtLeast semantics
+// atomically under the fake lock (the lock plays the role of the real
+// ETag compare-and-swap): the limit grows to at least the requested value
+// and never shrinks, regardless of concurrent call order.
+func (f *fakeSharedBackend) EnsureQuotaAtLeast(_ context.Context, fileID string, limit int64) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.byID[fileID]; !ok {
+		return 0, fakeSharedNotFound("file id " + fileID)
+	}
+	if current, ok := f.quotas[fileID]; ok && current >= limit {
+		return current, nil
+	}
+	f.quotas[fileID] = limit
+	f.quotaVersions[fileID]++
+	return limit, nil
 }
 
 func (f *fakeSharedBackend) DeleteQuota(_ context.Context, fileID string) error {
@@ -341,6 +426,7 @@ func (f *fakeSharedBackend) DeleteQuota(_ context.Context, fileID string) error 
 		return fakeSharedNotFound("quota for " + fileID)
 	}
 	delete(f.quotas, fileID)
+	delete(f.quotaVersions, fileID)
 	return nil
 }
 
@@ -400,6 +486,31 @@ func (f *fakeSharedBackend) treeDeletedIDs() []string {
 	return append([]string(nil), f.treeDeleted...)
 }
 
+// treeDeletedDirectoryIDs returns only tree-deletes of directories. The
+// manager also tree-deletes small internal files (pending markers,
+// deletion records); those must not pollute assertions about PV
+// subdirectory deletions.
+func (f *fakeSharedBackend) treeDeletedDirectoryIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for i, id := range f.treeDeleted {
+		if i < len(f.deletedTypes) && f.deletedTypes[i] == qumulo.FileTypeDirectory {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func sharedTestContainsID(ids []string, id string) bool {
+	for _, candidate := range ids {
+		if candidate == id {
+			return true
+		}
+	}
+	return false
+}
+
 // removePath deletes the node at p and any descendants; tests use it to
 // simulate a lost or tampered marker file.
 func (f *fakeSharedBackend) removePath(p string) {
@@ -415,10 +526,31 @@ func (f *fakeSharedBackend) removePath(p string) {
 	}
 }
 
+// vanishPathKeepQuota removes the node at p (and descendants) while
+// leaving its quota record behind, simulating a directory deleted by a
+// prior attempt that crashed before quota cleanup.
+func (f *fakeSharedBackend) vanishPathKeepQuota(p string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clean := path.Clean(p)
+	for candidate, node := range f.byPath {
+		if candidate == clean || strings.HasPrefix(candidate, clean+"/") {
+			delete(f.byPath, candidate)
+			delete(f.byID, node.attrs.ID)
+		}
+	}
+}
+
 func (f *fakeSharedBackend) seedNFSExport(exportPath, fsPath, id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.exportsByPath[exportPath] = &qumulo.NFSExport{ID: id, ExportPath: exportPath, FSPath: fsPath}
+}
+
+func (f *fakeSharedBackend) seedNFSExportFull(export *qumulo.NFSExport) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exportsByPath[export.ExportPath] = copyNFSExport(export)
 }
 
 func (f *fakeSharedBackend) seedSMBShare(shareName, fsPath, id string) {
@@ -427,7 +559,18 @@ func (f *fakeSharedBackend) seedSMBShare(shareName, fsPath, id string) {
 	f.sharesByName[shareName] = &qumulo.SMBShare{ID: id, ShareName: shareName, FSPath: fsPath}
 }
 
+func (f *fakeSharedBackend) seedSMBShareFull(share *qumulo.SMBShare) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sharesByName[share.ShareName] = copySMBShare(share)
+}
+
 func newSharedTestManager(t *testing.T, fake *fakeSharedBackend, proto protocol) *SharedSubdirManager {
+	t.Helper()
+	return newSharedTestManagerForBackend(t, fake, proto)
+}
+
+func newSharedTestManagerForBackend(t *testing.T, backend SharedExportBackend, proto protocol) *SharedSubdirManager {
 	t.Helper()
 	cfg := SharedSubdirConfig{
 		BasePath:        "/shared",
@@ -442,7 +585,7 @@ func newSharedTestManager(t *testing.T, fake *fakeSharedBackend, proto protocol)
 		cfg.SMBShareName = "shared-share"
 		cfg.SMBTrustee = qumulo.Identity{AuthID: "1001"}
 	}
-	mgr, err := NewSharedSubdirManager(fake, cfg)
+	mgr, err := NewSharedSubdirManager(backend, cfg)
 	if err != nil {
 		t.Fatalf("NewSharedSubdirManager: %v", err)
 	}
@@ -753,17 +896,17 @@ func TestSharedSubdirDeletePreservesSiblingsAndSharedExport(t *testing.T) {
 	if !fake.hasPath("/shared") {
 		t.Fatal("shared base directory was deleted")
 	}
-	deleted := fake.treeDeletedIDs()
+	deleted := fake.treeDeletedDirectoryIDs()
 	if len(deleted) != 1 || deleted[0] != victim.DirectoryID {
-		t.Fatalf("tree-deleted IDs = %v, want exactly the victim %q", deleted, victim.DirectoryID)
+		t.Fatalf("tree-deleted directory IDs = %v, want exactly the victim %q", deleted, victim.DirectoryID)
 	}
 
 	// Deleting again is an idempotent no-op (no second tree-delete).
 	if err := mgr.DeleteSubdir(ctx, victim, true); err != nil {
 		t.Fatalf("second DeleteSubdir: %v", err)
 	}
-	if got := fake.treeDeletedIDs(); len(got) != 1 {
-		t.Fatalf("tree-deleted IDs after idempotent retry = %v, want still just the victim", got)
+	if got := fake.treeDeletedDirectoryIDs(); len(got) != 1 {
+		t.Fatalf("tree-deleted directory IDs after idempotent retry = %v, want still just the victim", got)
 	}
 
 	// deleteData=false removes only the quota; the data stays.
@@ -776,8 +919,8 @@ func TestSharedSubdirDeletePreservesSiblingsAndSharedExport(t *testing.T) {
 	if _, ok := fake.quotaLimit(keepA.DirectoryID); ok {
 		t.Fatal("deleteData=false left the quota behind")
 	}
-	if got := fake.treeDeletedIDs(); len(got) != 1 {
-		t.Fatalf("tree-deletes after deleteData=false = %v, want unchanged", got)
+	if got := fake.treeDeletedDirectoryIDs(); len(got) != 1 {
+		t.Fatalf("directory tree-deletes after deleteData=false = %v, want unchanged", got)
 	}
 
 	// A forged directory ID refuses the whole deletion.
@@ -792,8 +935,8 @@ func TestSharedSubdirDeletePreservesSiblingsAndSharedExport(t *testing.T) {
 	if _, ok := fake.quotaLimit(keepB.DirectoryID); !ok {
 		t.Fatal("forged delete removed the real quota")
 	}
-	if got := fake.treeDeletedIDs(); len(got) != 1 {
-		t.Fatalf("tree-deletes after forged delete = %v, want unchanged", got)
+	if got := fake.treeDeletedDirectoryIDs(); len(got) != 1 {
+		t.Fatalf("directory tree-deletes after forged delete = %v, want unchanged", got)
 	}
 }
 
@@ -900,8 +1043,8 @@ func TestSharedSubdirUnownedDirectoryRefused(t *testing.T) {
 	if limit, _ := fake.quotaLimit(foreignAttrs.ID); limit != 7<<30 {
 		t.Fatalf("unowned quota changed: %d, want untouched %d", limit, int64(7<<30))
 	}
-	if got := fake.treeDeletedIDs(); len(got) != 0 {
-		t.Fatalf("tree-deletes against unowned directory = %v, want none", got)
+	if got := fake.treeDeletedDirectoryIDs(); len(got) != 0 {
+		t.Fatalf("directory tree-deletes against unowned directory = %v, want none", got)
 	}
 
 	// A real volume whose marker is lost becomes unowned and refuses
@@ -1090,4 +1233,719 @@ func TestSharedSubdirManagerConstructionAndAdapter(t *testing.T) {
 	if _, err := mgr.ProvisionSubdir(context.Background(), ProvisionSubdirRequest{VolumeName: "pvc-x"}); err == nil {
 		t.Fatal("ProvisionSubdir without any base path succeeded, want refusal")
 	}
+}
+
+// --- Two-phase provisioning (P0 #1) ---------------------------------------
+
+func seedSharedMarkerJSON(t *testing.T, fake *fakeSharedBackend, dirPath, name string, marker sharedSubdirMarker) {
+	t.Helper()
+	ctx := context.Background()
+	attrs, err := fake.CreateFile(ctx, dirPath, name)
+	if err != nil {
+		t.Fatalf("seed marker file %s/%s: %v", dirPath, name, err)
+	}
+	raw, err := json.Marshal(marker)
+	if err != nil {
+		t.Fatalf("marshal seeded marker: %v", err)
+	}
+	if err := fake.WriteFileData(ctx, attrs.ID, raw); err != nil {
+		t.Fatalf("write seeded marker %s/%s: %v", dirPath, name, err)
+	}
+}
+
+// TestSharedSubdirPendingMarkerNeverAdopted proves a directory carrying
+// only a pending marker (crashed or in-flight provisioner) is refused —
+// never adopted, expanded or deleted — while a legacy pre-two-phase
+// published marker (no state field) still verifies as published.
+func TestSharedSubdirPendingMarkerNeverAdoptedAndLegacyAccepted(t *testing.T) {
+	fake := newFakeSharedBackend()
+	mgr := newSharedTestManager(t, fake, protocolNFS)
+	ctx := context.Background()
+
+	shared, err := mgr.EnsureSharedExport(ctx, protocolNFS, "/shared", SharedExportOptions{})
+	if err != nil {
+		t.Fatalf("EnsureSharedExport: %v", err)
+	}
+
+	// Pending-only directory: refuses provision/expand/delete, untouched.
+	pendingAttrs, err := fake.EnsureDirectory(ctx, "/shared/pvc-pending", "")
+	if err != nil {
+		t.Fatalf("seed pending directory: %v", err)
+	}
+	seedSharedMarkerJSON(t, fake, "/shared/pvc-pending", sharedSubdirPendingMarkerName, sharedSubdirMarker{
+		Version:        sharedSubdirMarkerVersion,
+		State:          sharedMarkerStatePending,
+		OwnerToken:     "crashed-attempt-token",
+		VolumeName:     "pvc-pending",
+		SubdirName:     "pvc-pending",
+		BasePath:       "/shared",
+		FullPath:       "/shared/pvc-pending",
+		DirectoryID:    pendingAttrs.ID,
+		Protocol:       string(protocolNFS),
+		SharedExportID: shared.ID,
+		QuotaBytes:     1 << 30,
+	})
+	if _, err := mgr.ProvisionSubdir(ctx, ProvisionSubdirRequest{VolumeName: "pvc-pending", SubdirName: "pvc-pending", CapacityBytes: 1 << 30}); err == nil {
+		t.Fatal("ProvisionSubdir adopted a pending-only directory, want refusal")
+	} else if !errors.Is(err, errSharedSubdirUnowned) {
+		t.Fatalf("pending provision error = %v, want errSharedSubdirUnowned", err)
+	}
+	if _, err := mgr.ExpandSubdir(ctx, "/shared/pvc-pending", pendingAttrs.ID, 2<<30); err == nil {
+		t.Fatal("ExpandSubdir expanded a pending-only directory, want refusal")
+	}
+	pendingVol := SharedSubdirVolume{
+		Protocol: protocolNFS, VolumeName: "pvc-pending", BasePath: "/shared",
+		ExportPath: "/shared-nfs", SubdirName: "pvc-pending", FullPath: "/shared/pvc-pending",
+		DirectoryID: pendingAttrs.ID, SharedExportID: shared.ID, QuotaBytes: 1 << 30,
+	}
+	if err := mgr.DeleteSubdir(ctx, pendingVol, true); err == nil {
+		t.Fatal("DeleteSubdir deleted a pending-only directory, want refusal")
+	}
+	if !fake.hasPath("/shared/pvc-pending") {
+		t.Fatal("pending-only directory was removed")
+	}
+	if _, ok := fake.quotaLimit(pendingAttrs.ID); ok {
+		t.Fatal("pending-only directory gained a quota")
+	}
+	if sharedTestContainsID(fake.treeDeletedDirectoryIDs(), pendingAttrs.ID) {
+		t.Fatal("pending-only directory was tree-deleted")
+	}
+
+	// Legacy marker with no state field: treated as published.
+	legacyAttrs, err := fake.EnsureDirectory(ctx, "/shared/pvc-legacy", "")
+	if err != nil {
+		t.Fatalf("seed legacy directory: %v", err)
+	}
+	seedSharedMarkerJSON(t, fake, "/shared/pvc-legacy", sharedSubdirMarkerName, sharedSubdirMarker{
+		Version:        sharedSubdirMarkerVersion,
+		VolumeName:     "pvc-legacy",
+		SubdirName:     "pvc-legacy",
+		BasePath:       "/shared",
+		FullPath:       "/shared/pvc-legacy",
+		DirectoryID:    legacyAttrs.ID,
+		Protocol:       string(protocolNFS),
+		SharedExportID: shared.ID,
+		QuotaBytes:     1 << 30,
+	})
+	got, err := mgr.ExpandSubdir(ctx, "/shared/pvc-legacy", legacyAttrs.ID, 2<<30)
+	if err != nil {
+		t.Fatalf("ExpandSubdir on legacy-marked directory: %v", err)
+	}
+	if got != 2<<30 {
+		t.Fatalf("legacy expand returned %d, want %d", got, int64(2<<30))
+	}
+}
+
+// ambiguousPublishBackend commits the canonical published-marker write and
+// then reports failure, simulating a response lost after Core committed.
+type ambiguousPublishBackend struct {
+	*fakeSharedBackend
+	fired bool
+}
+
+func (b *ambiguousPublishBackend) WriteFileData(ctx context.Context, id string, data []byte) error {
+	if err := b.fakeSharedBackend.WriteFileData(ctx, id, data); err != nil {
+		return err
+	}
+	if b.fired {
+		return nil
+	}
+	attrs, err := b.fakeSharedBackend.FileAttributes(ctx, id)
+	if err == nil && attrs != nil && path.Base(attrs.Path) == sharedSubdirMarkerName {
+		b.fired = true
+		return fmt.Errorf("ambiguous publish: write committed but response lost (injected)")
+	}
+	return nil
+}
+
+// TestSharedSubdirAmbiguousPublishNeverTreeDeletesLivePV is the P0 #1
+// regression test: publication commits but its response is lost, the
+// original provisioner errors and would historically tree-delete the
+// directory as "unclaimed", while a concurrent retry adopts it and a
+// workload writes live data. The rollback must observe the published
+// marker and abort — the live directory (and its data) survives.
+func TestSharedSubdirAmbiguousPublishNeverTreeDeletesLivePV(t *testing.T) {
+	fake := newFakeSharedBackend()
+	backend := &ambiguousPublishBackend{fakeSharedBackend: fake}
+	mgr := newSharedTestManagerForBackend(t, backend, protocolNFS)
+	ctx := context.Background()
+
+	req := ProvisionSubdirRequest{VolumeName: "pvc-ambig", CapacityBytes: 1 << 30}
+	if _, err := mgr.ProvisionSubdir(ctx, req); err == nil {
+		t.Fatal("first ProvisionSubdir succeeded, want the injected ambiguous-publish error")
+	}
+	if !backend.fired {
+		t.Fatal("ambiguous publish hook never fired; test setup is broken")
+	}
+	dirID := fake.idAtPath(path.Join("/shared", volumeResourceName("pvc-ambig")))
+	if dirID == "" {
+		t.Fatal("directory vanished after ambiguous publish; rollback tree-deleted a published PV")
+	}
+	if sharedTestContainsID(fake.treeDeletedDirectoryIDs(), dirID) {
+		t.Fatalf("rollback tree-deleted %q despite its publication having landed", dirID)
+	}
+
+	// Concurrent retry adopts the published directory (same identity).
+	vol := mustProvisionShared(t, mgr, req)
+	if vol.DirectoryID != dirID {
+		t.Fatalf("retry adopted directory %q, want the originally published %q", vol.DirectoryID, dirID)
+	}
+
+	// Workload writes live data into the adopted PV.
+	dataAttrs, err := fake.CreateFile(ctx, vol.FullPath, "data.txt")
+	if err != nil {
+		t.Fatalf("create workload data file: %v", err)
+	}
+	if err := fake.WriteFileData(ctx, dataAttrs.ID, []byte("live pv data")); err != nil {
+		t.Fatalf("write workload data: %v", err)
+	}
+
+	// Live PV data is never tree-deleted: directory and file intact, and
+	// the directory ID appears in no directory tree-delete.
+	if !fake.hasPath(vol.FullPath) {
+		t.Fatal("live PV directory was tree-deleted after ambiguous publish")
+	}
+	if !fake.hasPath(path.Join(vol.FullPath, "data.txt")) {
+		t.Fatal("live PV data file was tree-deleted after ambiguous publish")
+	}
+	if sharedTestContainsID(fake.treeDeletedDirectoryIDs(), dirID) {
+		t.Fatal("live PV directory ID was tree-deleted after ambiguous publish")
+	}
+	if limit, ok := fake.quotaLimit(dirID); !ok || limit != 1<<30 {
+		t.Fatalf("adopted PV quota = %d (present=%t), want %d", limit, ok, int64(1<<30))
+	}
+}
+
+// failingCanonicalCreateBackend fails creation of the canonical published
+// marker without committing anything: publication genuinely did not land.
+type failingCanonicalCreateBackend struct {
+	*fakeSharedBackend
+	dirID   string
+	dirPath string
+}
+
+func (b *failingCanonicalCreateBackend) CreateDirectory(ctx context.Context, parent, name string) (*qumulo.FileAttributes, error) {
+	attrs, err := b.fakeSharedBackend.CreateDirectory(ctx, parent, name)
+	if err == nil && attrs != nil {
+		b.dirID = attrs.ID
+		b.dirPath = path.Join(parent, name)
+	}
+	return attrs, err
+}
+
+func (b *failingCanonicalCreateBackend) CreateFile(ctx context.Context, parent, name string) (*qumulo.FileAttributes, error) {
+	if name == sharedSubdirMarkerName {
+		return nil, fmt.Errorf("canonical marker create failed before commit (injected)")
+	}
+	return b.fakeSharedBackend.CreateFile(ctx, parent, name)
+}
+
+// TestSharedSubdirRollbackDeletesTrulyUnpublishedDirectory proves the
+// rollback still cleans up when publication genuinely never landed: the
+// unpublished directory is tree-deleted by ID and a fresh retry succeeds.
+func TestSharedSubdirRollbackDeletesTrulyUnpublishedDirectory(t *testing.T) {
+	fake := newFakeSharedBackend()
+	backend := &failingCanonicalCreateBackend{fakeSharedBackend: fake}
+	mgr := newSharedTestManagerForBackend(t, backend, protocolNFS)
+	ctx := context.Background()
+
+	if _, err := mgr.ProvisionSubdir(ctx, ProvisionSubdirRequest{VolumeName: "pvc-rollback", CapacityBytes: 1 << 30}); err == nil {
+		t.Fatal("ProvisionSubdir succeeded despite injected publish failure, want error")
+	}
+	if backend.dirID == "" || backend.dirPath == "" {
+		t.Fatal("test setup broken: directory creation was not observed")
+	}
+	if fake.hasPath(backend.dirPath) {
+		t.Fatal("truly unpublished directory survived rollback; a retry would trip over it")
+	}
+	if !sharedTestContainsID(fake.treeDeletedDirectoryIDs(), backend.dirID) {
+		t.Fatalf("rollback did not tree-delete unpublished directory %q (deleted: %v)", backend.dirID, fake.treeDeletedDirectoryIDs())
+	}
+
+	// A clean retry on the plain fake provisions a fresh directory.
+	plain := newSharedTestManager(t, fake, protocolNFS)
+	vol := mustProvisionShared(t, plain, ProvisionSubdirRequest{VolumeName: "pvc-rollback", CapacityBytes: 1 << 30})
+	if vol.DirectoryID == backend.dirID {
+		t.Fatal("retry reused the rolled-back directory ID, want a fresh directory")
+	}
+	if !fake.hasPath(vol.FullPath) {
+		t.Fatal("retry directory missing")
+	}
+}
+
+// --- Disjoint roots & nested-export protection (P0 #2) --------------------
+
+// TestSharedDisjointBaseRootsRejected proves EnsureSharedExport and
+// ProvisionSubdir refuse any base path that overlaps another registered
+// export/share root — equal, ancestor, or descendant, either protocol.
+func TestSharedDisjointBaseRootsRejected(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		seed func(*fakeSharedBackend)
+		base string
+	}{
+		{
+			name: "descendant of NFS root",
+			seed: func(f *fakeSharedBackend) { f.seedNFSExport("/data-nfs", "/data", "nfs-data") },
+			base: "/data/sub",
+		},
+		{
+			name: "equal to NFS root under another export path",
+			seed: func(f *fakeSharedBackend) { f.seedNFSExport("/other-nfs", "/shared", "nfs-other") },
+			base: "/shared",
+		},
+		{
+			name: "ancestor of NFS root",
+			seed: func(f *fakeSharedBackend) { f.seedNFSExport("/ab-nfs", "/a/b", "nfs-ab") },
+			base: "/a",
+		},
+		{
+			name: "descendant of SMB root rejected for NFS",
+			seed: func(f *fakeSharedBackend) { f.seedSMBShare("data-share", "/data", "smb-data") },
+			base: "/data/sub",
+		},
+		{
+			name: "equal to SMB root rejected for NFS",
+			seed: func(f *fakeSharedBackend) { f.seedSMBShare("shared-other", "/shared", "smb-other") },
+			base: "/shared",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeSharedBackend()
+			tc.seed(fake)
+			mgr := newSharedTestManager(t, fake, protocolNFS)
+			if _, err := mgr.EnsureSharedExport(ctx, protocolNFS, tc.base, SharedExportOptions{}); err == nil {
+				t.Fatalf("EnsureSharedExport(base=%q) succeeded despite overlapping registered root", tc.base)
+			} else if !errors.Is(err, errVolumeConflict) {
+				t.Fatalf("disjoint refusal error = %v, want errVolumeConflict", err)
+			}
+			if got := fake.nfsCreateCount(); got != 0 {
+				t.Fatalf("NFS creates after disjoint refusal = %d, want 0", got)
+			}
+		})
+	}
+
+	// ProvisionSubdir inherits the refusal and creates nothing.
+	t.Run("ProvisionSubdir descendant base", func(t *testing.T) {
+		fake := newFakeSharedBackend()
+		fake.seedNFSExport("/data-nfs", "/data", "nfs-data")
+		mgr := newSharedTestManager(t, fake, protocolNFS)
+		if _, err := mgr.ProvisionSubdir(ctx, ProvisionSubdirRequest{
+			VolumeName: "pvc-overlap", BasePath: "/data/sub", CapacityBytes: 1 << 30,
+		}); err == nil {
+			t.Fatal("ProvisionSubdir with overlapping base succeeded, want refusal")
+		}
+		if fake.hasPath("/data/sub") || fake.hasPath(path.Join("/data/sub", volumeResourceName("pvc-overlap"))) {
+			t.Fatal("overlapping ProvisionSubdir created directories")
+		}
+		if got := fake.exportCount(); got != 1 {
+			t.Fatalf("exports after refused provision = %d, want only the seeded root", got)
+		}
+	})
+
+	// The shared export itself is exempt: re-ensuring the same base works.
+	t.Run("own shared root exempt", func(t *testing.T) {
+		fake := newFakeSharedBackend()
+		mgr := newSharedTestManager(t, fake, protocolNFS)
+		first, err := mgr.EnsureSharedExport(ctx, protocolNFS, "/shared", SharedExportOptions{})
+		if err != nil {
+			t.Fatalf("first ensure: %v", err)
+		}
+		second, err := mgr.EnsureSharedExport(ctx, protocolNFS, "/shared", SharedExportOptions{})
+		if err != nil {
+			t.Fatalf("re-ensure of own shared root: %v", err)
+		}
+		if first.ID != second.ID {
+			t.Fatalf("shared export ID changed across ensures: %q vs %q", first.ID, second.ID)
+		}
+	})
+}
+
+// TestSharedDeleteRefusesNestedExportOrShare proves a PV directory with a
+// registered export/share rooted at or below it can never be tree-deleted:
+// the delete fails closed with data and quota untouched.
+func TestSharedDeleteRefusesNestedExportOrShare(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("nested NFS export below PV directory", func(t *testing.T) {
+		fake := newFakeSharedBackend()
+		mgr := newSharedTestManager(t, fake, protocolNFS)
+		vol := mustProvisionShared(t, mgr, ProvisionSubdirRequest{VolumeName: "pvc-nested-nfs", CapacityBytes: 1 << 30})
+		fake.seedNFSExport("/nested-nfs", vol.FullPath+"/nested", "nfs-nested")
+		if err := mgr.DeleteSubdir(ctx, vol, true); err == nil {
+			t.Fatal("DeleteSubdir tree-deleted a PV directory with a nested NFS export, want refusal")
+		} else if !errors.Is(err, errVolumeConflict) {
+			t.Fatalf("nested-export refusal error = %v, want errVolumeConflict", err)
+		}
+		if !fake.hasPath(vol.FullPath) {
+			t.Fatal("PV directory with nested export was deleted")
+		}
+		if limit, ok := fake.quotaLimit(vol.DirectoryID); !ok || limit != 1<<30 {
+			t.Fatalf("quota of protected PV = %d (present=%t), want untouched %d", limit, ok, int64(1<<30))
+		}
+		if sharedTestContainsID(fake.treeDeletedDirectoryIDs(), vol.DirectoryID) {
+			t.Fatal("protected PV directory was tree-deleted")
+		}
+	})
+
+	t.Run("SMB share rooted exactly at PV directory", func(t *testing.T) {
+		fake := newFakeSharedBackend()
+		mgr := newSharedTestManager(t, fake, protocolSMB)
+		vol := mustProvisionShared(t, mgr, ProvisionSubdirRequest{VolumeName: "pvc-nested-smb", CapacityBytes: 1 << 30})
+		fake.seedSMBShare("exact-share", vol.FullPath, "smb-exact")
+		if err := mgr.DeleteSubdir(ctx, vol, true); err == nil {
+			t.Fatal("DeleteSubdir tree-deleted a PV directory with an SMB share rooted at it, want refusal")
+		} else if !errors.Is(err, errVolumeConflict) {
+			t.Fatalf("nested-share refusal error = %v, want errVolumeConflict", err)
+		}
+		if !fake.hasPath(vol.FullPath) {
+			t.Fatal("PV directory with nested share was deleted")
+		}
+		if _, ok := fake.quotaLimit(vol.DirectoryID); !ok {
+			t.Fatal("quota of protected PV was deleted")
+		}
+		if sharedTestContainsID(fake.treeDeletedDirectoryIDs(), vol.DirectoryID) {
+			t.Fatal("protected PV directory was tree-deleted")
+		}
+		// deleteData=false does not tree-delete, so it is not blocked by
+		// the nested root: it removes only the quota.
+		if err := mgr.DeleteSubdir(ctx, vol, false); err != nil {
+			t.Fatalf("DeleteSubdir(deleteData=false) with nested share: %v", err)
+		}
+		if !fake.hasPath(vol.FullPath) {
+			t.Fatal("deleteData=false removed the protected PV directory")
+		}
+	})
+}
+
+// --- Deletion-record authorization on 404 (P1 #3) -------------------------
+
+// TestSharedDelete404RequiresDeletionRecord proves a missing path alone
+// never deletes a quota, while a valid controller deletion record for the
+// exact directory ID authorizes cleanup — and a mismatched record fails
+// closed.
+func TestSharedDelete404RequiresDeletionRecord(t *testing.T) {
+	fake := newFakeSharedBackend()
+	mgr := newSharedTestManager(t, fake, protocolNFS)
+	ctx := context.Background()
+
+	noRecord := mustProvisionShared(t, mgr, ProvisionSubdirRequest{VolumeName: "pvc-orphan-norecord", CapacityBytes: 1 << 30})
+	withRecord := mustProvisionShared(t, mgr, ProvisionSubdirRequest{VolumeName: "pvc-orphan-record", CapacityBytes: 2 << 30})
+	mismatch := mustProvisionShared(t, mgr, ProvisionSubdirRequest{VolumeName: "pvc-orphan-mismatch", CapacityBytes: 3 << 30})
+
+	// 404 without a deletion record: no-op success, quota untouched.
+	fake.vanishPathKeepQuota(noRecord.FullPath)
+	if err := mgr.DeleteSubdir(ctx, noRecord, true); err != nil {
+		t.Fatalf("DeleteSubdir on missing path without record: %v", err)
+	}
+	if limit, ok := fake.quotaLimit(noRecord.DirectoryID); !ok || limit != 1<<30 {
+		t.Fatalf("quota after record-less 404 = %d (present=%t), want untouched %d", limit, ok, int64(1<<30))
+	}
+
+	// 404 with a valid deletion record: authorized quota cleanup.
+	if err := mgr.PrepareSubdirDeletion(ctx, withRecord); err != nil {
+		t.Fatalf("PrepareSubdirDeletion: %v", err)
+	}
+	recordPath := sharedDeletionRecordPath("/shared", withRecord.DirectoryID)
+	if !fake.hasPath(recordPath) {
+		t.Fatalf("deletion record %q was not written outside the workload tree", recordPath)
+	}
+	fake.vanishPathKeepQuota(withRecord.FullPath)
+	if err := mgr.DeleteSubdir(ctx, withRecord, true); err != nil {
+		t.Fatalf("DeleteSubdir on missing path with valid record: %v", err)
+	}
+	if _, ok := fake.quotaLimit(withRecord.DirectoryID); ok {
+		t.Fatal("authorized 404 cleanup left the quota behind")
+	}
+	if fake.hasPath(recordPath) {
+		t.Fatal("consumed deletion record was left behind")
+	}
+
+	// 404 with a mismatched record: fail closed, quota untouched; the
+	// correct handle then succeeds.
+	if err := mgr.PrepareSubdirDeletion(ctx, mismatch); err != nil {
+		t.Fatalf("PrepareSubdirDeletion(mismatch): %v", err)
+	}
+	fake.vanishPathKeepQuota(mismatch.FullPath)
+	forged := mismatch
+	forged.VolumeName = "pvc-forged-name"
+	if err := mgr.DeleteSubdir(ctx, forged, true); err == nil {
+		t.Fatal("DeleteSubdir with mismatched deletion record succeeded, want refusal")
+	}
+	if limit, ok := fake.quotaLimit(mismatch.DirectoryID); !ok || limit != 3<<30 {
+		t.Fatalf("quota after mismatched-record refusal = %d (present=%t), want untouched %d", limit, ok, int64(3<<30))
+	}
+	if err := mgr.DeleteSubdir(ctx, mismatch, true); err != nil {
+		t.Fatalf("DeleteSubdir with matching record after refusal: %v", err)
+	}
+	if _, ok := fake.quotaLimit(mismatch.DirectoryID); ok {
+		t.Fatal("matching-record cleanup left the quota behind")
+	}
+
+	// The record-less orphan's quota remains untouched throughout.
+	if limit, ok := fake.quotaLimit(noRecord.DirectoryID); !ok || limit != 1<<30 {
+		t.Fatalf("record-less orphan quota changed by neighbors' deletes: %d (present=%t)", limit, ok)
+	}
+}
+
+// --- Monotonic quota expansion (P1 #4) ------------------------------------
+
+// TestSharedQuotaExpansionMonotonicConcurrent proves concurrent and
+// out-of-order expansions never shrink the committed limit: the stored
+// quota is always the maximum ever requested, and every expansion
+// reports a limit at least its own request.
+func TestSharedQuotaExpansionMonotonicConcurrent(t *testing.T) {
+	fake := newFakeSharedBackend()
+	mgr := newSharedTestManager(t, fake, protocolNFS)
+	ctx := context.Background()
+
+	vol := mustProvisionShared(t, mgr, ProvisionSubdirRequest{VolumeName: "pvc-mono", CapacityBytes: 1 << 30})
+
+	sizes := []int64{8 << 30, 2 << 30, 16 << 30, 4 << 30, 3 << 30, 12 << 30, 5 << 30}
+	results := make([]int64, len(sizes))
+	errs := make([]error, len(sizes))
+	var wg sync.WaitGroup
+	for i, size := range sizes {
+		wg.Add(1)
+		go func(i int, size int64) {
+			defer wg.Done()
+			// Repeat each expansion to widen the race window: delayed
+			// smaller requests must never overwrite a larger commit.
+			for attempt := 0; attempt < 3; attempt++ {
+				got, err := mgr.ExpandSubdir(ctx, vol.FullPath, vol.DirectoryID, size)
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				if got < size {
+					errs[i] = fmt.Errorf("expand to %d returned %d, below the request", size, got)
+					return
+				}
+				results[i] = got
+			}
+		}(i, size)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent expand %d (%d bytes): %v", i, sizes[i], err)
+		}
+	}
+	if limit, ok := fake.quotaLimit(vol.DirectoryID); !ok || limit != 16<<30 {
+		t.Fatalf("quota after concurrent expansions = %d (present=%t), want the maximum %d", limit, ok, int64(16<<30))
+	}
+
+	// Sequential out-of-order: a late smaller expansion is a no-op that
+	// reports the larger committed limit.
+	got, err := mgr.ExpandSubdir(ctx, vol.FullPath, vol.DirectoryID, 32<<30)
+	if err != nil || got != 32<<30 {
+		t.Fatalf("expand to 32GiB = %d, %v", got, err)
+	}
+	got, err = mgr.ExpandSubdir(ctx, vol.FullPath, vol.DirectoryID, 2<<30)
+	if err != nil || got != 32<<30 {
+		t.Fatalf("late smaller expand = %d, %v; want unchanged %d", got, err, int64(32<<30))
+	}
+	if limit, _ := fake.quotaLimit(vol.DirectoryID); limit != 32<<30 {
+		t.Fatalf("stored quota after late smaller expand = %d, want %d (never shrink)", limit, int64(32<<30))
+	}
+
+	// Provision retries obey the same monotonicity.
+	smaller := mustProvisionShared(t, mgr, ProvisionSubdirRequest{VolumeName: "pvc-mono", CapacityBytes: 1 << 30})
+	if smaller.QuotaBytes != 32<<30 {
+		t.Fatalf("smaller provision retry reported quota %d, want %d", smaller.QuotaBytes, int64(32<<30))
+	}
+}
+
+// --- Access-policy verification on reuse (P1 #5) --------------------------
+
+// TestSharedEnsureNFSExportPolicyMismatchRefused proves reusing an
+// existing NFS export (directly or after a create race) whose effective
+// restrictions differ from the requested policy is refused, while a
+// policy-compatible operator export is reused untouched.
+func TestSharedEnsureNFSExportPolicyMismatchRefused(t *testing.T) {
+	ctx := context.Background()
+	desiredRestriction := func() qumulo.NFSRestriction {
+		return qumulo.NFSRestriction{
+			HostRestrictions:           []string{"10.0.0.0/16"},
+			RequirePrivilegedPort:      false,
+			ReadOnly:                   false,
+			RequiredAuthenticationMode: qumulo.NFSAuthNone,
+			UserMapping:                qumulo.NFSMapNone,
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*qumulo.NFSRestriction)
+	}{
+		{"host restrictions differ", func(r *qumulo.NFSRestriction) { r.HostRestrictions = []string{"192.168.0.0/24"} }},
+		{"read-only restriction", func(r *qumulo.NFSRestriction) { r.ReadOnly = true }},
+		{"privileged port required", func(r *qumulo.NFSRestriction) { r.RequirePrivilegedPort = true }},
+		{"authentication required", func(r *qumulo.NFSRestriction) { r.RequiredAuthenticationMode = qumulo.NFSAuthKRB5 }},
+		{"root squash mapping", func(r *qumulo.NFSRestriction) {
+			r.UserMapping = qumulo.NFSMapRoot
+			r.MapToUser = &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: "65534"}
+			r.MapToGroup = &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: "65534"}
+		}},
+		{"no restrictions at all", func(r *qumulo.NFSRestriction) { *r = qumulo.NFSRestriction{} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeSharedBackend()
+			restriction := desiredRestriction()
+			tc.mutate(&restriction)
+			restrictions := []qumulo.NFSRestriction{restriction}
+			if tc.name == "no restrictions at all" {
+				restrictions = nil
+			}
+			fake.seedNFSExportFull(&qumulo.NFSExport{
+				ID: "nfs-seeded", ExportPath: "/shared-nfs", FSPath: "/shared",
+				Restrictions: restrictions,
+			})
+			mgr := newSharedTestManager(t, fake, protocolNFS)
+			if _, err := mgr.EnsureSharedExport(ctx, protocolNFS, "/shared", SharedExportOptions{}); err == nil {
+				t.Fatalf("EnsureSharedExport reused a policy-incompatible NFS export (%s), want refusal", tc.name)
+			} else if !errors.Is(err, errVolumeConflict) {
+				t.Fatalf("policy refusal error = %v, want errVolumeConflict", err)
+			}
+			if got := fake.nfsCreateCount(); got != 0 {
+				t.Fatalf("NFS creates after policy refusal = %d, want 0", got)
+			}
+		})
+	}
+
+	t.Run("compatible operator export reused", func(t *testing.T) {
+		fake := newFakeSharedBackend()
+		fake.seedNFSExportFull(&qumulo.NFSExport{
+			ID: "nfs-seeded", ExportPath: "/shared-nfs", FSPath: "/shared",
+			Restrictions: []qumulo.NFSRestriction{desiredRestriction()},
+		})
+		mgr := newSharedTestManager(t, fake, protocolNFS)
+		got, err := mgr.EnsureSharedExport(ctx, protocolNFS, "/shared", SharedExportOptions{})
+		if err != nil {
+			t.Fatalf("EnsureSharedExport with compatible existing export: %v", err)
+		}
+		if got.ID != "nfs-seeded" {
+			t.Fatalf("reused export ID = %q, want the seeded operator export", got.ID)
+		}
+		if n := fake.nfsCreateCount(); n != 0 {
+			t.Fatalf("compatible reuse created a replacement export (%d creates)", n)
+		}
+	})
+}
+
+// raceMismatchNFSBackend simulates losing a create race to a worker whose
+// export carries the wrong host restrictions.
+type raceMismatchNFSBackend struct {
+	*fakeSharedBackend
+	seeded bool
+}
+
+func (b *raceMismatchNFSBackend) CreateNFSExport(ctx context.Context, req qumulo.NFSExportRequest, allowFSPathCreate bool) (*qumulo.NFSExport, error) {
+	if !b.seeded {
+		b.seeded = true
+		b.fakeSharedBackend.seedNFSExportFull(&qumulo.NFSExport{
+			ID: "nfs-race-winner", ExportPath: req.ExportPath, FSPath: req.FSPath,
+			Restrictions: []qumulo.NFSRestriction{{
+				HostRestrictions:           []string{"192.168.0.0/24"},
+				RequiredAuthenticationMode: qumulo.NFSAuthNone,
+				UserMapping:                qumulo.NFSMapNone,
+			}},
+		})
+		return nil, fakeSharedExists("NFS export " + req.ExportPath)
+	}
+	return b.fakeSharedBackend.CreateNFSExport(ctx, req, allowFSPathCreate)
+}
+
+// TestSharedEnsureNFSExportPolicyMismatchAfterCreateRace proves the
+// race-reconciled export goes through the same policy verification as a
+// directly observed one.
+func TestSharedEnsureNFSExportPolicyMismatchAfterCreateRace(t *testing.T) {
+	fake := newFakeSharedBackend()
+	backend := &raceMismatchNFSBackend{fakeSharedBackend: fake}
+	mgr := newSharedTestManagerForBackend(t, backend, protocolNFS)
+	ctx := context.Background()
+
+	if _, err := mgr.EnsureSharedExport(ctx, protocolNFS, "/shared", SharedExportOptions{}); err == nil {
+		t.Fatal("EnsureSharedExport adopted a race-won policy-incompatible NFS export, want refusal")
+	} else if !errors.Is(err, errVolumeConflict) {
+		t.Fatalf("race policy refusal error = %v, want errVolumeConflict", err)
+	}
+	if !backend.seeded {
+		t.Fatal("test setup broken: race winner was never seeded")
+	}
+}
+
+// TestSharedEnsureSMBSharePolicyMismatchRefused proves reusing an
+// existing SMB share whose encryption, network ranges, trustee or rights
+// differ from the requested policy is refused, while a compatible
+// operator share is reused untouched.
+func TestSharedEnsureSMBSharePolicyMismatchRefused(t *testing.T) {
+	ctx := context.Background()
+	seededShare := func() *qumulo.SMBShare {
+		return &qumulo.SMBShare{
+			ID: "smb-seeded", ShareName: "shared-share", FSPath: "/shared",
+			Permissions: []qumulo.SMBSharePermission{{
+				Type:    qumulo.SMBPermissionAllowed,
+				Trustee: qumulo.Identity{AuthID: "1001"},
+				Rights:  []qumulo.SMBRight{qumulo.SMBRightRead, qumulo.SMBRightWrite},
+			}},
+			NetworkPermissions: []qumulo.SMBNetworkPermission{{
+				Type:          qumulo.SMBPermissionAllowed,
+				AddressRanges: []string{"10.0.0.0/16"},
+				Rights:        []qumulo.SMBRight{qumulo.SMBRightRead, qumulo.SMBRightWrite},
+			}},
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*qumulo.SMBShare)
+	}{
+		{"encryption required but not requested", func(s *qumulo.SMBShare) { s.RequireEncryption = true }},
+		{"different trustee", func(s *qumulo.SMBShare) { s.Permissions[0].Trustee = qumulo.Identity{AuthID: "9999"} }},
+		{"network ranges differ", func(s *qumulo.SMBShare) { s.NetworkPermissions[0].AddressRanges = []string{"192.168.0.0/24"} }},
+		{"read-only rights", func(s *qumulo.SMBShare) { s.Permissions[0].Rights = []qumulo.SMBRight{qumulo.SMBRightRead} }},
+		{"denied network permission", func(s *qumulo.SMBShare) {
+			s.NetworkPermissions = append(s.NetworkPermissions, qumulo.SMBNetworkPermission{
+				Type:          qumulo.SMBPermissionDenied,
+				AddressRanges: []string{"10.0.0.0/16"},
+				Rights:        []qumulo.SMBRight{qumulo.SMBRightRead, qumulo.SMBRightWrite},
+			})
+		}},
+		{"access based enumeration differs", func(s *qumulo.SMBShare) { s.AccessBasedEnumerationEnabled = true }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeSharedBackend()
+			share := seededShare()
+			tc.mutate(share)
+			fake.seedSMBShareFull(share)
+			mgr := newSharedTestManager(t, fake, protocolSMB)
+			if _, err := mgr.EnsureSharedExport(ctx, protocolSMB, "/shared", SharedExportOptions{}); err == nil {
+				t.Fatalf("EnsureSharedExport reused a policy-incompatible SMB share (%s), want refusal", tc.name)
+			} else if !errors.Is(err, errVolumeConflict) {
+				t.Fatalf("policy refusal error = %v, want errVolumeConflict", err)
+			}
+			if got := fake.smbCreateCount(); got != 0 {
+				t.Fatalf("SMB creates after policy refusal = %d, want 0", got)
+			}
+		})
+	}
+
+	t.Run("compatible operator share reused", func(t *testing.T) {
+		fake := newFakeSharedBackend()
+		fake.seedSMBShareFull(seededShare())
+		mgr := newSharedTestManager(t, fake, protocolSMB)
+		got, err := mgr.EnsureSharedExport(ctx, protocolSMB, "/shared", SharedExportOptions{})
+		if err != nil {
+			t.Fatalf("EnsureSharedExport with compatible existing share: %v", err)
+		}
+		if got.ID != "smb-seeded" {
+			t.Fatalf("reused share ID = %q, want the seeded operator share", got.ID)
+		}
+		if n := fake.smbCreateCount(); n != 0 {
+			t.Fatalf("compatible reuse created a replacement share (%d creates)", n)
+		}
+	})
 }
