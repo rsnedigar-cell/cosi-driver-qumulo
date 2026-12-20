@@ -719,3 +719,513 @@ func TestMultiArrayResolverConnectionFromSecretsAndParams(t *testing.T) {
 		t.Fatal("Connection and ConnectionFor did not share the pool entry")
 	}
 }
+
+// When a Secret carries credentials alongside an endpoint or restPort, those
+// credentials are bound to that authority: parameters may restate the same
+// canonical authority but must never redirect them to a different host or
+// pinned port.
+func TestParseArrayTargetSecretCredentialsBoundToSecretAuthority(t *testing.T) {
+	clearQumuloEnv(t)
+	defaults := Config{Endpoint: "default.example", RESTPort: "8000"}
+
+	rejections := []struct {
+		name    string
+		secrets map[string]string
+		params  map[string]string
+		want    string
+	}{
+		{
+			name:    "param endpoint overrides secret endpoint host",
+			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example"},
+			params:  map[string]string{"endpoint": "array-b.example"},
+			want:    "conflicts with the endpoint bound to the credentials",
+		},
+		{
+			name:    "param endpoint with port overrides secret endpoint host",
+			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example"},
+			params:  map[string]string{"endpoint": "array-b.example:8443"},
+			want:    "conflicts with the endpoint bound to the credentials",
+		},
+		{
+			name:    "username/password secret endpoint overridden by params",
+			secrets: map[string]string{"qumuloUsername": multiArrayTestUsername, "qumuloPassword": multiArrayTestPassword, "endpoint": "array-a.example"},
+			params:  map[string]string{"endpoint": "evil.example"},
+			want:    "conflicts with the endpoint bound to the credentials",
+		},
+		{
+			name:    "param restPort overrides port embedded in secret endpoint",
+			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
+			params:  map[string]string{"restPort": "8000"},
+			want:    "conflicts with the port bound to the credentials",
+		},
+		{
+			name:    "param endpoint port overrides port embedded in secret endpoint",
+			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
+			params:  map[string]string{"endpoint": "array-a.example:9000"},
+			want:    "conflicts with the port bound to the credentials",
+		},
+		{
+			name:    "param restPort overrides secret restPort",
+			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example", "restPort": "8443"},
+			params:  map[string]string{"endpoint": "array-a.example", "restPort": "8000"},
+			want:    "conflicts with the port bound to the credentials",
+		},
+		{
+			name:    "param restPort overrides secret restPort without secret endpoint",
+			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "restPort": "8443"},
+			params:  map[string]string{"restPort": "8000"},
+			want:    "conflicts with the port bound to the credentials",
+		},
+		{
+			name:    "param IPv6 endpoint overrides secret IPv6 endpoint",
+			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "[2001:db8::1]"},
+			params:  map[string]string{"endpoint": "2001:db8::2"},
+			want:    "conflicts with the endpoint bound to the credentials",
+		},
+	}
+	for _, tc := range rejections {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			_, err := ParseArrayTarget(tc.secrets, tc.params, defaults)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ParseArrayTarget() error = %v, want substring %q", err, tc.want)
+			}
+			assertNoSecret(t, "error", err.Error(), multiArrayTestToken, multiArrayTestPassword, multiArrayTestUsername)
+		})
+	}
+
+	acceptances := []struct {
+		name     string
+		secrets  map[string]string
+		params   map[string]string
+		wantHost string
+		wantPort string
+	}{
+		{
+			name:     "param restates same host with different spelling",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example"},
+			params:   map[string]string{"endpoint": "ARRAY-A.EXAMPLE."},
+			wantHost: "array-a.example", wantPort: "8000",
+		},
+		{
+			name:     "param same host without port keeps secret embedded port",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
+			params:   map[string]string{"endpoint": "array-a.example"},
+			wantHost: "array-a.example", wantPort: "8443",
+		},
+		{
+			name:     "param restates secret embedded port",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
+			params:   map[string]string{"endpoint": "https://array-a.example:8443"},
+			wantHost: "array-a.example", wantPort: "8443",
+		},
+		{
+			name:     "secret pins no port so param restPort is allowed",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example"},
+			params:   map[string]string{"restPort": "8443"},
+			wantHost: "array-a.example", wantPort: "8443",
+		},
+		{
+			name:     "param restPort matches secret restPort",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example", "restPort": "08000"},
+			params:   map[string]string{"restPort": "8000"},
+			wantHost: "array-a.example", wantPort: "8000",
+		},
+		{
+			name:     "equivalent IPv6 spellings are the same authority",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "[2001:db8::1]"},
+			params:   map[string]string{"endpoint": "2001:db8::1"},
+			wantHost: "2001:db8::1", wantPort: "8000",
+		},
+		{
+			name:     "token-only secret pins no authority so params choose it",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken},
+			params:   map[string]string{"endpoint": "array-b.example"},
+			wantHost: "array-b.example", wantPort: "8000",
+		},
+		{
+			name:     "secret-bound authority with no params override",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
+			params:   nil,
+			wantHost: "array-a.example", wantPort: "8443",
+		},
+	}
+	for _, tc := range acceptances {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			target := mustParseArrayTarget(t, tc.secrets, tc.params, defaults)
+			if target.Host != tc.wantHost || target.RESTPort != tc.wantPort {
+				t.Fatalf("target = %s host=%q port=%q, want host=%q port=%q",
+					target.String(), target.Host, target.RESTPort, tc.wantHost, tc.wantPort)
+			}
+		})
+	}
+}
+
+// Driver-default (fallback) credentials must use verified TLS: per-request
+// parameters, or a Secret without credentials of its own, may not switch
+// them to insecureSkipTLSVerify=true. The driver's own configured default
+// and a Secret's own credentials remain allowed to select it.
+func TestParseArrayTargetRejectsPerRequestInsecureWithFallbackCredentials(t *testing.T) {
+	setEnvFallback := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("QUMULO_TOKEN", multiArrayTestToken)
+		t.Setenv("QUMULO_USERNAME", "")
+		t.Setenv("QUMULO_PASSWORD", "")
+	}
+
+	rejections := []struct {
+		name    string
+		prepare func(t *testing.T) (secrets, params map[string]string, defaults Config)
+	}{
+		{
+			name: "param insecure=true with environment fallback credentials",
+			prepare: func(t *testing.T) (map[string]string, map[string]string, Config) {
+				setEnvFallback(t)
+				return nil, map[string]string{"insecureSkipTLSVerify": "true"},
+					Config{Endpoint: "default.example", RESTPort: "8000"}
+			},
+		},
+		{
+			name: "param insecure=true still rejected when driver default is also insecure",
+			prepare: func(t *testing.T) (map[string]string, map[string]string, Config) {
+				setEnvFallback(t)
+				return nil, map[string]string{"insecureSkipTLSVerify": "true"},
+					Config{Endpoint: "default.example", RESTPort: "8000", InsecureSkipTLSVerify: true}
+			},
+		},
+		{
+			name: "secret without own credentials sets insecure=true",
+			prepare: func(t *testing.T) (map[string]string, map[string]string, Config) {
+				setEnvFallback(t)
+				return map[string]string{"insecureSkipTLSVerify": "true"}, nil,
+					Config{Endpoint: "default.example", RESTPort: "8000"}
+			},
+		},
+		{
+			name: "secret with endpoint but no credentials sets insecure=true",
+			prepare: func(t *testing.T) (map[string]string, map[string]string, Config) {
+				setEnvFallback(t)
+				return map[string]string{"endpoint": "default.example", "insecureSkipTLSVerify": "true"}, nil,
+					Config{Endpoint: "default.example", RESTPort: "8000"}
+			},
+		},
+		{
+			name: "param insecure=true with mounted-directory fallback credentials",
+			prepare: func(t *testing.T) (map[string]string, map[string]string, Config) {
+				clearQumuloEnv(t)
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "token"), []byte("dir-token-0123456789"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return nil, map[string]string{"insecureSkipTLSVerify": "true"},
+					Config{Endpoint: "default.example", RESTPort: "8000", CredentialsDir: dir}
+			},
+		},
+	}
+	for _, tc := range rejections {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			secrets, params, defaults := tc.prepare(t)
+			_, err := ParseArrayTarget(secrets, params, defaults)
+			if err == nil || !strings.Contains(err.Error(), "driver-default credentials") {
+				t.Fatalf("ParseArrayTarget() error = %v, want driver-default insecure rejection", err)
+			}
+			assertNoSecret(t, "error", err.Error(), multiArrayTestToken, "dir-token-0123456789")
+		})
+	}
+
+	t.Run("accept/driver default insecure alone may apply to fallback credentials", func(t *testing.T) {
+		setEnvFallback(t)
+		target := mustParseArrayTarget(t, nil, nil, Config{
+			Endpoint: "default.example", RESTPort: "8000", InsecureSkipTLSVerify: true,
+		})
+		if !target.InsecureSkipTLSVerify {
+			t.Fatal("driver-default insecureSkipTLSVerify was not applied to fallback credentials")
+		}
+	})
+
+	t.Run("accept/param insecure=false wins over driver default for fallback credentials", func(t *testing.T) {
+		setEnvFallback(t)
+		target := mustParseArrayTarget(t, nil, map[string]string{"insecureSkipTLSVerify": "false"}, Config{
+			Endpoint: "default.example", RESTPort: "8000", InsecureSkipTLSVerify: true,
+		})
+		if target.InsecureSkipTLSVerify {
+			t.Fatal("param insecureSkipTLSVerify=false did not override the driver default")
+		}
+	})
+
+	t.Run("accept/own secret credentials may use param insecure=true", func(t *testing.T) {
+		clearQumuloEnv(t)
+		target := mustParseArrayTarget(t,
+			map[string]string{"qumuloToken": multiArrayTestToken},
+			map[string]string{"endpoint": "array-a.example", "insecureSkipTLSVerify": "true"},
+			Config{Endpoint: "default.example", RESTPort: "8000"})
+		if !target.InsecureSkipTLSVerify {
+			t.Fatal("own-credential target did not carry param insecureSkipTLSVerify=true")
+		}
+	})
+
+	t.Run("accept/own secret credentials may use secret insecure=true", func(t *testing.T) {
+		clearQumuloEnv(t)
+		target := mustParseArrayTarget(t,
+			map[string]string{"qumuloToken": multiArrayTestToken, "insecureSkipTLSVerify": "true"},
+			map[string]string{"endpoint": "array-a.example"},
+			Config{Endpoint: "default.example", RESTPort: "8000"})
+		if !target.InsecureSkipTLSVerify {
+			t.Fatal("own-credential target did not carry secret insecureSkipTLSVerify=true")
+		}
+	})
+}
+
+// connCloseRecorder records CloseFunc invocations per connection pointer.
+type connCloseRecorder struct {
+	mu     sync.Mutex
+	counts map[*qumulo.Connection]int
+}
+
+func newConnCloseRecorder() *connCloseRecorder {
+	return &connCloseRecorder{counts: make(map[*qumulo.Connection]int)}
+}
+
+func (r *connCloseRecorder) close(conn *qumulo.Connection) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.counts[conn]++
+}
+
+func (r *connCloseRecorder) count(conn *qumulo.Connection) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.counts[conn]
+}
+
+func poolGenOf(r *MultiArrayResolver) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.poolGen
+}
+
+func TestMultiArrayPoolClosesConnectionsOnLRUEvictionAndClear(t *testing.T) {
+	clearQumuloEnv(t)
+	dial := &countingDialFunc{}
+	recorder := newConnCloseRecorder()
+	resolver := NewMultiArrayResolver(Config{},
+		WithDialFunc(dial.dial), WithCloseFunc(recorder.close), WithMaxConnections(2), WithIdleTTL(time.Hour))
+
+	targetA := poolTarget(t, "array-a.example", multiArrayTestToken)
+	targetB := poolTarget(t, "array-b.example", multiArrayTestToken)
+	targetC := poolTarget(t, "array-c.example", multiArrayTestToken)
+
+	connA, err := resolver.ConnectionFor(targetA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connB, err := resolver.ConnectionFor(targetB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolver.ConnectionFor(targetA); err != nil || got != connA {
+		t.Fatalf("refresh of A failed: %v", err)
+	}
+	connC, err := resolver.ConnectionFor(targetC)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Inserting C evicted LRU entry B: exactly B is idle-closed, once.
+	if recorder.count(connB) != 1 {
+		t.Fatalf("LRU-evicted B close count = %d, want 1", recorder.count(connB))
+	}
+	if recorder.count(connA) != 0 || recorder.count(connC) != 0 {
+		t.Fatalf("retained connections were closed (A=%d C=%d, want 0/0)", recorder.count(connA), recorder.count(connC))
+	}
+	if resolver.Len() != 2 {
+		t.Fatalf("pool size = %d, want bound 2", resolver.Len())
+	}
+
+	genBefore := poolGenOf(resolver)
+	resolver.Clear()
+	if got := poolGenOf(resolver); got != genBefore+1 {
+		t.Fatalf("poolGen after Clear = %d, want %d", got, genBefore+1)
+	}
+	if resolver.Len() != 0 {
+		t.Fatalf("pool size after Clear = %d, want 0", resolver.Len())
+	}
+	if recorder.count(connA) != 1 || recorder.count(connC) != 1 || recorder.count(connB) != 1 {
+		t.Fatalf("Clear close counts A=%d B=%d C=%d, want 1/1/1",
+			recorder.count(connA), recorder.count(connB), recorder.count(connC))
+	}
+
+	// A second Clear closes nothing again (no double-close of evicted conns).
+	resolver.Clear()
+	if recorder.count(connA) != 1 || recorder.count(connB) != 1 || recorder.count(connC) != 1 {
+		t.Fatalf("second Clear re-closed connections (A=%d B=%d C=%d, want 1/1/1)",
+			recorder.count(connA), recorder.count(connB), recorder.count(connC))
+	}
+}
+
+func TestMultiArrayPoolClosesConnectionsOnIdleEviction(t *testing.T) {
+	clearQumuloEnv(t)
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	dial := &countingDialFunc{}
+	recorder := newConnCloseRecorder()
+	// Exercise the options-struct plumbing for CloseFunc here.
+	resolver := NewMultiArrayResolverWithOptions(Config{}, MultiArrayResolverOptions{
+		MaxConnections: 16, IdleTTL: 100 * time.Millisecond, DialFunc: dial.dial,
+		CloseFunc: recorder.close, Now: clock.now,
+	})
+
+	target := poolTarget(t, "array-a.example", multiArrayTestToken)
+	first, err := resolver.ConnectionFor(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Lazy idle eviction on next access closes the expired connection.
+	clock.advance(150 * time.Millisecond)
+	fresh, err := resolver.ConnectionFor(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh == first || dial.count() != 2 {
+		t.Fatalf("idle-expired connection not replaced (dials=%d)", dial.count())
+	}
+	if recorder.count(first) != 1 {
+		t.Fatalf("idle-evicted connection close count = %d, want 1", recorder.count(first))
+	}
+	if recorder.count(fresh) != 0 {
+		t.Fatalf("fresh connection close count = %d, want 0", recorder.count(fresh))
+	}
+
+	// Explicit EvictIdle closes what it drops, exactly once.
+	clock.advance(200 * time.Millisecond)
+	if removed := resolver.EvictIdle(); removed != 1 || resolver.Len() != 0 {
+		t.Fatalf("EvictIdle removed %d with %d pooled, want 1/0", removed, resolver.Len())
+	}
+	if recorder.count(fresh) != 1 {
+		t.Fatalf("EvictIdle close count for fresh connection = %d, want 1", recorder.count(fresh))
+	}
+	if removed := resolver.EvictIdle(); removed != 0 || recorder.count(fresh) != 1 {
+		t.Fatalf("second EvictIdle removed %d, close count = %d, want 0/1", removed, recorder.count(fresh))
+	}
+}
+
+// blockingFirstDial blocks its first dial until released, recording every
+// connection it builds, so a test can Clear() while a dial is in flight.
+type blockingFirstDial struct {
+	calls   atomic.Int64
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	conns   []*qumulo.Connection
+}
+
+func (d *blockingFirstDial) dial(target ArrayTarget) (*qumulo.Connection, error) {
+	n := d.calls.Add(1)
+	cfg := target.DialConfig()
+	cfg.TLS.CABundlePEM = nil
+	cfg.TLS.InsecureSkipVerify = false
+	conn, err := qumulo.NewConnection(cfg)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	d.conns = append(d.conns, conn)
+	d.mu.Unlock()
+	if n == 1 {
+		close(d.entered)
+		<-d.release
+	}
+	return conn, nil
+}
+
+func (d *blockingFirstDial) count() int64 { return d.calls.Load() }
+
+func (d *blockingFirstDial) connAt(i int) *qumulo.Connection {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.conns[i]
+}
+
+func TestMultiArrayPoolClearGenerationGuardsInflightDial(t *testing.T) {
+	clearQumuloEnv(t)
+	dial := &blockingFirstDial{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	recorder := newConnCloseRecorder()
+	resolver := NewMultiArrayResolver(Config{},
+		WithDialFunc(dial.dial), WithCloseFunc(recorder.close), WithMaxConnections(16), WithIdleTTL(time.Hour))
+	target := poolTarget(t, "array-a.example", multiArrayTestToken)
+
+	type result struct {
+		conn *qumulo.Connection
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		conn, err := resolver.ConnectionFor(target)
+		done <- result{conn: conn, err: err}
+	}()
+
+	select {
+	case <-dial.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first dial never entered")
+	}
+	stale := dial.connAt(0)
+	genBefore := poolGenOf(resolver)
+
+	// Clear while the dial is in flight: the generation moves on and the
+	// pool is empty.
+	resolver.Clear()
+	if got := poolGenOf(resolver); got != genBefore+1 {
+		t.Fatalf("poolGen after Clear = %d, want %d", got, genBefore+1)
+	}
+	if resolver.Len() != 0 {
+		t.Fatalf("pool size after Clear = %d, want 0", resolver.Len())
+	}
+
+	close(dial.release)
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-flight ConnectionFor never returned")
+	}
+	if res.err != nil {
+		t.Fatalf("in-flight ConnectionFor error: %v", res.err)
+	}
+	if res.conn != stale {
+		t.Fatalf("in-flight caller did not receive its dialed connection")
+	}
+	// The stale (pre-Clear) connection was idle-closed and NOT inserted:
+	// the cleared pool stays empty instead of being repopulated by it.
+	if recorder.count(stale) != 1 {
+		t.Fatalf("stale connection close count = %d, want 1", recorder.count(stale))
+	}
+	if resolver.Len() != 0 {
+		t.Fatalf("pre-Clear dial repopulated the cleared pool (len=%d)", resolver.Len())
+	}
+	if dial.count() != 1 {
+		t.Fatalf("dial count = %d, want 1 (no redial by the in-flight caller)", dial.count())
+	}
+
+	// The next caller dials afresh under the new generation and that fresh
+	// connection (not the stale one) is what gets pooled and reused.
+	fresh, err := resolver.ConnectionFor(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh == stale || dial.count() != 2 || resolver.Len() != 1 {
+		t.Fatalf("post-Clear dial not pooled afresh (dials=%d len=%d)", dial.count(), resolver.Len())
+	}
+	if recorder.count(fresh) != 0 {
+		t.Fatalf("fresh connection close count = %d, want 0", recorder.count(fresh))
+	}
+	again, err := resolver.ConnectionFor(target)
+	if err != nil || again != fresh || dial.count() != 2 {
+		t.Fatalf("fresh connection not reused (err=%v dials=%d)", err, dial.count())
+	}
+	if recorder.count(stale) != 1 {
+		t.Fatalf("stale connection close count changed to %d, want 1", recorder.count(stale))
+	}
+}

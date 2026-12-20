@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -334,48 +335,65 @@ func TestVerifyDirectoryIdentitySameArrayGuard(t *testing.T) {
 	}
 }
 
-func TestVerifyDirectoryIdentityCrossClusterFailover(t *testing.T) {
+func TestVerifyDirectoryIdentityCrossClusterRejectedWithoutPolicy(t *testing.T) {
 	id := drFixtureIdentity() // origin cluster-a-id, file 12345
 
-	// On the replica cluster the directory at the same relative path has a
-	// different cluster-local file ID; the path binding must accept it and
-	// say so structurally instead of failing the strict guard.
+	// Without an explicit replication policy an arbitrary other cluster is
+	// never treated as an authorized DR replica, whatever file ID the
+	// directory there carries: every policy-free entry point fails closed.
+	// (Authorized failover acceptance lives in
+	// TestVerifyDirectoryIdentityWithPolicyAuthorizedReplicaFailover.)
 	for _, currentFile := range []string{"77777", "a-completely-different-id", ""} {
 		match, err := VerifyDirectoryIdentityDetailed(id, "cluster-b-id", currentFile)
-		if err != nil {
-			t.Fatalf("failover with current file %q rejected: %v", currentFile, err)
+		if err == nil || match.Matched || !errors.Is(err, ErrDRIdentityMismatch) {
+			t.Fatalf("policy-free failover with current file %q = %s err=%v, want rejection", currentFile, match.String(), err)
 		}
-		if !match.Matched || match.SameArray || !match.IsFailover || !match.PathBound || match.FileIDVerified {
-			t.Fatalf("unexpected failover match for file %q: %s", currentFile, match.String())
+		if match.SameArray || !match.IsFailover || match.FileIDVerified {
+			t.Fatalf("policy-free failover match lost cluster context for file %q: %s", currentFile, match.String())
 		}
 		if match.CurrentClusterID != "cluster-b-id" || match.SameArrayClusterID != "cluster-a-id" {
-			t.Fatalf("failover match lost cluster context: %s", match.String())
+			t.Fatalf("policy-free failover match lost cluster context: %s", match.String())
 		}
-		if err := VerifyDirectoryIdentity(id, "cluster-b-id", currentFile); err != nil {
-			t.Fatalf("simple VerifyDirectoryIdentity rejected failover: %v", err)
+		if err := VerifyDirectoryIdentity(id, "cluster-b-id", currentFile); err == nil {
+			t.Fatalf("simple VerifyDirectoryIdentity accepted policy-free failover with file %q", currentFile)
 		}
 	}
 
 	// The method form agrees with the package-level detailed form.
 	match, err := id.Verify("cluster-b-id", "77777")
-	if err != nil || !match.IsFailover {
-		t.Fatalf("method Verify = %s err=%v", match.String(), err)
+	if err == nil || match.Matched || !match.IsFailover {
+		t.Fatalf("method Verify = %s err=%v, want policy-free rejection", match.String(), err)
 	}
 }
 
 func TestVerifyDirectoryIdentityPathOnlyAndUnguarded(t *testing.T) {
-	t.Run("path-only identity matches on any cluster", func(t *testing.T) {
-		id := DRVolumeIdentity{
-			Version: "qv2", Protocol: "nfs",
-			RelativePath: "k8s-volumes/nfs/pvc-1", ResourceName: "pvc-1",
-			Mode: "per-volume",
+	pathOnly := DRVolumeIdentity{
+		Version: "qv2", Protocol: "nfs",
+		RelativePath: "k8s-volumes/nfs/pvc-1", ResourceName: "pvc-1",
+		Mode: "per-volume",
+	}
+
+	t.Run("path-only identity is rejected without a policy on any cluster", func(t *testing.T) {
+		match, err := VerifyDirectoryIdentityDetailed(pathOnly, "any-cluster", "555")
+		if err == nil || match.Matched || !errors.Is(err, ErrDRIdentityMismatch) {
+			t.Fatalf("policy-free path-only match = %s err=%v, want rejection", match.String(), err)
 		}
-		match, err := VerifyDirectoryIdentityDetailed(id, "any-cluster", "555")
+		if err := VerifyDirectoryIdentity(pathOnly, "any-cluster", "555"); err == nil {
+			t.Fatal("simple VerifyDirectoryIdentity accepted a policy-free path-only identity")
+		}
+	})
+
+	t.Run("path-only identity matches on an authorized cluster under the root", func(t *testing.T) {
+		policy := DRReplicationPolicy{
+			AuthorizedReplicaClusters: map[string]bool{"any-cluster": true},
+			AuthorizedReplicationRoot: "/k8s-volumes",
+		}
+		match, err := VerifyDirectoryIdentityWithPolicy(pathOnly, "any-cluster", "555", "/k8s-volumes/nfs/pvc-1", policy)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !match.Matched || !match.PathBound || match.SameArray || match.IsFailover {
-			t.Fatalf("unexpected path-only match: %s", match.String())
+			t.Fatalf("unexpected authorized path-only match: %s", match.String())
 		}
 	})
 
@@ -389,10 +407,11 @@ func TestVerifyDirectoryIdentityPathOnlyAndUnguarded(t *testing.T) {
 		if !match.Matched || !match.SameArray || !match.PathBound || match.FileIDVerified {
 			t.Fatalf("unexpected unguarded same-array match: %s", match.String())
 		}
-		// ...and the same identity still fails over by path.
+		// ...but the same identity no longer fails over on path alone:
+		// cross-cluster acceptance requires the replication policy.
 		match, err = VerifyDirectoryIdentityDetailed(id, "cluster-b-id", "whatever")
-		if err != nil || !match.IsFailover {
-			t.Fatalf("unguarded failover = %s err=%v", match.String(), err)
+		if err == nil || match.Matched || !match.IsFailover {
+			t.Fatalf("policy-free unguarded failover = %s err=%v, want rejection", match.String(), err)
 		}
 	})
 }
@@ -409,5 +428,173 @@ func TestVerifyDirectoryIdentityRejectsInvalidIdentity(t *testing.T) {
 	id.SameArrayClusterID = "" // file-ID guard without its cluster
 	if _, err := VerifyDirectoryIdentityDetailed(id, "anything", "12345"); err == nil {
 		t.Fatal("guard-without-cluster identity verified")
+	}
+}
+
+// drAuthorizedPolicy is the policy used by the policy tests: cluster-b is a
+// trusted replica and /k8s-volumes is the registered replication root.
+func drAuthorizedPolicy() DRReplicationPolicy {
+	return DRReplicationPolicy{
+		AuthorizedReplicaClusters: map[string]bool{"cluster-b-id": true},
+		AuthorizedReplicationRoot: "/k8s-volumes",
+	}
+}
+
+func TestVerifyDirectoryIdentityRejectsBlankClusterOrFileID(t *testing.T) {
+	id := drFixtureIdentity() // origin cluster-a-id, file 12345
+	policy := drAuthorizedPolicy()
+	const observed = "/k8s-volumes/nfs/pvc-123"
+
+	for _, cluster := range []string{"", "   "} {
+		t.Run("blank cluster ID "+strconv.Quote(cluster), func(t *testing.T) {
+			match, err := VerifyDirectoryIdentityDetailed(id, cluster, "12345")
+			if err == nil || match.Matched || !errors.Is(err, ErrDRIdentityMismatch) {
+				t.Fatalf("blank-cluster verify = %s err=%v, want fail-closed rejection", match.String(), err)
+			}
+			if err := VerifyDirectoryIdentity(id, cluster, "12345"); err == nil {
+				t.Fatal("simple VerifyDirectoryIdentity accepted a blank cluster ID")
+			}
+			match, err = VerifyDirectoryIdentityWithPolicy(id, cluster, "77777", observed, policy)
+			if err == nil || match.Matched || !errors.Is(err, ErrDRIdentityMismatch) {
+				t.Fatalf("blank-cluster policy verify = %s err=%v, want fail-closed rejection", match.String(), err)
+			}
+		})
+	}
+
+	for _, file := range []string{"", "   "} {
+		t.Run("blank file ID "+strconv.Quote(file), func(t *testing.T) {
+			match, err := VerifyDirectoryIdentityDetailed(id, "cluster-a-id", file)
+			if err == nil || match.Matched || !errors.Is(err, ErrDRIdentityMismatch) {
+				t.Fatalf("blank-file same-array verify = %s err=%v, want fail-closed rejection", match.String(), err)
+			}
+			// Even an authorized replica failover needs a resolved file ID,
+			// although the ID is not compared across clusters.
+			match, err = VerifyDirectoryIdentityWithPolicy(id, "cluster-b-id", file, observed, policy)
+			if err == nil || match.Matched || !errors.Is(err, ErrDRIdentityMismatch) {
+				t.Fatalf("blank-file policy failover = %s err=%v, want fail-closed rejection", match.String(), err)
+			}
+		})
+	}
+}
+
+func TestVerifyDirectoryIdentityWithPolicyRejectsUnauthorizedCluster(t *testing.T) {
+	id := drFixtureIdentity()
+	const observed = "/k8s-volumes/nfs/pvc-123"
+
+	cases := []struct {
+		name        string
+		policy      DRReplicationPolicy
+		currentFile string
+	}{
+		{
+			name: "cluster not in the authorized set",
+			policy: DRReplicationPolicy{
+				AuthorizedReplicaClusters: map[string]bool{"cluster-b-id": true},
+				AuthorizedReplicationRoot: "/k8s-volumes",
+			},
+			currentFile: "77777",
+		},
+		{
+			name:        "empty policy authorizes nothing",
+			policy:      DRReplicationPolicy{},
+			currentFile: "77777",
+		},
+		{
+			name: "cluster listed but not authorized",
+			policy: DRReplicationPolicy{
+				AuthorizedReplicaClusters: map[string]bool{"cluster-evil-id": false},
+				AuthorizedReplicationRoot: "/k8s-volumes",
+			},
+			currentFile: "77777",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			match, err := VerifyDirectoryIdentityWithPolicy(id, "cluster-evil-id", tc.currentFile, observed, tc.policy)
+			if err == nil || match.Matched || !errors.Is(err, ErrDRIdentityMismatch) {
+				t.Fatalf("unauthorized-cluster verify = %s err=%v, want rejection", match.String(), err)
+			}
+			if match.SameArray || !match.IsFailover || match.FileIDVerified {
+				t.Fatalf("unauthorized-cluster match context = %s", match.String())
+			}
+		})
+	}
+}
+
+func TestVerifyDirectoryIdentityWithPolicyRejectsOutsideReplicationRoot(t *testing.T) {
+	id := drFixtureIdentity() // RelativePath k8s-volumes/nfs/pvc-123
+
+	cases := []struct {
+		name     string
+		observed string
+		root     string
+	}{
+		{name: "observed path outside the root", observed: "/other-root/nfs/pvc-123", root: "/k8s-volumes"},
+		{name: "observed path at a different directory under the root", observed: "/k8s-volumes/nfs/pvc-other", root: "/k8s-volumes"},
+		{name: "observed path is the root itself, not strictly under it", observed: "/k8s-volumes", root: "/k8s-volumes"},
+		{name: "observed path missing", observed: "", root: "/k8s-volumes"},
+		{name: "observed path with parent traversal", observed: "/k8s-volumes/nfs/../nfs/pvc-123", root: "/k8s-volumes"},
+		{name: "root missing", observed: "/k8s-volumes/nfs/pvc-123", root: ""},
+		{name: "filesystem root is too broad to register", observed: "/k8s-volumes/nfs/pvc-123", root: "/"},
+		{name: "root with traversal", observed: "/k8s-volumes/nfs/pvc-123", root: "/k8s-volumes/../etc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := DRReplicationPolicy{
+				AuthorizedReplicaClusters: map[string]bool{"cluster-b-id": true},
+				AuthorizedReplicationRoot: tc.root,
+			}
+			match, err := VerifyDirectoryIdentityWithPolicy(id, "cluster-b-id", "77777", tc.observed, policy)
+			if err == nil || match.Matched || !errors.Is(err, ErrDRIdentityMismatch) {
+				t.Fatalf("outside-root verify = %s err=%v, want rejection", match.String(), err)
+			}
+		})
+	}
+}
+
+func TestVerifyDirectoryIdentityWithPolicyAuthorizedReplicaFailover(t *testing.T) {
+	id := drFixtureIdentity() // origin cluster-a-id, file 12345
+	policy := drAuthorizedPolicy()
+
+	// On the authorized replica the directory at the same identity path has
+	// a different cluster-local file ID; the policy (authorized cluster +
+	// observed path strictly under the replication root and matching the
+	// identity path) accepts it and says so structurally.
+	for _, observed := range []string{
+		"/k8s-volumes/nfs/pvc-123",
+		"k8s-volumes/nfs/pvc-123",
+		"/k8s-volumes/nfs/pvc-123/",
+	} {
+		match, err := VerifyDirectoryIdentityWithPolicy(id, "cluster-b-id", "77777", observed, policy)
+		if err != nil {
+			t.Fatalf("authorized failover with observed %q rejected: %v", observed, err)
+		}
+		if !match.Matched || match.SameArray || !match.IsFailover || !match.PathBound || match.FileIDVerified {
+			t.Fatalf("unexpected authorized failover match for observed %q: %s", observed, match.String())
+		}
+		if match.CurrentClusterID != "cluster-b-id" || match.SameArrayClusterID != "cluster-a-id" {
+			t.Fatalf("authorized failover match lost cluster context: %s", match.String())
+		}
+		if match.AuthorizedReplicationRoot != "k8s-volumes" {
+			t.Fatalf("authorized failover match lost normalized root: %s", match.String())
+		}
+	}
+
+	// The method form agrees, and the policy-free forms still reject the
+	// very same replica directory.
+	match, err := id.VerifyWithPolicy("cluster-b-id", "77777", "/k8s-volumes/nfs/pvc-123", policy)
+	if err != nil || !match.Matched || !match.IsFailover || !match.PathBound {
+		t.Fatalf("method VerifyWithPolicy = %s err=%v", match.String(), err)
+	}
+	if err := VerifyDirectoryIdentity(id, "cluster-b-id", "77777"); err == nil {
+		t.Fatal("policy-free VerifyDirectoryIdentity accepted an authorized-replica failover")
+	}
+
+	// Same-array verification is unaffected by the policy: the origin
+	// cluster decides by its file-ID guard whether or not any replica
+	// policy is supplied.
+	match, err = VerifyDirectoryIdentityWithPolicy(id, "cluster-a-id", "12345", "/k8s-volumes/nfs/pvc-123", policy)
+	if err != nil || !match.Matched || !match.SameArray || match.IsFailover || !match.FileIDVerified {
+		t.Fatalf("same-array policy verify = %s err=%v", match.String(), err)
 	}
 }

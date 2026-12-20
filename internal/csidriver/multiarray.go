@@ -263,6 +263,25 @@ var (
 //     configured CA file/directory.
 //   - insecureSkipTLSVerify: params, then secrets, then defaults.
 //
+// Authority binding: when a Secret carries its own credentials alongside an
+// endpoint or a restPort, those credentials are bound to that authority.
+// StorageClass parameters may restate the same canonical endpoint/port, but
+// any parameter that would redirect them to a different host or a different
+// pinned port is rejected, so a less-trusted parameter source cannot steer
+// Secret credentials to another array. A component the Secret does not pin
+// (for example a port, when the Secret names only a host) remains selectable
+// by parameters. A token-only Secret pins nothing and keeps the historical
+// behaviour of taking the endpoint from parameters.
+//
+// Fallback TLS policy: driver-default (fallback) credentials -- mounted
+// directory, then environment -- must never be sent over unverified TLS at a
+// per-request caller's say-so. insecureSkipTLSVerify=true from parameters,
+// or from a Secret that carries no credentials of its own, is rejected when
+// the credentials in use are the fallback ones; only the driver's own
+// configured default (defaults.InsecureSkipTLSVerify, with no per-request
+// override) may select unverified TLS for them. A Secret carrying its own
+// credentials may set insecureSkipTLSVerify=true for its own authority.
+//
 // No error returned here ever contains a token, password, username, CA
 // content, or userinfo embedded in an endpoint.
 func ParseArrayTarget(secrets map[string]string, params map[string]string, defaults Config) (ArrayTarget, error) {
@@ -287,6 +306,17 @@ func ParseArrayTarget(secrets map[string]string, params map[string]string, defau
 				return ArrayTarget{}, fmt.Errorf("parameter key %q is present but empty", key)
 			}
 		}
+	}
+
+	// Bind Secret credentials to the authority the Secret itself named:
+	// parameters must not redirect them to a different host or pinned port.
+	// pinnedPort, when non-empty, is the port the Secret pinned (explicit
+	// restPort, else a port embedded in its endpoint) and is reapplied after
+	// resolution below so a same-host parameter spelling without a port
+	// cannot silently drop it via the defaults fallback.
+	pinnedPort, err := validateSecretAuthorityBinding(secrets, params)
+	if err != nil {
+		return ArrayTarget{}, err
 	}
 
 	endpointRaw := firstValue(params, arrayEndpointKeys...)
@@ -326,6 +356,9 @@ func ParseArrayTarget(secrets map[string]string, params map[string]string, defau
 	if explicitPortNorm != "" {
 		restPort = explicitPortNorm
 	}
+	if pinnedPort != "" {
+		restPort = pinnedPort
+	}
 
 	insecure, err := arrayInsecureFlag(params, secrets, defaults)
 	if err != nil {
@@ -337,6 +370,18 @@ func ParseArrayTarget(secrets map[string]string, params map[string]string, defau
 		return ArrayTarget{}, err
 	}
 
+	// Fallback (driver-default) credentials require verified TLS: a
+	// per-request caller -- parameters, or a Secret with no credentials of
+	// its own -- must not be able to switch them to insecureSkipTLSVerify.
+	// arrayCredentials has succeeded, so with no Secret credentials the
+	// credentials in use are necessarily the fallback ones. The driver's
+	// own configured default remains allowed (no per-request value present).
+	if requestInsecure, present, flagErr := perRequestInsecureFlag(params, secrets); flagErr != nil {
+		return ArrayTarget{}, flagErr
+	} else if present && requestInsecure && !secretHasOwnCredentials(secrets) {
+		return ArrayTarget{}, fmt.Errorf("insecureSkipTLSVerify=true in per-request parameters or the request Secret is not allowed with driver-default credentials: fallback credentials require verified TLS")
+	}
+
 	return ArrayTarget{
 		Endpoint:              "https://" + arrayURLHost(host),
 		Host:                  host,
@@ -345,6 +390,113 @@ func ParseArrayTarget(secrets map[string]string, params map[string]string, defau
 		CACert:                append([]byte(nil), bytes.TrimSpace(caBundle)...),
 		InsecureSkipTLSVerify: insecure,
 	}, nil
+}
+
+// secretHasOwnCredentials reports whether the Secret carries credential
+// material of its own (a token, or username/password material -- completeness
+// is validated by arrayCredentials). Present-but-empty values have already
+// been rejected by ParseArrayTarget before this is consulted for binding, and
+// arrayCredentials has validated the shape before it is consulted for the
+// fallback-TLS rule.
+func secretHasOwnCredentials(secrets map[string]string) bool {
+	return firstValue(secrets, arrayTokenKeys...) != "" ||
+		firstValue(secrets, arrayUsernameKeys...) != "" ||
+		firstValue(secrets, arrayPasswordKeys...) != ""
+}
+
+// validateSecretAuthorityBinding enforces the authority binding described on
+// ParseArrayTarget and returns the port the Secret pinned ("" when it pinned
+// none). Errors never quote endpoint or port values from either source.
+func validateSecretAuthorityBinding(secrets, params map[string]string) (string, error) {
+	if !secretHasOwnCredentials(secrets) {
+		return "", nil
+	}
+	secretEndpoint := firstValue(secrets, arrayEndpointKeys...)
+	secretPort := firstValue(secrets, arrayPortKeys...)
+	if secretEndpoint == "" && secretPort == "" {
+		return "", nil
+	}
+	paramsEndpoint := firstValue(params, arrayEndpointKeys...)
+	paramsPort := firstValue(params, arrayPortKeys...)
+
+	pinnedPort := ""
+	if secretPort != "" {
+		port, err := normalizeArrayPort(secretPort)
+		if err != nil {
+			return "", err
+		}
+		pinnedPort = port
+	} else if secretEndpoint != "" {
+		embedded, exists, err := arrayEndpointEmbeddedPort(secretEndpoint)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			pinnedPort = embedded
+		}
+	}
+
+	if secretEndpoint != "" && paramsEndpoint != "" {
+		secretHost, err := canonicalArrayHost(endpointHost(secretEndpoint))
+		if err != nil {
+			return "", err
+		}
+		paramsHost, err := canonicalArrayHost(endpointHost(paramsEndpoint))
+		if err != nil {
+			return "", err
+		}
+		if secretHost != paramsHost {
+			return "", fmt.Errorf("parameter endpoint conflicts with the endpoint bound to the credentials in the request Secret")
+		}
+	}
+	if pinnedPort != "" {
+		if paramsPort != "" {
+			port, err := normalizeArrayPort(paramsPort)
+			if err != nil {
+				return "", err
+			}
+			if port != pinnedPort {
+				return "", fmt.Errorf("parameter restPort conflicts with the port bound to the credentials in the request Secret")
+			}
+		}
+		if paramsEndpoint != "" {
+			embedded, exists, err := arrayEndpointEmbeddedPort(paramsEndpoint)
+			if err != nil {
+				return "", err
+			}
+			if exists && embedded != pinnedPort {
+				return "", fmt.Errorf("parameter restPort conflicts with the port bound to the credentials in the request Secret")
+			}
+		}
+	}
+	return pinnedPort, nil
+}
+
+// arrayEndpointEmbeddedPort extracts an explicitly embedded port from an
+// endpoint spelling, reporting whether one was present. Bare IPv6 spellings
+// (which contain colons but no port) correctly report none. Userinfo-bearing
+// authorities report none here; the main resolution path rejects them as
+// invalid endpoints rather than trusting a port parsed out of credentials.
+func arrayEndpointEmbeddedPort(raw string) (string, bool, error) {
+	authority := strings.TrimSpace(raw)
+	if i := strings.Index(authority, "://"); i >= 0 {
+		authority = authority[i+len("://"):]
+	}
+	if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+		authority = authority[:i]
+	}
+	if authority == "" || strings.Contains(authority, "@") {
+		return "", false, nil
+	}
+	_, port, err := net.SplitHostPort(bracketBareIPv6Host(authority))
+	if err != nil || port == "" {
+		return "", false, nil
+	}
+	normalized, err := normalizeArrayPort(port)
+	if err != nil {
+		return "", false, err
+	}
+	return normalized, true, nil
 }
 
 // normalizeArrayTarget canonicalizes a manually constructed ArrayTarget the
@@ -458,18 +610,31 @@ func arrayURLHost(host string) string {
 }
 
 func arrayInsecureFlag(params, secrets map[string]string, defaults Config) (bool, error) {
+	if value, present, err := perRequestInsecureFlag(params, secrets); err != nil {
+		return false, err
+	} else if present {
+		return value, nil
+	}
+	return defaults.InsecureSkipTLSVerify, nil
+}
+
+// perRequestInsecureFlag returns the insecureSkipTLSVerify value carried by
+// the request itself (parameters first, then the Secret) and whether either
+// source supplied one. It lets ParseArrayTarget tell a caller's explicit
+// choice apart from the driver's own configured default.
+func perRequestInsecureFlag(params, secrets map[string]string) (bool, bool, error) {
 	raw := firstValue(params, arrayInsecureKeys...)
 	if raw == "" {
 		raw = firstValue(secrets, arrayInsecureKeys...)
 	}
 	if raw == "" {
-		return defaults.InsecureSkipTLSVerify, nil
+		return false, false, nil
 	}
 	b, err := strconv.ParseBool(raw)
 	if err != nil {
-		return false, fmt.Errorf("parameter insecureSkipTLSVerify is not a valid boolean")
+		return false, true, fmt.Errorf("parameter insecureSkipTLSVerify is not a valid boolean")
 	}
-	return b, nil
+	return b, true, nil
 }
 
 // pickArraySecret returns the trimmed value for an alias group, whether any
@@ -622,6 +787,15 @@ func arrayConfiguredCA(defaults Config) ([]byte, error) {
 // fake so pooling behavior is deterministic without a Qumulo array.
 type DialFunc func(ArrayTarget) (*qumulo.Connection, error)
 
+// CloseFunc releases a pooled connection's idle transports when its entry
+// leaves the pool (LRU or idle-TTL eviction, Clear, or a generation-stale
+// dial discarded at insertion time). Implementations must only close idle
+// connections -- the Connection value must remain usable for new requests --
+// and must be safe for concurrent use. When nil, the resolver defaults to
+// calling CloseIdleConnections on any connection that exposes it (see
+// defaultCloseConnection).
+type CloseFunc func(*qumulo.Connection)
+
 // MultiArrayResolverOptions carries construction-time pool settings.
 type MultiArrayResolverOptions struct {
 	// MaxConnections bounds pooled connections (LRU eviction beyond it).
@@ -634,6 +808,10 @@ type MultiArrayResolverOptions struct {
 	// DialFunc overrides connection establishment. Nil means the default
 	// qumulo dial.
 	DialFunc DialFunc
+	// CloseFunc releases idle transports when a pooled connection is
+	// evicted or cleared. Nil means the default idle-close behaviour (see
+	// CloseFunc).
+	CloseFunc CloseFunc
 	// Now is the pool clock. Nil means time.Now. Tests inject a fake clock
 	// to drive idle eviction deterministically.
 	Now func() time.Time
@@ -652,14 +830,22 @@ type MultiArrayResolver struct {
 	MaxConnections int
 	IdleTTL        time.Duration
 	DialFunc       DialFunc
-	Now            func() time.Time
-	Logger         *slog.Logger
-	UserAgent      string
+	// CloseFunc is invoked for every connection leaving the pool. Nil
+	// means the default idle-close behaviour (see CloseFunc).
+	CloseFunc CloseFunc
+	Now       func() time.Time
+	Logger    *slog.Logger
+	UserAgent string
 
 	mu       sync.Mutex
 	entries  map[string]*arrayPoolEntry
 	lru      *list.List // front = most recently used, back = LRU
 	inflight map[string]*arrayInflightCall
+	// poolGen is a monotonic generation counter incremented by Clear.
+	// A dial that started before a Clear captures the old generation and
+	// must not repopulate the cleared pool when it completes (see
+	// ConnectionFor). Guarded by mu.
+	poolGen uint64
 }
 
 type arrayPoolEntry struct {
@@ -691,6 +877,12 @@ func WithIdleTTL(d time.Duration) MultiArrayResolverOption {
 // WithDialFunc sets the connection dial function (see DialFunc).
 func WithDialFunc(f DialFunc) MultiArrayResolverOption {
 	return func(r *MultiArrayResolver) { r.DialFunc = f }
+}
+
+// WithCloseFunc sets the idle-close hook invoked when a pooled connection
+// is evicted or cleared (see CloseFunc).
+func WithCloseFunc(f CloseFunc) MultiArrayResolverOption {
+	return func(r *MultiArrayResolver) { r.CloseFunc = f }
 }
 
 // WithNowFunc sets the pool clock, primarily for deterministic tests.
@@ -726,6 +918,7 @@ func NewMultiArrayResolverWithOptions(defaults Config, opts MultiArrayResolverOp
 		MaxConnections: opts.MaxConnections,
 		IdleTTL:        opts.IdleTTL,
 		DialFunc:       opts.DialFunc,
+		CloseFunc:      opts.CloseFunc,
 		Now:            opts.Now,
 		Logger:         opts.Logger,
 		UserAgent:      opts.UserAgent,
@@ -788,6 +981,45 @@ func (r *MultiArrayResolver) dial(target ArrayTarget) (conn *qumulo.Connection, 
 	return conn, err
 }
 
+// defaultCloseConnection is the nil-CloseFunc behaviour: close idle HTTP
+// connections on any connection exposing CloseIdleConnections. The
+// underlying *http.Transport lives inside qumulo.Connection and is not
+// reachable from this package, so today this is a no-op for default-dialed
+// connections and becomes effective automatically if qumulo.Connection ever
+// exposes that method; callers needing transport-level cleanup for their own
+// dialed connections supply CloseFunc instead.
+func defaultCloseConnection(conn *qumulo.Connection) {
+	if conn == nil {
+		return
+	}
+	if closer, ok := any(conn).(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// closeConnection runs the effective close hook for one evicted connection,
+// converting a panic into a no-op so a careless hook cannot strand pool
+// callers (the same reasoning as dial's panic recovery). Callers invoke it
+// after releasing mu and after the entry has been removed from the pool, so
+// hooks never run under the lock and each removed connection is closed once.
+func (r *MultiArrayResolver) closeConnection(conn *qumulo.Connection) {
+	if conn == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	if r.CloseFunc != nil {
+		r.CloseFunc(conn)
+		return
+	}
+	defaultCloseConnection(conn)
+}
+
+func (r *MultiArrayResolver) closeConnections(conns []*qumulo.Connection) {
+	for _, conn := range conns {
+		r.closeConnection(conn)
+	}
+}
+
 func (r *MultiArrayResolver) ensureInitLocked() {
 	if r.entries == nil {
 		r.entries = make(map[string]*arrayPoolEntry)
@@ -832,7 +1064,18 @@ func (r *MultiArrayResolver) Connect(secrets map[string]string, params map[strin
 // existing connection for an identical (normalizedEndpoint, RESTPort,
 // credentialFingerprint) key and dialing (once, even under concurrency)
 // otherwise. Expired-idle entries are evicted first; inserting beyond
-// MaxConnections evicts the least recently used entry.
+// MaxConnections evicts the least recently used entry. Every connection
+// leaving the pool this way has its idle transports closed via the CloseFunc
+// hook (after the pool lock is released).
+//
+// Generation guard: the leader captures poolGen before dialing. If Clear ran
+// while the dial was in flight, the generation has moved on and the freshly
+// dialed connection is stale with respect to the cleared pool: its idle
+// connections are closed and it is NOT inserted, so a pre-Clear dial can
+// never repopulate a cleared pool. The in-flight caller still receives the
+// connection it dialed; singleflight waiters loop and dial afresh under the
+// new generation, and the next caller after them reuses the newly inserted
+// entry.
 func (r *MultiArrayResolver) ConnectionFor(target ArrayTarget) (*qumulo.Connection, error) {
 	if r == nil {
 		return nil, fmt.Errorf("multi-array resolver is unavailable")
@@ -846,17 +1089,19 @@ func (r *MultiArrayResolver) ConnectionFor(target ArrayTarget) (*qumulo.Connecti
 	for {
 		r.mu.Lock()
 		r.ensureInitLocked()
-		r.evictIdleLocked(r.nowTime())
+		evicted := r.evictIdleLocked(r.nowTime())
 		if entry, ok := r.entries[key]; ok {
 			entry.lastUsed = r.nowTime()
 			r.lru.MoveToFront(entry.element)
 			conn := entry.conn
 			r.mu.Unlock()
+			r.closeConnections(evicted)
 			return conn, nil
 		}
 		if call, ok := r.inflight[key]; ok {
 			done := call.done
 			r.mu.Unlock()
+			r.closeConnections(evicted)
 			<-done
 			// The leader published conn/err before closing done; loop to
 			// return the pooled entry (refreshing LRU) or retry after a
@@ -868,24 +1113,32 @@ func (r *MultiArrayResolver) ConnectionFor(target ArrayTarget) (*qumulo.Connecti
 		}
 		call := &arrayInflightCall{done: make(chan struct{})}
 		r.inflight[key] = call
+		genAtDial := r.poolGen
 		r.mu.Unlock()
+		r.closeConnections(evicted)
 
 		conn, dialErr := r.dial(normalized)
 
 		r.mu.Lock()
 		delete(r.inflight, key)
 		call.conn, call.err = conn, dialErr
+		var toClose []*qumulo.Connection
 		if dialErr == nil && conn != nil {
-			r.evictIdleLocked(r.nowTime())
-			if _, exists := r.entries[key]; !exists {
+			toClose = append(toClose, r.evictIdleLocked(r.nowTime())...)
+			if genAtDial != r.poolGen {
+				// Clear() ran during the dial: close idle connections on
+				// the stale connection and do not insert it into the pool.
+				toClose = append(toClose, conn)
+			} else if _, exists := r.entries[key]; !exists {
 				entry := &arrayPoolEntry{key: key, conn: conn, lastUsed: r.nowTime()}
 				entry.element = r.lru.PushFront(entry)
 				r.entries[key] = entry
-				r.evictLRULocked()
+				toClose = append(toClose, r.evictLRULocked()...)
 			}
 		}
 		close(call.done)
 		r.mu.Unlock()
+		r.closeConnections(toClose)
 		return conn, dialErr
 	}
 }
@@ -903,56 +1156,72 @@ func (r *MultiArrayResolver) ConnectionForContext(_ context.Context, secrets map
 	return r.Connection(secrets, params)
 }
 
-func (r *MultiArrayResolver) evictIdleLocked(now time.Time) {
+// evictIdleLocked removes every entry idle longer than the TTL and returns
+// the evicted connections for the caller to idle-close after unlocking.
+func (r *MultiArrayResolver) evictIdleLocked(now time.Time) []*qumulo.Connection {
 	ttl := r.effectiveIdleTTL()
 	if ttl <= 0 {
-		return
+		return nil
 	}
+	var evicted []*qumulo.Connection
 	for key, entry := range r.entries {
 		if now.Sub(entry.lastUsed) > ttl {
-			r.removeLocked(key)
+			if conn := r.removeLocked(key); conn != nil {
+				evicted = append(evicted, conn)
+			}
 		}
 	}
+	return evicted
 }
 
-func (r *MultiArrayResolver) evictLRULocked() {
+// evictLRULocked removes least-recently-used entries until the pool is
+// within bounds and returns the evicted connections for idle-closing.
+func (r *MultiArrayResolver) evictLRULocked() []*qumulo.Connection {
+	var evicted []*qumulo.Connection
 	for len(r.entries) > r.effectiveMax() {
 		back := r.lru.Back()
 		if back == nil {
-			return
+			return evicted
 		}
 		entry, _ := back.Value.(*arrayPoolEntry)
 		if entry == nil {
 			r.lru.Remove(back)
 			continue
 		}
-		r.removeLocked(entry.key)
+		if conn := r.removeLocked(entry.key); conn != nil {
+			evicted = append(evicted, conn)
+		}
 	}
+	return evicted
 }
 
-func (r *MultiArrayResolver) removeLocked(key string) {
+// removeLocked deletes one entry and returns its connection (nil when the
+// key was absent). The caller owns idle-closing the returned connection.
+func (r *MultiArrayResolver) removeLocked(key string) *qumulo.Connection {
 	entry, ok := r.entries[key]
 	if !ok {
-		return
+		return nil
 	}
 	if entry.element != nil {
 		r.lru.Remove(entry.element)
 	}
 	delete(r.entries, key)
+	return entry.conn
 }
 
-// EvictIdle drops every connection idle longer than IdleTTL and reports how
-// many were removed. ConnectionFor also evicts lazily on each call.
+// EvictIdle drops every connection idle longer than IdleTTL, idle-closes
+// each dropped connection, and reports how many were removed. ConnectionFor
+// also evicts lazily on each call.
 func (r *MultiArrayResolver) EvictIdle() int {
 	if r == nil {
 		return 0
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.ensureInitLocked()
-	before := len(r.entries)
-	r.evictIdleLocked(r.nowTime())
-	return before - len(r.entries)
+	evicted := r.evictIdleLocked(r.nowTime())
+	r.mu.Unlock()
+	r.closeConnections(evicted)
+	return len(evicted)
 }
 
 // Prune is an alias for EvictIdle.
@@ -971,14 +1240,22 @@ func (r *MultiArrayResolver) Len() int {
 // PoolLen is an alias for Len.
 func (r *MultiArrayResolver) PoolLen() int { return r.Len() }
 
-// Clear drops every pooled connection.
+// Clear drops every pooled connection, idle-closes each one, and advances
+// the pool generation so any dial still in flight from before the Clear
+// cannot repopulate the pool when it completes (see ConnectionFor).
 func (r *MultiArrayResolver) Clear() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.ensureInitLocked()
+	cleared := make([]*qumulo.Connection, 0, len(r.entries))
+	for _, entry := range r.entries {
+		cleared = append(cleared, entry.conn)
+	}
 	r.entries = make(map[string]*arrayPoolEntry)
 	r.lru.Init()
+	r.poolGen++
+	r.mu.Unlock()
+	r.closeConnections(cleared)
 }

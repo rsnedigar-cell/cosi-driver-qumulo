@@ -22,9 +22,16 @@ import (
 // therefore binds a volume primarily to its path relative to the
 // replication root, which is invariant across the failover pair, and
 // carries the origin cluster/file ID only as a same-array guard. On the
-// origin array the guard is enforced strictly (fail closed on mismatch);
-// on any other cluster the path binding is authoritative and the caller
-// receives a structured FailoverMatch saying the match was cross-cluster.
+// origin array the guard is enforced strictly (fail closed on mismatch).
+//
+// Cross-cluster acceptance is never automatic: an arbitrary unknown cluster
+// is not an authorized replica. Failover (and path-only) acceptance requires
+// an explicit DRReplicationPolicy -- the current cluster must be listed in
+// AuthorizedReplicaClusters and the observed directory path must lie
+// strictly under AuthorizedReplicationRoot and match the identity path --
+// verified via VerifyDirectoryIdentityWithPolicy. The policy-free entry
+// points fail closed for every non-origin cluster. All entry points fail
+// closed when the current cluster ID or current file ID is empty.
 //
 // Wire format (compact, <256 bytes for typical values):
 //
@@ -92,8 +99,10 @@ type DRVolumeIdentity struct {
 	// SameArrayFileID is the origin array's file ID for the volume
 	// directory. When present (which requires SameArrayClusterID), it is
 	// enforced strictly whenever the current directory is on the origin
-	// cluster, and ignored on failover to a replica cluster. Empty means
-	// no same-array file guard.
+	// cluster, and not compared on an authorized replica failover (replica
+	// file IDs live in a different namespace). Empty means no same-array
+	// file guard. Verification still requires a non-empty current file ID
+	// in every mode.
 	SameArrayFileID string `json:"sameArrayFileID,omitempty"`
 	// Mode is "per-volume" (RelativePath names this volume's own
 	// directory) or "shared-subdir" (RelativePath names a shared parent
@@ -484,14 +493,20 @@ type FailoverMatch struct {
 	ResourceName       string
 	Protocol           string
 	Mode               string
+	// ObservedDirectoryPath and AuthorizedReplicationRoot echo the inputs
+	// a policy verification accepted (empty for the policy-free entry
+	// points, which receive no observed path). Paths carry no secrets.
+	ObservedDirectoryPath     string
+	AuthorizedReplicationRoot string
 }
 
 // String renders the match for logs without any secret material (DR
 // identities carry none).
 func (m FailoverMatch) String() string {
-	return fmt.Sprintf("FailoverMatch{Matched:%t SameArray:%t IsFailover:%t PathBound:%t FileIDVerified:%t CurrentClusterID:%q SameArrayClusterID:%q RelativePath:%q ResourceName:%q Protocol:%q Mode:%q}",
+	return fmt.Sprintf("FailoverMatch{Matched:%t SameArray:%t IsFailover:%t PathBound:%t FileIDVerified:%t CurrentClusterID:%q SameArrayClusterID:%q RelativePath:%q ResourceName:%q Protocol:%q Mode:%q ObservedDirectoryPath:%q AuthorizedReplicationRoot:%q}",
 		m.Matched, m.SameArray, m.IsFailover, m.PathBound, m.FileIDVerified,
-		m.CurrentClusterID, m.SameArrayClusterID, m.RelativePath, m.ResourceName, m.Protocol, m.Mode)
+		m.CurrentClusterID, m.SameArrayClusterID, m.RelativePath, m.ResourceName, m.Protocol, m.Mode,
+		m.ObservedDirectoryPath, m.AuthorizedReplicationRoot)
 }
 
 func newFailoverMatch(id DRVolumeIdentity, currentClusterID string) FailoverMatch {
@@ -505,28 +520,81 @@ func newFailoverMatch(id DRVolumeIdentity, currentClusterID string) FailoverMatc
 	}
 }
 
+// DRReplicationPolicy is the explicit trust policy required to accept a
+// volume directory on any cluster other than the identity's origin cluster
+// (DR failover to a replica, or any cluster for a path-only identity). An
+// empty policy authorizes nothing and therefore fails closed.
+type DRReplicationPolicy struct {
+	// AuthorizedReplicaClusters is the set of cluster IDs trusted to serve
+	// this volume as a DR replica. Membership is by exact (trimmed) cluster
+	// ID; the origin cluster never needs to be listed because same-array
+	// matches are decided by the identity's own guard.
+	AuthorizedReplicaClusters map[string]bool
+	// AuthorizedReplicationRoot is the registered replication-root path
+	// prefix on the replica (for example "/k8s-volumes" or "k8s-volumes").
+	// For a cross-cluster match the observed directory path must lie
+	// strictly under this root -- a root naming no path segment (empty or
+	// "/") is rejected as too broad -- and must match the identity path.
+	AuthorizedReplicationRoot string
+}
+
 // VerifyDirectoryIdentityDetailed checks the directory currently found at
-// the identity's path against the identity:
+// the identity's path against the identity, without any replication policy:
 //
+//   - An empty current cluster ID or empty current file ID always fails
+//     closed: the caller must actually have resolved the directory on an
+//     identified cluster.
 //   - Same array (currentClusterID equals the recorded origin cluster,
 //     which is non-empty) with a file-ID guard: the current file ID must
-//     match exactly. A mismatch -- including a missing current file ID --
-//     fails closed.
-//   - Same array without a guard, a path-only identity (no origin cluster
-//     recorded), or a different current cluster (DR failover to a replica
-//     whose cluster-local IDs necessarily differ): the path binding is
-//     authoritative and the match is accepted, with IsFailover /
-//     PathBound set so the caller can tell it is serving from a replica.
+//     match exactly. A mismatch fails closed.
+//   - Same array without a guard: the path binding decides, and the match
+//     is accepted as path-bound.
+//   - Any other cluster -- cross-cluster failover to a replica, or any
+//     cluster for a path-only identity -- is rejected: without an explicit
+//     DRReplicationPolicy there is no basis to trust this cluster as an
+//     authorized replica. Use VerifyDirectoryIdentityWithPolicy to accept
+//     a failover.
 //
 // The caller is expected to have resolved the volume directory on the
 // current cluster (at RelativePath, plus ResourceName within it in
 // shared-subdir mode; obtaining currentFileID); this function decides
-// whether that directory may be treated as this volume. In particular the
-// failover branch intentionally does not compare file IDs across clusters:
-// replica file IDs live in a different namespace.
+// whether that directory may be treated as this volume.
 func VerifyDirectoryIdentityDetailed(id DRVolumeIdentity, currentClusterID, currentFileID string) (FailoverMatch, error) {
+	return verifyDirectoryIdentity(id, currentClusterID, currentFileID, "", nil)
+}
+
+// VerifyDirectoryIdentityWithPolicy is VerifyDirectoryIdentityDetailed plus
+// an explicit replication policy and the directory path actually observed on
+// the current cluster. Same-array matches are decided exactly as in the
+// policy-free form (the origin cluster needs no policy authorization). A
+// cross-cluster failover -- or any match for a path-only identity -- is
+// accepted only when ALL of the following hold, failing closed otherwise:
+//
+//   - currentClusterID and currentFileID are both non-empty (the file ID is
+//     required even cross-cluster, as proof a directory was resolved on the
+//     replica, but it is not compared with the origin guard: replica file
+//     IDs live in a different namespace);
+//   - currentClusterID is listed in policy.AuthorizedReplicaClusters;
+//   - policy.AuthorizedReplicationRoot is a non-empty path with at least
+//     one segment;
+//   - observedDirectoryPath lies strictly under that root and matches the
+//     identity path (RelativePath, plus the resource segment in
+//     shared-subdir mode).
+//
+// An arbitrary unknown cluster is therefore never treated as an authorized
+// replica, and a directory outside the registered replication root (or at a
+// different path under it) never matches.
+func VerifyDirectoryIdentityWithPolicy(id DRVolumeIdentity, currentClusterID, currentFileID, observedDirectoryPath string, policy DRReplicationPolicy) (FailoverMatch, error) {
+	return verifyDirectoryIdentity(id, currentClusterID, currentFileID, observedDirectoryPath, &policy)
+}
+
+func verifyDirectoryIdentity(id DRVolumeIdentity, currentClusterID, currentFileID, observedDirectoryPath string, policy *DRReplicationPolicy) (FailoverMatch, error) {
 	canonical := id.canonical()
 	match := newFailoverMatch(canonical, currentClusterID)
+	match.ObservedDirectoryPath = strings.TrimSpace(observedDirectoryPath)
+	if policy != nil {
+		match.AuthorizedReplicationRoot = strings.TrimSpace(policy.AuthorizedReplicationRoot)
+	}
 	if err := canonical.validateCanonical(); err != nil {
 		return match, err
 	}
@@ -538,28 +606,150 @@ func VerifyDirectoryIdentityDetailed(id DRVolumeIdentity, currentClusterID, curr
 	match.SameArray = sameArray
 	match.IsFailover = isFailover
 
-	if sameArray && canonical.SameArrayFileID != "" {
-		if currentFileID == "" {
-			return match, fmt.Errorf("%w: same-array directory identity requires a current file ID", ErrDRIdentityMismatch)
+	// Fail closed on unidentified observations, in every mode: a directory
+	// whose cluster is unknown cannot be trusted, and one with no file ID
+	// was not actually resolved on the claimed cluster.
+	if currentClusterID == "" {
+		return match, fmt.Errorf("%w: current cluster ID is required to verify a directory identity", ErrDRIdentityMismatch)
+	}
+	if currentFileID == "" {
+		return match, fmt.Errorf("%w: current file ID is required to verify a directory identity", ErrDRIdentityMismatch)
+	}
+
+	if sameArray {
+		if canonical.SameArrayFileID != "" {
+			if currentFileID != canonical.SameArrayFileID {
+				return match, fmt.Errorf("%w: same-array file ID does not match the volume identity (fail closed)", ErrDRIdentityMismatch)
+			}
+			match.Matched = true
+			match.FileIDVerified = true
+			return match, nil
 		}
-		if currentFileID != canonical.SameArrayFileID {
-			return match, fmt.Errorf("%w: same-array file ID does not match the volume identity (fail closed)", ErrDRIdentityMismatch)
-		}
+		// Same array, no file guard: path-bound acceptance.
 		match.Matched = true
-		match.FileIDVerified = true
+		match.PathBound = true
 		return match, nil
 	}
 
-	// Path-bound acceptance: failover to a replica cluster, a path-only
-	// identity, or a same-array identity without a file guard.
+	// Not the origin cluster: cross-cluster failover when an origin is
+	// recorded, or a path-only identity. Neither may be accepted on path
+	// binding alone -- both require the explicit replication policy.
+	if canonical.SameArrayClusterID != "" {
+		if policy == nil {
+			return match, fmt.Errorf("%w: cross-cluster directory identity requires an authorized replication policy", ErrDRIdentityMismatch)
+		}
+	} else if policy == nil {
+		return match, fmt.Errorf("%w: path-only directory identity requires an authorized replication policy", ErrDRIdentityMismatch)
+	}
+
+	if !drPolicyAuthorizesCluster(policy, currentClusterID) {
+		return match, fmt.Errorf("%w: current cluster is not an authorized DR replica for this volume", ErrDRIdentityMismatch)
+	}
+	root, err := normalizeDRReplicationRoot(policy.AuthorizedReplicationRoot)
+	if err != nil {
+		return match, err
+	}
+	match.AuthorizedReplicationRoot = root
+	observed, err := normalizeDRObservedPath(observedDirectoryPath)
+	if err != nil {
+		return match, err
+	}
+	if !strings.HasPrefix(observed, root+"/") {
+		return match, fmt.Errorf("%w: observed directory path is outside the authorized replication root", ErrDRIdentityMismatch)
+	}
+	if !drObservedPathMatchesIdentity(canonical, observed) {
+		return match, fmt.Errorf("%w: observed directory path does not match the volume identity path under the replication root", ErrDRIdentityMismatch)
+	}
+
 	match.Matched = true
 	match.PathBound = true
 	return match, nil
 }
 
+// drPolicyAuthorizesCluster reports whether the policy explicitly lists the
+// current cluster as a trusted replica.
+func drPolicyAuthorizesCluster(policy *DRReplicationPolicy, currentClusterID string) bool {
+	if policy == nil {
+		return false
+	}
+	for clusterID, authorized := range policy.AuthorizedReplicaClusters {
+		if authorized && strings.TrimSpace(clusterID) == currentClusterID {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeDRReplicationRoot canonicalizes a policy root to its slash-trimmed
+// relative form ("k8s-volumes/nfs"), rejecting empty / filesystem-root-only
+// values (too broad to be a registered replication root) and any non-clean
+// or traversal spelling.
+func normalizeDRReplicationRoot(raw string) (string, error) {
+	root := strings.TrimSpace(raw)
+	if root == "" || strings.Contains(root, "\\") || strings.IndexFunc(root, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("%w: authorized replication root is missing or invalid", ErrDRIdentityMismatch)
+	}
+	root = strings.Trim(root, "/")
+	if root == "" {
+		return "", fmt.Errorf("%w: authorized replication root must name a path below the filesystem root", ErrDRIdentityMismatch)
+	}
+	if root != path.Clean(root) {
+		return "", fmt.Errorf("%w: authorized replication root is not canonical", ErrDRIdentityMismatch)
+	}
+	for _, segment := range strings.Split(root, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", fmt.Errorf("%w: authorized replication root is not canonical", ErrDRIdentityMismatch)
+		}
+	}
+	return root, nil
+}
+
+// normalizeDRObservedPath canonicalizes an observed directory path to its
+// slash-trimmed relative form, rejecting empty, traversal, backslash and
+// non-canonical spellings. Leading/trailing slashes are tolerated (they
+// name the same directory); interior spelling must be canonical.
+func normalizeDRObservedPath(raw string) (string, error) {
+	observed := strings.TrimSpace(raw)
+	if observed == "" || strings.Contains(observed, "\\") || strings.IndexFunc(observed, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("%w: observed directory path is missing or invalid", ErrDRIdentityMismatch)
+	}
+	observed = strings.Trim(observed, "/")
+	if observed == "" {
+		return "", fmt.Errorf("%w: observed directory path is missing or invalid", ErrDRIdentityMismatch)
+	}
+	if observed != path.Clean(observed) {
+		return "", fmt.Errorf("%w: observed directory path is not canonical", ErrDRIdentityMismatch)
+	}
+	for _, segment := range strings.Split(observed, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", fmt.Errorf("%w: observed directory path is not canonical", ErrDRIdentityMismatch)
+		}
+	}
+	return observed, nil
+}
+
+// drObservedPathMatchesIdentity reports whether the normalized observed path
+// is the identity's directory: RelativePath itself in per-volume mode, or
+// RelativePath (the shared parent) / RelativePath plus the resource segment
+// in shared-subdir mode.
+func drObservedPathMatchesIdentity(id DRVolumeIdentity, observed string) bool {
+	if observed == id.RelativePath {
+		return true
+	}
+	if id.Mode == DRModeSharedSubdir {
+		segment := drLastPathSegment(strings.Trim(id.ResourceName, "/"))
+		if segment != "" && observed == id.RelativePath+"/"+segment {
+			return true
+		}
+	}
+	return false
+}
+
 // VerifyDirectoryIdentity is VerifyDirectoryIdentityDetailed without the
 // structured indicator: nil means "this directory is this volume" (on the
-// origin array or on a failover replica), non-nil means fail closed.
+// origin array, decided by the same-array guard), non-nil means fail closed
+// -- including every cross-cluster directory, which requires
+// VerifyDirectoryIdentityWithPolicy.
 func VerifyDirectoryIdentity(id DRVolumeIdentity, currentClusterID, currentFileID string) error {
 	_, err := VerifyDirectoryIdentityDetailed(id, currentClusterID, currentFileID)
 	return err
@@ -568,4 +758,10 @@ func VerifyDirectoryIdentity(id DRVolumeIdentity, currentClusterID, currentFileI
 // Verify is a method convenience for VerifyDirectoryIdentityDetailed.
 func (id DRVolumeIdentity) Verify(currentClusterID, currentFileID string) (FailoverMatch, error) {
 	return VerifyDirectoryIdentityDetailed(id, currentClusterID, currentFileID)
+}
+
+// VerifyWithPolicy is a method convenience for
+// VerifyDirectoryIdentityWithPolicy.
+func (id DRVolumeIdentity) VerifyWithPolicy(currentClusterID, currentFileID, observedDirectoryPath string, policy DRReplicationPolicy) (FailoverMatch, error) {
+	return VerifyDirectoryIdentityWithPolicy(id, currentClusterID, currentFileID, observedDirectoryPath, policy)
 }
