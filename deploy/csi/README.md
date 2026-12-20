@@ -28,6 +28,9 @@ in the overlay; edit `snapshots/controller-patch.yaml` to tune) that
 provisioner retries join — the provisioner `--timeout` stays `120s` in
 both packages and bounds only the RPC wait. Live
 qualification is pending. See `docs/csi.md`.
+Restores verify private copies before granting access. Budget for full
+REST read-back of both versions and check the
+[metadata and staging requirements](../../docs/csi.md#restore-fidelity-and-failure-limits).
 
 Before applying it:
 

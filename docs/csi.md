@@ -58,7 +58,11 @@ Keep the same signing key on both sides of a 0.2.0 rollout. New `qv1`
 IDs use the 0.2.0 field set. A signed explicit `capacityBytes: 0` signals
 that the backend description must include the original directory ID.
 0.2.0 omitted zero and accepts explicit zero. Actual capacity is reported
-separately. Legacy handles retain their original description checks.
+separately. This also applies to restored NFS and SMB volumes. The
+snapshot identity is part of the signed specification fingerprint.
+Equivalent `qs1` and `qs2` sources resolve to the same specification.
+No source fields are added to the volume ID. The volume ID can still
+exceed 128 bytes. Legacy handles retain their original description checks.
 The new driver also reads preview IDs containing `boundDirectory`, which
 0.2.0 cannot decode. Inventory those before rolling back.
 
@@ -303,10 +307,10 @@ in use with different parameters"). Verify the directory is empty and has no
 export/share or other owner, remove it, and retry the provision; the next
 attempt creates it cleanly. Do not remove a non-empty directory.
 
-With `reclaimPolicy: Delete`, `DeleteVolume` first removes the export/share.
-When the signed handle records `deleteData: true`, it then verifies that the
-path still refers to the original immutable Qumulo directory ID before
-queuing tree deletion. If the path has been replaced, deletion fails safely.
+With `reclaimPolicy: Delete` and signed `deleteData: true`, the controller
+verifies the original directory ID and claims the export or share for
+deletion. It removes the protocol resource after tree deletion completes.
+A replacement directory blocks destructive deletion.
 With `deleteData: false`, the directory and its data remain after the
 protocol resource is removed. `reclaimPolicy: Retain` prevents Kubernetes
 from asking the driver to delete the volume at all.
@@ -317,8 +321,9 @@ The CSI driver can create Qumulo directory snapshots and restore them into
 **new** volumes. Create, delete, and restore are implemented (`ListSnapshots`
 is not — see below); they are unit-tested against a fake Qumulo server and
 **not yet live-verified**.
-Qumulo snapshots are copy-on-write and instantaneous. Restore walks the
-snapshot and copies files server-side, so restore time grows with data size.
+Core copies snapshot data server-side. The controller then reads back
+both versions over REST. Budget for roughly twice the logical file bytes
+in controller ingress plus per-entry metadata requests.
 
 This is unreleased relative to v0.2.0. Do not claim it proven until
 `docs/status.md` says so.
@@ -341,7 +346,32 @@ them snapshot create/delete/list fails and — because the driver lists
 snapshots before deleting a live directory — ordinary volume deletion can
 block too. The role helper grants them only on request:
 `QUMULO_SNAPSHOT_PRIVILEGES=1 ALLOW_DESTRUCTIVE=1 hack/create-driver-role.sh csi ...`.
-Sufficiency of these two privileges alone is not yet live-verified.
+Verify the service identity can read snapshot and live data, inspect ACLs,
+streams and user metadata, create private directories, set owner, group,
+mode and timestamps, and rename without overwriting an existing entry.
+The effective permissions required on Core still need live qualification.
+
+Keep `<basePath>/<protocol>` under exclusive administrative control. Reserve
+`.csi-restore-*` and `.csi-snapshot-*` for the driver. Do not export a
+parent directory, expose it through S3, or allow writers to modify these
+records. The driver checks visible NFS and SMB overlaps. Out-of-band
+access and concurrent administrative changes cannot be fenced by this
+check. An inherited explicit ACL can prevent a restore. Qualify permissions
+on an isolated tree before enabling snapshots.
+
+### Snapshot publication and retries
+
+All controllers contend for one entry beside the source directory named
+`.csi-snapshot-<directoryID>-<snapshotID>`. A regular file commits
+publication. Only a creator that observes the exact source deletion
+marker and exclusively creates a directory at that same name can
+compensate. It checks the snapshot identity again before deletion.
+A timeout, missing source, conflicting decision or uncertain create
+leaves the snapshot intact. Retry the same request to reconcile it.
+Keep the decision entries across restarts and snapshot deletion. They
+are small and the controller does not garbage-collect them. Concurrent
+first creates can still produce duplicate Core snapshots if their POSTs
+race. Reconcile any extras against all bound handles before cleanup.
 
 ### Enable the sidecar
 
@@ -405,95 +435,92 @@ startup). The driver's built-in default is `2h`. Helm exposes it as
 Kustomize snapshots overlay sets the same env var (`"2h"`) on the driver
 container in `deploy/csi/snapshots/controller-patch.yaml` — edit that
 value to tune. Raise it for trees that plausibly need longer than 2 hours
-to copy. Progress is not checkpointed durably: a controller restart, or a
-job that exceeds the restore timeout, recopies from the beginning on the
-next attempt (entries already staged by the same request are reused and
-re-verified, never trusted blindly).
+to copy and verify. There are no durable per-file checkpoints. A restart
+during copying starts a fresh attempt. A committed selection survives
+restart and can finish installation without recopying.
 
 ### Restore fidelity and failure limits
 
-A restore copies regular-file contents and directories and verifies each
-file's size. It applies each file's mode — and owner/group when Core
-reports them — after its content, deepest directories first. Everything
-else is **not preserved** and is dropped silently: Qumulo ACLs (including
-POSIX special permissions beyond the mode bits), extended attributes,
-named streams, timestamps, and hard-link identity (linked files become
-independent copies). Do not rely on a restored volume keeping the source's
-ACL-based access or timestamps; if a file needs a richer ACL than its
-mode, set permissions on the restored volume explicitly after provisioning.
+The PVC remains pending until verification and installation succeed.
+Neither an NFS export nor an SMB share is created for the staging tree.
+A regular-file copy must finish with an explicit remaining `length` of
+`"0"`. Each continuation must advance and keep the same source, stream
+and version. After checking the destination ID, type and size, the
+controller compares every byte against the snapshot in ranges of at most
+256 KiB. Short reads, inconsistent counts, missing evidence and mismatches
+block publication. Each directory page must identify the requested
+directory and supply a stable `child_count` matching the complete listing.
 
-Symlinks and special files (devices, FIFOs, sockets) are not copied: any
-such entry fails the whole restore explicitly (`FailedPrecondition`) and
-the destination is never published as a usable volume. Names the REST
-client cannot create fail the same way. Check for symlinks/special files
-in a source tree before promising a restore from it. When Core reports
-them, the restore is rejected from the snapshot's `/aggregates/` totals
-**before** any staging is written; the copy itself still rejects such
-entries as a backstop.
+For files and subdirectories the driver applies and checks POSIX mode,
+owner, group, access time, modification time and creation time. It
+finalizes directories after their children. Core assigns new file IDs,
+revision counters and change times. The new root uses the StorageClass
+mode and new timestamps. Its owner and group must match the source root.
 
-Two further fail-closed rules protect the copy. Every directory listing
-page must report `child_count`, stable across pages, matching the entries
-actually listed — a page without it (or a count that changes mid-listing)
-aborts the restore rather than trusting an unverifiable tree. And a
-multi-request file copy binds `source_stream_id`/`source_etag` from the
-first copy-chunk continuation, requires them (and the source identity)
-to stay identical in every later continuation, and forwards them on
-every later request; a continuation that changes source, stalls, or
-carries an unusable validator fails the restore.
+The following prevent readiness, including when discovered late in a copy.
 
-Restore ownership across replicas: both packages run two controller
-replicas, and the pending claim in the export/share description carries
-the owning job's token and a lease sequence while a copy runs —
-`; restore=pending; owner=<token>; lease=<n>` (a new claim is bare
-`; restore=pending`; a released claim keeps its sequence with no owner:
-`; restore=pending; lease=<n>`). Only the owner may write into the
-staging directory; it renews the lease roughly every 20 seconds while
-its job runs. A `CreateVolume` on another replica for the same claim
-answers `Aborted` (“a snapshot restore into this volume is running on
-another controller replica; retry later”) instead of copying in
-parallel. If the owning replica crashes (or restarts with a new token),
-another replica takes the claim over only after observing it unchanged
-for the full lease — about 2 minutes. An owner that loses its claim
-stops writing and deletes nothing. A job that fails for any other reason
-releases the claim (`owner=` removed, lease incremented) once all of its
-requests have returned, so a retry on any replica resumes at once. A
-permanent failure (for example an unsupported entry) for an exact
-request is remembered for about 10 minutes and answered from memory,
-instead of re-staging, re-copying, and re-deleting on every retry.
+- Symlinks, devices, sockets, FIFOs, hard-linked files and unsupported names.
+- ACLs other than those Core generates from POSIX permissions, including
+  inherited explicit ACLs on the destination.
+- Enabled SMB extended attributes, named streams or user metadata.
+- Legal holds, nonempty retention periods, archival state or missing
+  evidence from the `retrieve-file-lock=true` attributes request.
+- Missing or unreadable metadata and attribute changes that fail read-back.
 
-If a restore then fails permanently (for example an unsupported entry) on
-a volume whose StorageClass sets `deleteData: "false"`, the driver keeps
-the unpublished staging claim — marked `restore=pending` (with its
-`lease=<n>` sequence, and no `owner=`) in the export/share description —
-and logs `remove it manually` with the path, because deleting user data
-was opted out of. The claim is never returned as a usable volume, but it
-blocks reusing the name until it is removed. **Do not remove a claim
-whose lease is still live**: if the description carries `owner=<token>`
-and the lease is still advancing (or changed within the last ~2
-minutes), a copy is running on some replica — leave the staging alone
-and let the provisioner retry (`Aborted`) or the lease expire. Manual
-cleanup, in order:
+Only metadata exposed through the qualified Core endpoints can be checked.
+Do not use this feature for workloads that require other extended attributes,
+retention or archival state, or a complete filesystem image.
 
-1. Delete the restore PVC so the provisioner stops retrying (the staging
-   was never published and no workload can be using it).
-2. Re-read the export/share description and confirm the claim is no
-   longer owned (`owner=` absent) with a lease that has stopped
-   advancing; if an `owner=` is present and the lease is still live,
-   stop here and wait — that replica may still be writing.
-3. Verify the staging path is `<basePath>/<protocol>/<resource-name>` for
-   that PVC and that it resolves to the same directory ID the claim
-   carries; refuse to proceed if the path now names a different object.
-4. Remove its NFS export or SMB share, then tree-delete the staging
-   directory by that verified ID. Never delete by path alone when the ID
-   does not match, and never touch the source directory or snapshot.
-5. Retry the provision with a corrected source (a snapshot containing a
-   symlink or special file can never restore successfully).
+### Private staging and recovery
 
-Snapshot IDs are compact `qs2:` handles:
+The controller creates a mode `0700` sibling directory at
+`<basePath>/<protocol>/.csi-restore-<resource-name>`. Its
+`state-<rootID>-<fingerprint>` directory holds one file recording the
+lease or the selected directory ID. Each acquisition gets a newly created
+`attempt-<random>` tree and its own quota when enabled. A child creation
+conflict stops the copy. No retry opens or truncates an earlier attempt.
+
+The initial marker is `claim; restore=pending`. An active copy uses
+`claim; restore=pending; owner=<token>; lease=<n>`. Renewal increments
+the sequence about every 20 seconds. A released marker keeps the
+sequence and omits `owner=`. While another controller replica owns
+the copy, retries on its peer return `Aborted`. Takeover requires
+observing the exact same foreign lease for two minutes.
+An accepted write can outlive cancellation. It still addresses the
+old private file ID. Only the owner can rename its exact lease file to
+`ready-<winnerID>`. Any controller can then install that directory at the
+final path using Core RENAME with `clobber=false`. An existing target
+must have the selected ID. After creating the export or share the driver
+records `served-<winnerID>`. A completed retry needs no snapshot read.
+
+Failed attempts can consume capacity until cleanup. A permanent failure
+is cached for ten minutes. With `deleteData: "true"` the owner can claim
+unpublished staging for deletion after a permanent failure. Destructive
+volume deletion also removes matching private staging by ID after
+checking its served record. With `deleteData: "false"` the driver keeps
+the private directory. Ambiguous initial creation or interrupted cleanup
+can require operator recovery.
+
+Before manual recovery stop provisioning retries, quiesce all controller
+replicas and confirm no outstanding operations on Core. Check the original
+directory ID, fingerprint, marker state, actual volume and protocol
+resources together. Preserve any selected or served tree and all uncertain
+identities. Never delete a directory based on its name alone. Older preview
+builds could expose `restore=pending` through a normal export or share.
+Isolate those resources before upgrade. The new controller refuses to resume
+them. Do not mix preview and current restore writers.
+
+Before rollout verify exclusive create, atomic non-overwriting rename,
+stable file IDs and quotas across rename, snapshot-bound range reads,
+metadata responses, copy completion and failover with delayed operations
+on the exact Core build. Keep snapshots disabled until these checks pass.
+
+### Snapshot identifiers
+
+The compact snapshot handle has the form
 `qs2:<snapshot id>.<source directory id>.<32-hex name digest>.<mac>`.
-The MAC (a truncated HMAC-SHA256 over the endpoint and REST port as well
-as the body) binds the ID to this cluster's endpoint without carrying it
-in clear; the worst case is 101 bytes, inside the CSI 128-byte limit.
+The MAC binds the ID to the endpoint and REST port. With two 20-digit
+numeric IDs the handle is 101 bytes. Encoding enforces a 128-byte limit.
 Legacy `qs1:` signed-JSON IDs from earlier lab builds still decode for
 delete/restore but are never emitted. Like volume IDs, `qs2:` IDs are
 authenticated with `qumulo-csi-handle-key`: back that Secret up and do
@@ -501,9 +528,9 @@ not rotate it while any snapshot or PV created with it exists.
 
 ### Retained-snapshot dependency (read before deleting a source PV)
 
-Restore still copies from the **live source directory**, so a retained
-driver-created snapshot (`csi-` name suffix) keeps that directory — and
-therefore the source PV — alive. `DeleteVolume` with `deleteData: true`
+Restore reads the frozen snapshot by source directory ID. The driver
+conservatively protects the live directory and its PV while a driver-created
+snapshot (`csi-` name suffix) remains. `DeleteVolume` with `deleteData: true`
 fails `FAILED_PRECONDITION` while any such snapshot exists for the
 directory, and the PV/PVC stays pending deletion. This protection is
 deliberate and stays in place until restore by snapshot identity alone

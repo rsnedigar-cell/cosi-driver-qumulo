@@ -251,6 +251,10 @@ available. A rejected conditional PUT is never retried without its validator.
 Investigate any read-back mismatch against a known-good policy before
 resuming operations.
 
+The live `hack/kind-e2e.sh --cluster` flow also requires one of these
+environment variables set to `true` after meeting its prerequisites.
+The offline `--preflight` mode needs neither.
+
 ## 7. Install the driver
 
 ### Kustomize (default)

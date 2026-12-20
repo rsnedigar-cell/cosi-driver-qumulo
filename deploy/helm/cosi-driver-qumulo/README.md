@@ -80,6 +80,9 @@ long one `CreateVolume` RPC waits. A retained snapshot
 keeps its source PV pending deletion; delete the VolumeSnapshot first
 (and delete snapshots before disabling snapshots — see `docs/csi.md`).
 Live qualification is pending — see `docs/csi.md`.
+Restores verify private copies before granting access. Budget for full
+REST read-back of both versions and check the
+[metadata and staging requirements](../../../docs/csi.md#restore-fidelity-and-failure-limits).
 
 Before enabling the bundled SMB StorageClass, create its separate data-plane
 login with `qq auth_add_user --name k8s-smb --password` (interactive prompt),

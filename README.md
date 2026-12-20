@@ -79,6 +79,9 @@ versions 3 and 4.1 are supported. SMB mounts are fixed to SMB 3.1.1.
 CSI volume snapshots (create/delete/restore-into-new-volume) are implemented
 and unit-tested **(unreleased; not yet live-verified; off by default — Helm
 `csi.snapshots.enabled` / Kustomize `deploy/csi/snapshots`)**.
+Restores verify private copies before granting access. Budget for full
+REST read-back of both versions and check the
+[metadata and staging requirements](docs/csi.md#restore-fidelity-and-failure-limits).
 
 ## Use
 

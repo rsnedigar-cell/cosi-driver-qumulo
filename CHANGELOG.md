@@ -17,6 +17,10 @@
   rotation. See [replay and recovery](docs/install.md#protect-grant-replay-records).
   A legacy account without an ownership record cannot be adopted by name.
   Finish outstanding grants before upgrade and avoid mixed COSI writers.
+- **CSI snapshot upgrade.** Quiesce all preview controllers and isolate
+  any pending preview exports or shares. Reserve the private state paths
+  and qualify permissions, exclusive creation and non-overwriting rename
+  on Core before enabling snapshots. See [restore recovery](docs/csi.md#private-staging-and-recovery).
 - **CSI rollback.** Newly issued signed `qv1` IDs decode on 0.2.0 with
   the same signing key. Keep a current controller for operations on bound
   exports and shares. Earlier preview IDs with `boundDirectory` still
@@ -55,7 +59,7 @@
   driver switch (e.g. `QUMULO_INSECURE_SKIP_TLS_VERIFY=yes`) previously
   read as `false`; the COSI driver now stops at startup with exit 2.
   Use `true` or `false` for `QUMULO_INSECURE_SKIP_TLS_VERIFY`,
-  `QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES`,
+  `QUMULO_POLICY_IF_MATCH_VERIFIED`, `QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES`,
   `QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP`, and
   `QUMULO_COSI_ENABLE_GRPC_REFLECTION`.
 
@@ -73,6 +77,7 @@
   Deployment. The CSI controller reads none of these and keeps using its
   mounted Secret.
 - **kind e2e harness** (`hack/kind-e2e.sh --cluster`, `hack/e2e/`):
+  requires a qualified policy writer or an explicit exclusive writer,
   installs the COSI v0.2.2 CRDs/controller, patches endpoint/TLS from the
   environment, asserts claim/access/Secret/Bucket objects exist before
   deletion, and verifies real revoke/delete teardown (never
@@ -113,7 +118,7 @@
   is not supported or advertised (a CSI volume ID cannot be reconstructed
   from Core state, so `source_volume_id` cannot be populated for every
   entry); the RPC returns `Unimplemented`.
-  Qumulo directory snapshots are instantaneous; restore is a server-side tree copy. The
+  Restore uses server-side copy and controller read-back. The
   snapshotter sidecar is off by default (Helm `csi.snapshots.enabled`,
   Kustomize overlay `deploy/csi/snapshots`) so clusters without snapshot CRDs
   keep a working CSI install. Unit-tested against the fake Qumulo server;
@@ -121,6 +126,16 @@
 
 ### Fixed
 
+- **Restore isolation.** Each copy has fresh private directory and file IDs.
+  A durable lease transition selects one verified tree for installation.
+  Only then can NFS or SMB access be created. Restored volume IDs retain
+  the 0.2.0 `qv1` field set and signed explicit zero capacity.
+- **Snapshot compensation.** Publication and cleanup contend for one
+  durable decision. A failed validation alone cannot delete a snapshot.
+- **Restore verification.** Require explicit copy completion and compare
+  all file bytes in bounded ranges. Check permissions and timestamps.
+  Explicit ACLs, hard links, named streams, user metadata, file locks,
+  archival state and unverifiable attributes block publication.
 - **CSI Kustomize snapshots overlay repaired.** `deploy/csi/snapshots`
   loaded its ancestor `../` and kustomize rejected the cycle. The shared
   resources and the CSI image tag now live in `deploy/csi/base/`:
@@ -148,8 +163,9 @@
   packages) bounds only how long one `CreateVolume` RPC waits. Helm gains
   `csi.snapshots.restoreTimeout` (`QUMULO_CSI_RESTORE_TIMEOUT`) and keeps
   `csi.controller.provisionerTimeout`/`snapshotterTimeout` tunable; the
-  Kustomize snapshots overlay sets `QUMULO_CSI_RESTORE_TIMEOUT="2h"`. No
-  durable restore checkpoints exist yet, so a controller restart recopies.
+  Kustomize snapshots overlay sets `QUMULO_CSI_RESTORE_TIMEOUT="2h"`. A
+  restart before verified selection recopies from scratch. There are no
+  per-file checkpoints.
 
 ## 0.2.0 - 2026-08-17
 
