@@ -174,6 +174,38 @@ func (s *MemoryStore) UpdateState(ctx context.Context, id string, expectedState,
 	return cloneIntentRecord(rec), nil
 }
 
+// ClaimIntent atomically claims an intent for reconciliation. A mismatched
+// state or attempt returns ErrStateConflict without modifying the record.
+func (s *MemoryStore) ClaimIntent(ctx context.Context, id string, expectedState OperationState, expectedAttempt int, ownerID string, leaseUntil time.Time) (IntentRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateIntentID(id); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateOperationState(expectedState); err != nil {
+		return IntentRecord{}, err
+	}
+	if strings.TrimSpace(ownerID) == "" {
+		return IntentRecord{}, errors.New("journal: claim owner id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[id]
+	if !ok {
+		return IntentRecord{}, ErrIntentNotFound
+	}
+	if rec.State != expectedState || rec.Attempt != expectedAttempt {
+		return IntentRecord{}, ErrStateConflict
+	}
+	rec.OwnerID = ownerID
+	rec.Attempt++
+	rec.LeaseUntil = leaseUntil
+	rec.UpdatedAt = s.clock()
+	s.records[id] = cloneIntentRecord(rec)
+	return cloneIntentRecord(rec), nil
+}
+
 // ListPending returns deep copies of all non-terminal records, sorted by ID.
 func (s *MemoryStore) ListPending(ctx context.Context) ([]IntentRecord, error) {
 	if err := ctx.Err(); err != nil {

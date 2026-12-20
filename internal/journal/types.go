@@ -35,18 +35,18 @@ const (
 // IntentRecord is the durable write-ahead record persisted before the first
 // mutating call against Qumulo Core.
 type IntentRecord struct {
-	ID            string            `json:"id"`
-	Kind          OperationKind     `json:"kind"`
-	State         OperationState    `json:"state"`
-	ResourceKey   string            `json:"resource_key"`
-	TargetPath    string            `json:"target_path,omitempty"`
-	OwnerID       string            `json:"owner_id,omitempty"`
-	Metadata      map[string]string `json:"metadata,omitempty"`
-	Attempt       int               `json:"attempt"`
-	LastError     string            `json:"last_error,omitempty"`
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
-	LeaseUntil    time.Time         `json:"lease_until"`
+	ID          string            `json:"id"`
+	Kind        OperationKind     `json:"kind"`
+	State       OperationState    `json:"state"`
+	ResourceKey string            `json:"resource_key"`
+	TargetPath  string            `json:"target_path,omitempty"`
+	OwnerID     string            `json:"owner_id,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+	Attempt     int               `json:"attempt"`
+	LastError   string            `json:"last_error,omitempty"`
+	CreatedAt   time.Time         `json:"created_at"`
+	UpdatedAt   time.Time         `json:"updated_at"`
+	LeaseUntil  time.Time         `json:"lease_until"`
 }
 
 // Store persists write-ahead intent records durably.
@@ -54,6 +54,10 @@ type Store interface {
 	PutIntent(ctx context.Context, rec IntentRecord) error
 	GetIntent(ctx context.Context, id string) (IntentRecord, error)
 	UpdateState(ctx context.Context, id string, expectedState, nextState OperationState, lastErr string) (IntentRecord, error)
+	// ClaimIntent atomically takes ownership of an intent matching the expected
+	// state and attempt, advancing OwnerID, Attempt and LeaseUntil. A stale
+	// expectation returns ErrStateConflict without modifying the record.
+	ClaimIntent(ctx context.Context, id string, expectedState OperationState, expectedAttempt int, ownerID string, leaseUntil time.Time) (IntentRecord, error)
 	ListPending(ctx context.Context) ([]IntentRecord, error)
 	DeleteIntent(ctx context.Context, id string) error
 }

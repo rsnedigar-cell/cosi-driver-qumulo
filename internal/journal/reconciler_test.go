@@ -154,14 +154,14 @@ func TestReconcilerTerminalFailureAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetIntent(fail): %v", err)
 	}
-	if failed.State != StateFailed || failed.LastError != "terminal failure" || failed.Attempt != 1 {
+	if failed.State != StateFailed || failed.LastError != "terminal failure" || failed.Attempt != 2 {
 		t.Fatalf("unexpected failed record: %+v", failed)
 	}
 	retried, err := store.GetIntent(ctx, "retry")
 	if err != nil {
 		t.Fatalf("GetIntent(retry): %v", err)
 	}
-	if retried.State != StatePending || retried.LastError != "transient failure" || retried.Attempt != 1 {
+	if retried.State != StatePending || retried.LastError != "transient failure" || retried.Attempt != 2 {
 		t.Fatalf("unexpected retried record: %+v", retried)
 	}
 	unhandled, err := store.GetIntent(ctx, "unhandled")
@@ -255,8 +255,8 @@ func TestReconcilerConcurrentReconcilersCASConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetIntent: %v", err)
 	}
-	if final.State != StateCommitted || final.Attempt != 1 {
-		t.Fatalf("expected a single commit transition, got %+v", final)
+	if final.State != StateCommitted || final.Attempt != 2 {
+		t.Fatalf("expected a single claim plus commit transition, got %+v", final)
 	}
 	stats1, stats2 := r1.Stats(), r2.Stats()
 	if stats1.Resumed+stats2.Resumed != 1 {
@@ -265,8 +265,8 @@ func TestReconcilerConcurrentReconcilersCASConflict(t *testing.T) {
 	if stats1.Conflicts+stats2.Conflicts != 1 {
 		t.Fatalf("CAS conflicts = %d, want 1 (%+v, %+v)", stats1.Conflicts+stats2.Conflicts, stats1, stats2)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("handler calls = %d, want 2 concurrent dispatches", calls.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("handler calls = %d, want exactly 1 after atomic lease claim", calls.Load())
 	}
 }
 
@@ -411,5 +411,123 @@ func TestReconcilerStartExitsCleanlyOnCancel(t *testing.T) {
 	cancelNow()
 	if err := r.Start(canceledCtx); err != nil {
 		t.Fatalf("Start on canceled context returned %v, want nil", err)
+	}
+}
+
+func TestReconcilerClaimsLeaseBeforeHandler(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	now := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+	rec := testRecord("claim-1", StatePending)
+	rec.LeaseUntil = now.Add(-time.Second)
+	rec.OwnerID = "old-owner"
+	if err := store.PutIntent(ctx, rec); err != nil {
+		t.Fatalf("PutIntent: %v", err)
+	}
+
+	var checked atomic.Bool
+	r := NewOrphanReconciler(store, ReconcilerConfig{MaxConcurrency: 1, LeaseDuration: time.Minute})
+	r.now = func() time.Time { return now }
+	if err := r.RegisterHandler(OpCreateBucket, func(_ context.Context, claimed IntentRecord) (ReconcileAction, error) {
+		stored, err := store.GetIntent(ctx, claimed.ID)
+		if err != nil {
+			return ActionFailed, err
+		}
+		if claimed.Attempt != 1 || claimed.OwnerID == "old-owner" || claimed.OwnerID == "" {
+			t.Errorf("handler received unclaimed record: %+v", claimed)
+		}
+		if !claimed.LeaseUntil.Equal(now.Add(time.Minute)) {
+			t.Errorf("claimed LeaseUntil = %v, want %v", claimed.LeaseUntil, now.Add(time.Minute))
+		}
+		if stored.Attempt != 1 || stored.OwnerID != claimed.OwnerID {
+			t.Errorf("store did not durably claim before handler: %+v", stored)
+		}
+		checked.Store(true)
+		return ActionCommitted, nil
+	}); err != nil {
+		t.Fatalf("RegisterHandler: %v", err)
+	}
+	if err := r.RunOnce(ctx); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if !checked.Load() {
+		t.Fatal("handler did not run")
+	}
+	final, err := store.GetIntent(ctx, "claim-1")
+	if err != nil {
+		t.Fatalf("GetIntent: %v", err)
+	}
+	if final.State != StateCommitted || final.Attempt != 2 {
+		t.Fatalf("unexpected final record: %+v", final)
+	}
+}
+
+func TestReconcilerIsolatesCorruptRecordsAndStartContinues(t *testing.T) {
+	ctx := context.Background()
+	client := newMockFileClient()
+	store := NewFileStore(client, "/cosi/journal")
+	now := time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)
+	rec := testRecord("live-1", StatePending)
+	rec.LeaseUntil = now.Add(-time.Second)
+	if err := store.PutIntent(ctx, rec); err != nil {
+		t.Fatalf("PutIntent: %v", err)
+	}
+	client.putRaw("/cosi/journal/empty.json", []byte{})
+	client.putRaw("/cosi/journal/corrupt.json", []byte(`{not-json`))
+	client.putRaw("/cosi/journal/forged.json", []byte(`{"id":"other","kind":"create_bucket","state":"pending"}`))
+
+	var calls atomic.Int64
+	r := NewOrphanReconciler(store, ReconcilerConfig{
+		PollInterval:   2 * time.Millisecond,
+		MaxConcurrency: 1,
+	})
+	r.now = func() time.Time { return now }
+	if err := r.RegisterHandler(OpCreateBucket, func(_ context.Context, rec IntentRecord) (ReconcileAction, error) {
+		calls.Add(1)
+		return ActionCommitted, nil
+	}); err != nil {
+		t.Fatalf("RegisterHandler: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- r.Start(runCtx) }()
+	defer cancel()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got, err := store.GetIntent(ctx, "live-1")
+		if err == nil && got.State == StateCommitted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("corrupt records prevented reconciliation: rec=%+v err=%v", got, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	stats := r.Stats()
+	if stats.Corrupt < 3 {
+		t.Fatalf("Corrupt = %d, want at least 3", stats.Corrupt)
+	}
+	corruptSet := map[string]bool{}
+	for _, name := range stats.CorruptFiles {
+		corruptSet[name] = true
+	}
+	for _, want := range []string{"empty.json", "corrupt.json", "forged.json"} {
+		if !corruptSet[want] {
+			t.Fatalf("CorruptFiles = %v, missing %q", stats.CorruptFiles, want)
+		}
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Start returned %v after cancellation, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not exit after cancellation")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("handler calls = %d, want 1", calls.Load())
 	}
 }

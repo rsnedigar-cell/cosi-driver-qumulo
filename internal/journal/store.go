@@ -2,6 +2,8 @@ package journal
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +12,6 @@ import (
 	"os"
 	"path"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,15 +19,16 @@ import (
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
-// maxRecordBytes bounds journal record reads. ReadFileRange itself caps a
-// single request at 512 KiB; journal records are tiny metadata documents.
+// maxRecordBytes bounds journal record reads. Journal records are tiny
+// metadata documents.
 const maxRecordBytes = 512 << 10
 
-// FileClient is the narrow subset of *qumulo.Connection used by FileStore.
-// Deletion is typed as an optional capability (DeleteFile, or DoJSON for a
-// direct REST DELETE) because Qumulo exposes file deletion through the generic
-// REST call rather than a dedicated exported helper.
-type FileClient interface {
+// errCorruptRecord marks a persisted record that cannot be decoded or
+// validated. Scans isolate these records instead of aborting.
+var errCorruptRecord = errors.New("journal: malformed intent record")
+
+// baseFileClient is the pre-existing Qumulo filesystem capability subset.
+type baseFileClient interface {
 	EnsureDirectory(ctx context.Context, fsPath, mode string) (*qumulo.FileAttributes, error)
 	CreateFile(ctx context.Context, parent, name string) (*qumulo.FileAttributes, error)
 	WriteFileData(ctx context.Context, id string, data []byte) error
@@ -35,9 +37,26 @@ type FileClient interface {
 	ListDirectory(ctx context.Context, ref, snapshotID string) (*qumulo.DirectoryListing, error)
 }
 
-// Compile-time confirmation that the production REST client satisfies the
-// interface directly.
-var _ FileClient = (*qumulo.Connection)(nil)
+// FileClient is the narrow capability subset used by FileStore. ReadFile
+// returns the immutable identity, ETag and data from one backend read so CAS
+// updates can never be redirected to a recreated path. WriteFileIfMatch
+// performs a conditional PUT against the immutable file ID (mapping HTTP 412
+// to a precondition error), and RenameNoClobber publishes staged files
+// exclusively using Qumulo's RENAME action with clobber:false.
+//
+// Deletion is typed as an optional capability (DeleteFile, or DoJSON for a
+// direct REST DELETE) because Qumulo exposes file deletion through the generic
+// REST call rather than a dedicated exported helper.
+type FileClient interface {
+	baseFileClient
+	ReadFile(ctx context.Context, ref string) (fileID, etag string, data []byte, err error)
+	WriteFileIfMatch(ctx context.Context, fileID, etag string, data []byte) error
+	RenameNoClobber(ctx context.Context, oldPath, newPath string) error
+}
+
+// Compile-time confirmation that the production REST client still satisfies
+// the base filesystem operations it has always provided directly.
+var _ baseFileClient = (*qumulo.Connection)(nil)
 
 type filePathDeleter interface {
 	DeleteFile(ctx context.Context, fsPath string) error
@@ -48,7 +67,8 @@ type fileRESTDeleter interface {
 }
 
 // FileStore persists each IntentRecord as validated JSON at
-// <journalDir>/<safe-id>.json in a Qumulo directory.
+// <journalDir>/<safe-id>.json in a Qumulo directory. Cross-process update
+// safety comes from ETag conditional PUTs, never from the process-local mutex.
 type FileStore struct {
 	client FileClient
 	dir    string
@@ -57,6 +77,10 @@ type FileStore struct {
 	mu       sync.RWMutex
 	ensureMu sync.Mutex
 	ensured  bool
+
+	corruptMu       sync.Mutex
+	corrupt         []string
+	corruptSnapshot []string
 }
 
 // NewFileStore creates a journal store rooted at dir. The directory is created
@@ -130,75 +154,110 @@ func isAlreadyExists(err error) bool {
 	return false
 }
 
-func (s *FileStore) readFileData(ctx context.Context, fileID, sizeText string) ([]byte, error) {
-	if fileID == "" {
-		return nil, errors.New("journal: referenced file has no stable id")
+func isPreconditionFailed(err error) bool {
+	if err == nil {
+		return false
 	}
-	length := int64(maxRecordBytes)
-	if sizeText != "" {
-		size, err := strconv.ParseInt(sizeText, 10, 64)
-		if err != nil || size < 0 {
-			return nil, fmt.Errorf("journal: invalid file size %q", sizeText)
-		}
-		if size > maxRecordBytes {
-			return nil, fmt.Errorf("journal: record file size %d exceeds limit", size)
-		}
-		if size == 0 {
-			return []byte{}, nil
-		}
-		length = size
+	if errors.Is(err, ErrStateConflict) {
+		return true
 	}
-	data, err := s.client.ReadFileRange(ctx, fileID, "", 0, length)
-	if err != nil {
-		if isFileNotFound(err) {
-			return nil, ErrIntentNotFound
-		}
-		return nil, fmt.Errorf("journal: read record file %q: %w", fileID, err)
+	if api, ok := qumulo.AsAPIError(err); ok && api.IsPreconditionFailed() {
+		return true
 	}
-	if len(data) > maxRecordBytes {
-		return nil, fmt.Errorf("journal: record data exceeds limit")
-	}
-	return data, nil
+	return false
 }
 
 func decodeIntentRecord(data []byte, expectedID string) (IntentRecord, error) {
 	var rec IntentRecord
 	if err := json.Unmarshal(data, &rec); err != nil {
-		return IntentRecord{}, fmt.Errorf("journal: decode intent %q: %w", expectedID, err)
+		return IntentRecord{}, fmt.Errorf("%w: decode intent %q: %v", errCorruptRecord, expectedID, err)
 	}
 	if err := validateIntentRecord(rec); err != nil {
-		return IntentRecord{}, err
+		return IntentRecord{}, fmt.Errorf("%w: %v", errCorruptRecord, err)
 	}
 	if expectedID != "" && rec.ID != expectedID {
-		return IntentRecord{}, fmt.Errorf("journal: record id %q does not match filename %q", rec.ID, expectedID)
+		return IntentRecord{}, fmt.Errorf("%w: record id %q does not match filename %q", errCorruptRecord, rec.ID, expectedID)
 	}
 	return rec, nil
 }
 
-func (s *FileStore) getIntentLocked(ctx context.Context, id string) (IntentRecord, error) {
-	fsPath := s.recordPath(id)
-	attrs, err := s.client.FileAttributes(ctx, fsPath)
-	if err != nil {
-		if isFileNotFound(err) {
-			return IntentRecord{}, ErrIntentNotFound
-		}
-		return IntentRecord{}, fmt.Errorf("journal: inspect intent %q: %w", id, err)
-	}
-	if attrs == nil {
-		return IntentRecord{}, fmt.Errorf("journal: inspect intent %q returned no attributes", id)
-	}
-	if attrs.Type != "" && attrs.Type != qumulo.FileTypeFile {
-		return IntentRecord{}, fmt.Errorf("journal: intent %q is not a regular file", id)
-	}
-	data, err := s.readFileData(ctx, attrs.ID, attrs.Size)
-	if err != nil {
-		return IntentRecord{}, err
-	}
-	return decodeIntentRecord(data, id)
+type storedRecord struct {
+	fileID string
+	etag   string
+	rec    IntentRecord
 }
 
-// PutIntent creates <journalDir>/<safe-id>.json exclusively. A duplicate ID is
-// reported as ErrIntentExists.
+// readRecord performs one backend read that returns the immutable fileID,
+// ETag and payload together, then decodes and validates the payload.
+func (s *FileStore) readRecord(ctx context.Context, ref, expectedID string) (storedRecord, error) {
+	fileID, etag, data, err := s.client.ReadFile(ctx, ref)
+	if err != nil {
+		if isFileNotFound(err) {
+			return storedRecord{}, ErrIntentNotFound
+		}
+		return storedRecord{}, fmt.Errorf("journal: read intent %q: %w", expectedID, err)
+	}
+	if fileID == "" {
+		return storedRecord{}, fmt.Errorf("journal: record %q has no stable id", expectedID)
+	}
+	if len(data) > maxRecordBytes {
+		return storedRecord{}, fmt.Errorf("%w: record %q exceeds size limit", errCorruptRecord, expectedID)
+	}
+	rec, err := decodeIntentRecord(data, expectedID)
+	if err != nil {
+		return storedRecord{}, err
+	}
+	return storedRecord{fileID: fileID, etag: etag, rec: rec}, nil
+}
+
+func (s *FileStore) writeIfMatch(ctx context.Context, fileID, etag, id string, data []byte) error {
+	if fileID == "" {
+		return fmt.Errorf("journal: intent %q has no immutable file id for update", id)
+	}
+	if strings.TrimSpace(etag) == "" {
+		return fmt.Errorf("journal: intent %q has no usable ETag for conditional update", id)
+	}
+	return s.client.WriteFileIfMatch(ctx, fileID, etag, data)
+}
+
+func (s *FileStore) createStagingFile(ctx context.Context, id string) (string, string, string, error) {
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		var token [8]byte
+		if _, err := cryptorand.Read(token[:]); err != nil {
+			return "", "", "", fmt.Errorf("journal: generate staging name: %w", err)
+		}
+		name := ".tmp-" + id + "-" + hex.EncodeToString(token[:])
+		fsPath := path.Join(s.directory(), name)
+		attrs, err := s.client.CreateFile(ctx, s.directory(), name)
+		if err != nil {
+			if isAlreadyExists(err) {
+				lastErr = err
+				continue
+			}
+			return "", "", "", fmt.Errorf("journal: create staging file %q: %w", name, err)
+		}
+		if attrs != nil && attrs.ID != "" {
+			return name, fsPath, attrs.ID, nil
+		}
+		resolved, getErr := s.client.FileAttributes(ctx, fsPath)
+		if getErr != nil {
+			_ = s.deleteByIDOrPath(ctx, "", fsPath)
+			return "", "", "", fmt.Errorf("journal: resolve staging file %q: %w", name, getErr)
+		}
+		if resolved == nil || resolved.ID == "" {
+			_ = s.deleteByIDOrPath(ctx, "", fsPath)
+			return "", "", "", fmt.Errorf("journal: staging file %q has no stable id", name)
+		}
+		return name, fsPath, resolved.ID, nil
+	}
+	return "", "", "", fmt.Errorf("journal: allocate staging file: %w", lastErr)
+}
+
+// PutIntent writes and validates the JSON payload into a staging file, then
+// publishes it to <journalDir>/<safe-id>.json with an exclusive no-clobber
+// rename. A duplicate ID is reported as ErrIntentExists and the staging file
+// is removed.
 func (s *FileStore) PutIntent(ctx context.Context, rec IntentRecord) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -213,47 +272,44 @@ func (s *FileStore) PutIntent(ctx context.Context, rec IntentRecord) error {
 	if err != nil {
 		return fmt.Errorf("journal: encode intent %q: %w", rec.ID, err)
 	}
+	if !json.Valid(data) {
+		return fmt.Errorf("journal: encoded intent %q is not valid JSON", rec.ID)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	fsPath := s.recordPath(rec.ID)
-	if attrs, err := s.client.FileAttributes(ctx, fsPath); err == nil && attrs != nil {
-		return ErrIntentExists
-	} else if err != nil && !isFileNotFound(err) {
-		return fmt.Errorf("journal: inspect existing intent %q: %w", rec.ID, err)
+	stagingName, stagingPath, stagingID, err := s.createStagingFile(ctx, rec.ID)
+	if err != nil {
+		return err
+	}
+	if err := s.client.WriteFileData(ctx, stagingID, data); err != nil {
+		_ = s.deleteByIDOrPath(ctx, stagingID, stagingPath)
+		return fmt.Errorf("journal: write staged intent %q (%s): %w", rec.ID, stagingName, err)
 	}
 
-	attrs, err := s.client.CreateFile(ctx, s.directory(), rec.ID+".json")
-	if err != nil {
-		// A concurrent creator wins; reconcile the ambiguous failure by
-		// checking whether the record now exists.
-		if existing, getErr := s.client.FileAttributes(ctx, fsPath); getErr == nil && existing != nil {
-			return ErrIntentExists
-		}
+	// Read the staged payload back and validate it before publishing.
+	readID, _, readData, readErr := s.client.ReadFile(ctx, stagingID)
+	if readErr != nil {
+		_ = s.deleteByIDOrPath(ctx, stagingID, stagingPath)
+		return fmt.Errorf("journal: validate staged intent %q: %w", rec.ID, readErr)
+	}
+	if readID != "" && readID != stagingID {
+		_ = s.deleteByIDOrPath(ctx, stagingID, stagingPath)
+		return fmt.Errorf("journal: staged intent %q resolved to different file id %q", rec.ID, readID)
+	}
+	if _, err := decodeIntentRecord(readData, rec.ID); err != nil {
+		_ = s.deleteByIDOrPath(ctx, stagingID, stagingPath)
+		return fmt.Errorf("journal: validate staged intent %q: %w", rec.ID, err)
+	}
+
+	finalPath := s.recordPath(rec.ID)
+	if err := s.client.RenameNoClobber(ctx, stagingPath, finalPath); err != nil {
+		_ = s.deleteByIDOrPath(ctx, stagingID, stagingPath)
 		if isAlreadyExists(err) {
 			return ErrIntentExists
 		}
-		return fmt.Errorf("journal: create intent %q: %w", rec.ID, err)
-	}
-	if attrs == nil {
-		return fmt.Errorf("journal: create intent %q returned no attributes", rec.ID)
-	}
-	fileID := attrs.ID
-	if fileID == "" {
-		resolved, getErr := s.client.FileAttributes(ctx, fsPath)
-		if getErr != nil {
-			return fmt.Errorf("journal: resolve created intent %q: %w", rec.ID, getErr)
-		}
-		if resolved == nil || resolved.ID == "" {
-			return fmt.Errorf("journal: created intent %q has no stable id", rec.ID)
-		}
-		fileID = resolved.ID
-	}
-	if err := s.client.WriteFileData(ctx, fileID, data); err != nil {
-		// Best effort cleanup of an empty/partial record on write failure.
-		_ = s.deleteByIDOrPath(ctx, fileID, fsPath)
-		return fmt.Errorf("journal: write intent %q: %w", rec.ID, err)
+		return fmt.Errorf("journal: publish intent %q: %w", rec.ID, err)
 	}
 	return nil
 }
@@ -271,12 +327,17 @@ func (s *FileStore) GetIntent(ctx context.Context, id string) (IntentRecord, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.getIntentLocked(ctx, id)
+	stored, err := s.readRecord(ctx, s.recordPath(id), id)
+	if err != nil {
+		return IntentRecord{}, err
+	}
+	return cloneIntentRecord(stored.rec), nil
 }
 
-// UpdateState performs a read/CAS-check/write sequence guarded locally by the
-// store lock. State mismatch is rejected with ErrStateConflict and left
-// untouched.
+// UpdateState performs a read/CAS-check/conditional-PUT sequence against the
+// immutable file ID and ETag returned by a single read. A state mismatch or a
+// stale ETag (HTTP 412/precondition failure) is rejected with
+// ErrStateConflict and left untouched.
 func (s *FileStore) UpdateState(ctx context.Context, id string, expectedState, nextState OperationState, lastErr string) (IntentRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return IntentRecord{}, err
@@ -297,13 +358,14 @@ func (s *FileStore) UpdateState(ctx context.Context, id string, expectedState, n
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	rec, err := s.getIntentLocked(ctx, id)
+	stored, err := s.readRecord(ctx, s.recordPath(id), id)
 	if err != nil {
 		return IntentRecord{}, err
 	}
-	if rec.State != expectedState {
+	if stored.rec.State != expectedState {
 		return IntentRecord{}, ErrStateConflict
 	}
+	rec := stored.rec
 	rec.State = nextState
 	rec.LastError = lastErr
 	rec.Attempt++
@@ -312,27 +374,96 @@ func (s *FileStore) UpdateState(ctx context.Context, id string, expectedState, n
 	if err != nil {
 		return IntentRecord{}, fmt.Errorf("journal: encode intent %q: %w", id, err)
 	}
-	fsPath := s.recordPath(id)
-	attrs, err := s.client.FileAttributes(ctx, fsPath)
-	if err != nil {
-		if isFileNotFound(err) {
-			return IntentRecord{}, ErrIntentNotFound
+	if err := s.writeIfMatch(ctx, stored.fileID, stored.etag, id, data); err != nil {
+		if isPreconditionFailed(err) || isFileNotFound(err) {
+			return IntentRecord{}, ErrStateConflict
 		}
-		return IntentRecord{}, fmt.Errorf("journal: inspect intent %q for update: %w", id, err)
-	}
-	if attrs == nil || attrs.ID == "" {
-		return IntentRecord{}, fmt.Errorf("journal: intent %q has no stable id for update", id)
-	}
-	if attrs.Type != "" && attrs.Type != qumulo.FileTypeFile {
-		return IntentRecord{}, fmt.Errorf("journal: intent %q is not a regular file", id)
-	}
-	if err := s.client.WriteFileData(ctx, attrs.ID, data); err != nil {
 		return IntentRecord{}, fmt.Errorf("journal: update intent %q: %w", id, err)
 	}
 	return cloneIntentRecord(rec), nil
 }
 
+// ClaimIntent reads the current immutable file identity and ETag, verifies the
+// expected state and attempt, and conditionally writes the claimed lease. A
+// stale read or concurrent claim returns ErrStateConflict.
+func (s *FileStore) ClaimIntent(ctx context.Context, id string, expectedState OperationState, expectedAttempt int, ownerID string, leaseUntil time.Time) (IntentRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateIntentID(id); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateOperationState(expectedState); err != nil {
+		return IntentRecord{}, err
+	}
+	if strings.TrimSpace(ownerID) == "" {
+		return IntentRecord{}, errors.New("journal: claim owner id is required")
+	}
+	if s.client == nil {
+		return IntentRecord{}, errors.New("journal: file client is nil")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stored, err := s.readRecord(ctx, s.recordPath(id), id)
+	if err != nil {
+		return IntentRecord{}, err
+	}
+	if stored.rec.State != expectedState || stored.rec.Attempt != expectedAttempt {
+		return IntentRecord{}, ErrStateConflict
+	}
+	rec := stored.rec
+	rec.OwnerID = ownerID
+	rec.Attempt++
+	rec.LeaseUntil = leaseUntil
+	rec.UpdatedAt = s.clock()
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return IntentRecord{}, fmt.Errorf("journal: encode claimed intent %q: %w", id, err)
+	}
+	if err := s.writeIfMatch(ctx, stored.fileID, stored.etag, id, data); err != nil {
+		if isPreconditionFailed(err) || isFileNotFound(err) {
+			return IntentRecord{}, ErrStateConflict
+		}
+		return IntentRecord{}, fmt.Errorf("journal: claim intent %q: %w", id, err)
+	}
+	return cloneIntentRecord(rec), nil
+}
+
+func (s *FileStore) resetCorruptRecords() {
+	s.corruptMu.Lock()
+	s.corrupt = nil
+	s.corruptSnapshot = nil
+	s.corruptMu.Unlock()
+}
+
+func (s *FileStore) recordCorrupt(name string) {
+	s.corruptMu.Lock()
+	s.corrupt = append(s.corrupt, name)
+	s.corruptSnapshot = append(s.corruptSnapshot, name)
+	s.corruptMu.Unlock()
+}
+
+func (s *FileStore) drainCorruptRecords() []string {
+	s.corruptMu.Lock()
+	out := append([]string(nil), s.corrupt...)
+	s.corrupt = nil
+	s.corruptMu.Unlock()
+	return out
+}
+
+// CorruptFiles returns the filenames of malformed records isolated during the
+// most recent ListPending scan.
+func (s *FileStore) CorruptFiles() []string {
+	s.corruptMu.Lock()
+	defer s.corruptMu.Unlock()
+	return append([]string(nil), s.corruptSnapshot...)
+}
+
 // ListPending lists all non-terminal records in the journal directory.
+// Malformed or empty records are isolated (recorded as corrupt) and do not
+// abort the scan of remaining valid records.
 func (s *FileStore) ListPending(ctx context.Context) ([]IntentRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -346,6 +477,7 @@ func (s *FileStore) ListPending(ctx context.Context) ([]IntentRecord, error) {
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	s.resetCorruptRecords()
 
 	listing, err := s.client.ListDirectory(ctx, s.directory(), "")
 	if err != nil {
@@ -373,24 +505,25 @@ func (s *FileStore) ListPending(ctx context.Context) ([]IntentRecord, error) {
 		if err := validateIntentID(id); err != nil {
 			continue
 		}
-		var rec IntentRecord
-		if entry.ID != "" {
-			data, readErr := s.readFileData(ctx, entry.ID, entry.Size)
-			if readErr != nil {
-				return nil, readErr
-			}
-			rec, err = decodeIntentRecord(data, id)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			rec, err = s.getIntentLocked(ctx, id)
-			if err != nil {
-				return nil, err
-			}
+		ref := entry.ID
+		if ref == "" {
+			ref = s.recordPath(id)
 		}
-		if isPendingState(rec.State) {
-			out = append(out, rec)
+		stored, readErr := s.readRecord(ctx, ref, id)
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(readErr, ErrIntentNotFound) || isFileNotFound(readErr) {
+				continue
+			}
+			// Isolate a malformed or unreadable record so one bad file never
+			// aborts reconciliation of the remaining valid records.
+			s.recordCorrupt(name)
+			continue
+		}
+		if isPendingState(stored.rec.State) {
+			out = append(out, cloneIntentRecord(stored.rec))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })

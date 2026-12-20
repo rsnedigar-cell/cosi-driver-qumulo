@@ -3,6 +3,8 @@ package journal
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +15,9 @@ type ReconcilerConfig struct {
 	PollInterval     time.Duration
 	LeaseGracePeriod time.Duration
 	MaxConcurrency   int
+	// LeaseDuration bounds an in-flight claim taken before side effects. Zero
+	// derives a duration from PollInterval.
+	LeaseDuration time.Duration
 	// Handlers optionally registers per-operation handlers at construction.
 	Handlers map[OperationKind]ReconcileHandler
 }
@@ -24,11 +29,13 @@ type OrphanReconcilerConfig = ReconcilerConfig
 
 // ReconcilerStats is a race-free snapshot of reconciler activity.
 type ReconcilerStats struct {
-	Scanned    int `json:"scanned"`
-	Resumed    int `json:"resumed"`
-	RolledBack int `json:"rolled_back"`
-	Failed     int `json:"failed"`
-	Conflicts  int `json:"conflicts"`
+	Scanned      int      `json:"scanned"`
+	Resumed      int      `json:"resumed"`
+	RolledBack   int      `json:"rolled_back"`
+	Failed       int      `json:"failed"`
+	Conflicts    int      `json:"conflicts"`
+	Corrupt      int      `json:"corrupt"`
+	CorruptFiles []string `json:"corrupt_files,omitempty"`
 }
 
 // OrphanReconciler continuously finds intents whose lease has expired and
@@ -38,19 +45,24 @@ type OrphanReconciler struct {
 	PollInterval     time.Duration
 	LeaseGracePeriod time.Duration
 	MaxConcurrency   int
+	LeaseDuration    time.Duration
 	// Handlers maps an OperationKind to its reconcile handler. RegisterHandler
 	// is the preferred way to populate this map.
 	Handlers map[OperationKind]ReconcileHandler
 
-	handlersMu sync.RWMutex
-	statsMu    sync.Mutex
-	scanned    atomic.Int64
-	resumed    atomic.Int64
-	rolledBack atomic.Int64
-	failed     atomic.Int64
-	conflicts  atomic.Int64
-	now        func() time.Time
+	handlersMu   sync.RWMutex
+	statsMu      sync.Mutex
+	scanned      atomic.Int64
+	resumed      atomic.Int64
+	rolledBack   atomic.Int64
+	failed       atomic.Int64
+	conflicts    atomic.Int64
+	corrupt      atomic.Int64
+	corruptFiles []string
+	now          func() time.Time
 }
+
+var reconcilerOwnerSeq atomic.Uint64
 
 const (
 	defaultPollInterval   = time.Second
@@ -73,6 +85,7 @@ func NewOrphanReconciler(store Store, args ...any) *OrphanReconciler {
 			r.PollInterval = v.PollInterval
 			r.LeaseGracePeriod = v.LeaseGracePeriod
 			r.MaxConcurrency = v.MaxConcurrency
+			r.LeaseDuration = v.LeaseDuration
 			if len(v.Handlers) > 0 {
 				r.Handlers = cloneHandlers(v.Handlers)
 			}
@@ -81,6 +94,7 @@ func NewOrphanReconciler(store Store, args ...any) *OrphanReconciler {
 				r.PollInterval = v.PollInterval
 				r.LeaseGracePeriod = v.LeaseGracePeriod
 				r.MaxConcurrency = v.MaxConcurrency
+				r.LeaseDuration = v.LeaseDuration
 				if len(v.Handlers) > 0 {
 					r.Handlers = cloneHandlers(v.Handlers)
 				}
@@ -157,6 +171,21 @@ func (r *OrphanReconciler) pollInterval() time.Duration {
 	return r.PollInterval
 }
 
+func (r *OrphanReconciler) claimLeaseDuration() time.Duration {
+	if r.LeaseDuration > 0 {
+		return r.LeaseDuration
+	}
+	d := r.pollInterval() * 2
+	if d < time.Second {
+		d = time.Second
+	}
+	return d
+}
+
+func nextReconcilerOwnerID() string {
+	return fmt.Sprintf("reconciler-%d-%d", os.Getpid(), reconcilerOwnerSeq.Add(1))
+}
+
 func (r *OrphanReconciler) leaseActive(rec IntentRecord, now time.Time) bool {
 	if rec.LeaseUntil.IsZero() {
 		return false
@@ -169,12 +198,40 @@ func (r *OrphanReconciler) Stats() ReconcilerStats {
 	r.statsMu.Lock()
 	defer r.statsMu.Unlock()
 	return ReconcilerStats{
-		Scanned:    int(r.scanned.Load()),
-		Resumed:    int(r.resumed.Load()),
-		RolledBack: int(r.rolledBack.Load()),
-		Failed:     int(r.failed.Load()),
-		Conflicts:  int(r.conflicts.Load()),
+		Scanned:      int(r.scanned.Load()),
+		Resumed:      int(r.resumed.Load()),
+		RolledBack:   int(r.rolledBack.Load()),
+		Failed:       int(r.failed.Load()),
+		Conflicts:    int(r.conflicts.Load()),
+		Corrupt:      int(r.corrupt.Load()),
+		CorruptFiles: append([]string(nil), r.corruptFiles...),
 	}
+}
+
+func (r *OrphanReconciler) reportCorruptRecords() {
+	reporter, ok := r.Store.(interface{ drainCorruptRecords() []string })
+	if !ok {
+		return
+	}
+	bad := reporter.drainCorruptRecords()
+	if len(bad) == 0 {
+		return
+	}
+	r.corrupt.Add(int64(len(bad)))
+	r.statsMu.Lock()
+	for _, name := range bad {
+		seen := false
+		for _, existing := range r.corruptFiles {
+			if existing == name {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			r.corruptFiles = append(r.corruptFiles, name)
+		}
+	}
+	r.statsMu.Unlock()
 }
 
 // RunOnce scans the store and reconciles one batch of expired non-terminal
@@ -193,6 +250,7 @@ func (r *OrphanReconciler) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	r.reportCorruptRecords()
 	r.scanned.Add(int64(len(records)))
 
 	now := r.clock()
@@ -245,7 +303,25 @@ func (r *OrphanReconciler) processIntent(ctx context.Context, rec IntentRecord) 
 	if handler == nil {
 		return
 	}
-	action, handlerErr := handler(ctx, rec)
+
+	// Claim the expired lease via CAS before any side effect can run. A worker
+	// that loses the race must never invoke the handler.
+	claimed, err := r.Store.ClaimIntent(
+		ctx,
+		rec.ID,
+		rec.State,
+		rec.Attempt,
+		nextReconcilerOwnerID(),
+		r.clock().Add(r.claimLeaseDuration()),
+	)
+	if err != nil {
+		if errors.Is(err, ErrStateConflict) {
+			r.conflicts.Add(1)
+		}
+		return
+	}
+
+	action, handlerErr := handler(ctx, claimed)
 	if ctx.Err() != nil {
 		return
 	}
@@ -255,19 +331,19 @@ func (r *OrphanReconciler) processIntent(ctx context.Context, rec IntentRecord) 
 		lastErr = handlerErr.Error()
 	}
 
-	target := rec.State
+	target := claimed.State
 	update := false
 	switch {
 	case handlerErr != nil && action != ActionFailed:
 		// Retryable failure: retain the in-flight state but durably record the
 		// latest error via a same-state CAS.
-		target = rec.State
+		target = claimed.State
 		update = true
 	case action == ActionRetry:
 		if handlerErr == nil {
 			return
 		}
-		target = rec.State
+		target = claimed.State
 		update = true
 	case action == ActionCommitted:
 		target = StateCommitted
@@ -285,7 +361,7 @@ func (r *OrphanReconciler) processIntent(ctx context.Context, rec IntentRecord) 
 		return
 	}
 
-	updated, err := r.Store.UpdateState(ctx, rec.ID, rec.State, target, lastErr)
+	updated, err := r.Store.UpdateState(ctx, claimed.ID, claimed.State, target, lastErr)
 	if err != nil {
 		if errors.Is(err, ErrStateConflict) {
 			r.conflicts.Add(1)

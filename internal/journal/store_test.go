@@ -187,10 +187,15 @@ type mockFileClient struct {
 }
 
 type mockFile struct {
-	id   string
-	path string
-	name string
-	data []byte
+	id      string
+	path    string
+	name    string
+	data    []byte
+	version int
+}
+
+func (f *mockFile) etag() string {
+	return fmt.Sprintf("%q", fmt.Sprintf("%s-%d", f.id, f.version))
 }
 
 func newMockFileClient() *mockFileClient {
@@ -207,6 +212,10 @@ func notFoundErr() error {
 
 func existsErr() error {
 	return &qumulo.APIError{StatusCode: http.StatusConflict, ErrorClass: qumulo.ErrClassFSEntryExists}
+}
+
+func preconditionFailedErr() error {
+	return &qumulo.APIError{StatusCode: http.StatusPreconditionFailed, ErrorClass: qumulo.ErrClassRESTPrecondition}
 }
 
 func cleanMockPath(p string) string {
@@ -264,7 +273,70 @@ func (m *mockFileClient) WriteFileData(ctx context.Context, id string, data []by
 	if !ok {
 		return notFoundErr()
 	}
-	m.files[p].data = append([]byte(nil), data...)
+	f := m.files[p]
+	f.data = append([]byte(nil), data...)
+	f.version++
+	return nil
+}
+
+func (m *mockFileClient) ReadFile(ctx context.Context, ref string) (string, string, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.readCalls++
+	var f *mockFile
+	if strings.HasPrefix(ref, "/") {
+		f = m.files[cleanMockPath(ref)]
+	} else if p, ok := m.byID[ref]; ok {
+		f = m.files[p]
+	}
+	if f == nil {
+		return "", "", nil, notFoundErr()
+	}
+	return f.id, f.etag(), append([]byte(nil), f.data...), nil
+}
+
+func (m *mockFileClient) WriteFileIfMatch(ctx context.Context, fileID, etag string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.byID[fileID]
+	if !ok {
+		return preconditionFailedErr()
+	}
+	f := m.files[p]
+	if f == nil || etag != f.etag() {
+		return preconditionFailedErr()
+	}
+	f.data = append([]byte(nil), data...)
+	f.version++
+	return nil
+}
+
+func (m *mockFileClient) RenameNoClobber(ctx context.Context, oldPath, newPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	oldPath = cleanMockPath(oldPath)
+	newPath = cleanMockPath(newPath)
+	if _, exists := m.files[newPath]; exists {
+		return existsErr()
+	}
+	f, ok := m.files[oldPath]
+	if !ok {
+		return notFoundErr()
+	}
+	delete(m.files, oldPath)
+	f.path = newPath
+	f.name = path.Base(newPath)
+	m.byID[f.id] = newPath
+	m.files[newPath] = f
 	return nil
 }
 
@@ -371,7 +443,7 @@ func (m *mockFileClient) putRaw(p string, data []byte) {
 	p = cleanMockPath(p)
 	m.byID[id] = p
 	m.dirs[path.Dir(p)] = true
-	m.files[p] = &mockFile{id: id, path: p, name: path.Base(p), data: append([]byte(nil), data...)}
+	m.files[p] = &mockFile{id: id, path: p, name: path.Base(p), data: append([]byte(nil), data...), version: 1}
 }
 
 func TestFileStoreRoundTripWithMock(t *testing.T) {
@@ -509,7 +581,293 @@ func TestFileStoreRejectsPathTraversalAndTamperedRecords(t *testing.T) {
 }
 
 func TestFileStoreValidatesFileClientInterface(t *testing.T) {
-	// Compile-time assertion in store.go covers *qumulo.Connection; this test
+	// Compile-time assertion in store.go covers the base operations; this test
 	// keeps the mock honest as well.
 	var _ FileClient = newMockFileClient()
+}
+
+type barrierReadFileClient struct {
+	*mockFileClient
+	mu     sync.Mutex
+	cond   *sync.Cond
+	target string
+	count  int
+}
+
+func newBarrierReadFileClient(base *mockFileClient, target string) *barrierReadFileClient {
+	b := &barrierReadFileClient{mockFileClient: base, target: target}
+	b.cond = sync.NewCond(&b.mu)
+	return b
+}
+
+func (b *barrierReadFileClient) ReadFile(ctx context.Context, ref string) (string, string, []byte, error) {
+	id, etag, data, err := b.mockFileClient.ReadFile(ctx, ref)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if ref == b.target {
+		b.mu.Lock()
+		b.count++
+		if b.count < 2 {
+			for b.count < 2 {
+				b.cond.Wait()
+			}
+		} else {
+			b.cond.Broadcast()
+		}
+		b.mu.Unlock()
+	}
+	return id, etag, data, nil
+}
+
+func TestFileStoreCrossInstanceCASStaleETagConflict(t *testing.T) {
+	ctx := context.Background()
+	base := newMockFileClient()
+	client := newBarrierReadFileClient(base, "/cosi/journal/race-1.json")
+	s1 := NewFileStore(client, "/cosi/journal")
+	s2 := NewFileStore(client, "/cosi/journal")
+
+	if err := s1.PutIntent(ctx, testRecord("race-1", StatePending)); err != nil {
+		t.Fatalf("PutIntent: %v", err)
+	}
+
+	type result struct {
+		rec IntentRecord
+		err error
+	}
+	results := make(chan result, 2)
+	go func() {
+		rec, err := s1.UpdateState(ctx, "race-1", StatePending, StateCommitting, "s1")
+		results <- result{rec, err}
+	}()
+	go func() {
+		rec, err := s2.UpdateState(ctx, "race-1", StatePending, StateFailed, "s2")
+		results <- result{rec, err}
+	}()
+
+	var successes, conflicts int
+	for i := 0; i < 2; i++ {
+		res := <-results
+		switch {
+		case res.err == nil:
+			successes++
+		case errors.Is(res.err, ErrStateConflict):
+			conflicts++
+		default:
+			t.Fatalf("unexpected UpdateState error: %v", res.err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("cross-instance CAS successes=%d conflicts=%d, want 1 and 1", successes, conflicts)
+	}
+	final, err := s2.GetIntent(ctx, "race-1")
+	if err != nil {
+		t.Fatalf("GetIntent: %v", err)
+	}
+	if final.Attempt != 1 || (final.State != StateCommitting && final.State != StateFailed) {
+		t.Fatalf("unexpected record after cross-instance CAS: %+v", final)
+	}
+}
+
+type hookReadFileClient struct {
+	*mockFileClient
+	hook func(ctx context.Context, ref string)
+}
+
+func (h *hookReadFileClient) ReadFile(ctx context.Context, ref string) (string, string, []byte, error) {
+	id, etag, data, err := h.mockFileClient.ReadFile(ctx, ref)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if h.hook != nil {
+		h.hook(ctx, ref)
+	}
+	return id, etag, data, nil
+}
+
+func TestFileStoreUpdateStateDoesNotRedirectToRecreatedFile(t *testing.T) {
+	ctx := context.Background()
+	base := newMockFileClient()
+	hooked := &hookReadFileClient{mockFileClient: base}
+	s1 := NewFileStore(hooked, "/cosi/journal")
+	s2 := NewFileStore(base, "/cosi/journal")
+
+	rec := testRecord("recreated-1", StatePending)
+	if err := s2.PutIntent(ctx, rec); err != nil {
+		t.Fatalf("PutIntent: %v", err)
+	}
+	base.mu.Lock()
+	oldID := base.files["/cosi/journal/recreated-1.json"].id
+	base.mu.Unlock()
+
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	hooked.hook = func(_ context.Context, ref string) {
+		if ref == "/cosi/journal/recreated-1.json" {
+			once.Do(func() {
+				close(reached)
+				<-release
+			})
+		}
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := s1.UpdateState(ctx, "recreated-1", StatePending, StateCommitted, "stale writer")
+		errCh <- err
+	}()
+	<-reached
+
+	if err := s2.DeleteIntent(ctx, "recreated-1"); err != nil {
+		t.Fatalf("DeleteIntent: %v", err)
+	}
+	if err := s2.PutIntent(ctx, rec); err != nil {
+		t.Fatalf("recreate PutIntent: %v", err)
+	}
+	close(release)
+
+	if err := <-errCh; !errors.Is(err, ErrStateConflict) {
+		t.Fatalf("stale UpdateState after recreation error = %v, want ErrStateConflict", err)
+	}
+	final, err := s2.GetIntent(ctx, "recreated-1")
+	if err != nil {
+		t.Fatalf("GetIntent recreated: %v", err)
+	}
+	if final.State != StatePending || final.Attempt != 0 || final.LastError != "" {
+		t.Fatalf("stale update modified recreated record: %+v", final)
+	}
+	base.mu.Lock()
+	newID := base.files["/cosi/journal/recreated-1.json"].id
+	base.mu.Unlock()
+	if newID == oldID {
+		t.Fatalf("recreated record reused file id %q", oldID)
+	}
+}
+
+type recordingRenameClient struct {
+	*mockFileClient
+	mu               sync.Mutex
+	calls            int
+	lastOld          string
+	lastNew          string
+	stagingDataValid bool
+}
+
+func (r *recordingRenameClient) RenameNoClobber(ctx context.Context, oldPath, newPath string) error {
+	r.mockFileClient.mu.Lock()
+	f := r.mockFileClient.files[cleanMockPath(oldPath)]
+	var data []byte
+	if f != nil {
+		data = append([]byte(nil), f.data...)
+	}
+	r.mockFileClient.mu.Unlock()
+	r.mu.Lock()
+	r.calls++
+	r.lastOld = oldPath
+	r.lastNew = newPath
+	r.stagingDataValid = json.Valid(data)
+	r.mu.Unlock()
+	return r.mockFileClient.RenameNoClobber(ctx, oldPath, newPath)
+}
+
+type brokenStagingWriteClient struct {
+	*mockFileClient
+}
+
+func (b *brokenStagingWriteClient) WriteFileData(ctx context.Context, id string, _ []byte) error {
+	return b.mockFileClient.WriteFileData(ctx, id, []byte(`{"id":`))
+}
+
+func TestFileStorePutIntentStagesValidatesAndCleansUp(t *testing.T) {
+	ctx := context.Background()
+	base := newMockFileClient()
+	client := &recordingRenameClient{mockFileClient: base}
+	store := NewFileStore(client, "/cosi/journal")
+
+	rec := testRecord("staged-1", StatePending)
+	if err := store.PutIntent(ctx, rec); err != nil {
+		t.Fatalf("PutIntent: %v", err)
+	}
+	client.mu.Lock()
+	calls := client.calls
+	oldPath, newPath, valid := client.lastOld, client.lastNew, client.stagingDataValid
+	client.mu.Unlock()
+	if calls != 1 || newPath != "/cosi/journal/staged-1.json" ||
+		!strings.HasPrefix(path.Base(oldPath), ".tmp-") || !valid {
+		t.Fatalf("rename call = %d old=%q new=%q valid=%v", calls, oldPath, newPath, valid)
+	}
+
+	// Duplicate publish conflicts and must clean up its staging file without
+	// disturbing the existing record.
+	updated := rec
+	updated.State = StateCommitted
+	if err := store.PutIntent(ctx, updated); !errors.Is(err, ErrIntentExists) {
+		t.Fatalf("duplicate PutIntent error = %v, want ErrIntentExists", err)
+	}
+	got, err := store.GetIntent(ctx, "staged-1")
+	if err != nil {
+		t.Fatalf("GetIntent: %v", err)
+	}
+	if got.State != StatePending {
+		t.Fatalf("duplicate PutIntent changed existing record: %+v", got)
+	}
+	base.mu.Lock()
+	for p := range base.files {
+		if strings.Contains(path.Base(p), ".tmp-") {
+			base.mu.Unlock()
+			t.Fatalf("staging file left behind after conflict: %s", p)
+		}
+	}
+	base.mu.Unlock()
+
+	// A staging payload that fails validation is never published and is
+	// cleaned up.
+	brokenBase := newMockFileClient()
+	broken := &brokenStagingWriteClient{mockFileClient: brokenBase}
+	brokenStore := NewFileStore(broken, "/cosi/journal")
+	if err := brokenStore.PutIntent(ctx, testRecord("broken-stage", StatePending)); err == nil {
+		t.Fatal("PutIntent published an invalid staging payload")
+	}
+	brokenBase.mu.Lock()
+	defer brokenBase.mu.Unlock()
+	if len(brokenBase.files) != 0 {
+		t.Fatalf("invalid staged publish left files behind: %v", brokenBase.files)
+	}
+}
+
+func TestFileStoreListPendingIsolatesCorruptRecords(t *testing.T) {
+	ctx := context.Background()
+	client := newMockFileClient()
+	store := NewFileStore(client, "/cosi/journal")
+	if err := store.PutIntent(ctx, testRecord("valid-1", StatePending)); err != nil {
+		t.Fatalf("PutIntent valid: %v", err)
+	}
+	client.putRaw("/cosi/journal/empty.json", []byte{})
+	client.putRaw("/cosi/journal/corrupt.json", []byte(`{not-json`))
+	client.putRaw("/cosi/journal/forged.json", []byte(`{"id":"other","kind":"create_bucket","state":"pending"}`))
+	client.putRaw("/cosi/journal/badstate.json", []byte(`{"id":"badstate","kind":"create_bucket","state":"bogus"}`))
+
+	pending, err := store.ListPending(ctx)
+	if err != nil {
+		t.Fatalf("ListPending aborted on corrupt records: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ID != "valid-1" {
+		t.Fatalf("ListPending = %+v, want only valid-1", pending)
+	}
+	corrupt := store.CorruptFiles()
+	want := map[string]bool{
+		"empty.json":    true,
+		"corrupt.json":  true,
+		"forged.json":   true,
+		"badstate.json": true,
+	}
+	if len(corrupt) != len(want) {
+		t.Fatalf("corrupt files = %v, want %d entries", corrupt, len(want))
+	}
+	for _, name := range corrupt {
+		if !want[name] {
+			t.Fatalf("unexpected corrupt file %q in %v", name, corrupt)
+		}
+	}
 }
