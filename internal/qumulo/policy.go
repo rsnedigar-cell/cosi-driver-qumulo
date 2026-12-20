@@ -335,6 +335,12 @@ func (p *Policy) SetID(id string) {
 	p.Extra[PolicyIDKey] = b
 }
 
+// DriverPolicySID returns the grant statement SID the driver mints for a
+// local username.
+func DriverPolicySID(username string) string {
+	return "cosi-" + username
+}
+
 // IsDriverPolicySID reports whether sid has the exact shape minted by the
 // driver for a grant statement ("cosi-" + a driver username). Only these
 // statements may ever be rewritten by the client on its own initiative.
@@ -686,6 +692,13 @@ func (c *Connection) MutateBucketPolicy(ctx context.Context, bucket string, muta
 		if work == nil {
 			work = &Policy{}
 		}
+		// Core 7.11 returns auth_id principals as local:<name>. Resolve
+		// them in memory before the mutation inspects grant ownership.
+		c.resolveLocalPrincipals(ctx, bucket, work)
+		resolvedBefore, err := canonicalPolicyBytes(work)
+		if err != nil {
+			return err
+		}
 		if err := mutate(work); err != nil {
 			if errors.Is(err, ErrPolicyUnchanged) {
 				return nil
@@ -696,7 +709,7 @@ func (c *Connection) MutateBucketPolicy(ctx context.Context, bucket string, muta
 		if err != nil {
 			return err
 		}
-		if bytes.Equal(before, after) {
+		if bytes.Equal(before, after) || bytes.Equal(resolvedBefore, after) {
 			return nil
 		}
 
@@ -752,7 +765,22 @@ func (c *Connection) MutateBucketPolicy(ctx context.Context, bucket string, muta
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(actual, after) {
+		matches := bytes.Equal(actual, after)
+		if !matches && !bytes.Equal(actual, before) {
+			matches = policiesEquivalent(after, actual, c.loadPrincipalNames(ctx))
+		}
+		if !matches && bytes.Equal(actual, before) && policiesEquivalent(after, actual, c.loadPrincipalNames(ctx)) {
+			// The stored document is unchanged and differs from the
+			// proposal only by principal spelling, which Core 7.11 also
+			// produces for a removed identity with the same name. Confirm
+			// the proposed identities are the ones the stored statements
+			// actually apply to.
+			if err := c.verifyProposedPrincipals(ctx, bucket, work, verify.Policy); err != nil {
+				return err
+			}
+			matches = true
+		}
+		if !matches {
 			if bytes.Equal(actual, before) {
 				last = fmt.Errorf("bucket %q policy reverted before verification", bucket)
 				continue

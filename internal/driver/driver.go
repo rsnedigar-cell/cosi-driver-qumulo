@@ -1073,6 +1073,12 @@ func (d *Driver) DriverRevokeBucketAccess(ctx context.Context, req *cosi.DriverR
 		sid := naming.PolicySID(aid.Username)
 		if err := conn.MutateBucketPolicy(ctx, bid.BucketName, func(p *qumulo.Policy) error {
 			policy.RemoveStatementForAuthID(p, sid, authID)
+			// A grant left by a removed identity of this username (Core
+			// 7.11 name principal) is removed only when no replacement
+			// identity holds the name.
+			if liveUser == nil || liveUser.ID == authID {
+				policy.RemoveStaleLocalGrant(p, sid, aid.Username)
+			}
 			return nil
 		}); err != nil && !notFound(err) {
 			return nil, toStatus(err)
@@ -1166,6 +1172,7 @@ func (d *Driver) revokeLegacy(ctx context.Context, conn *qumulo.Connection, buck
 		sid := naming.PolicySID(aid.Username)
 		if err := conn.MutateBucketPolicy(ctx, bid.BucketName, func(p *qumulo.Policy) error {
 			policy.RemoveStatementForAuthID(p, sid, user.ID)
+			policy.RemoveStaleLocalGrant(p, sid, aid.Username)
 			return nil
 		}); err != nil && !notFound(err) {
 			return nil, toStatus(err)

@@ -240,6 +240,18 @@ Require a conflict and an unchanged document. Also check missing and
 unsupported headers and preservation of the policy Id, conditions and other
 statements. Never probe with a stale PUT on a production bucket.
 
+Core 7.11.0 (build 393623.1.162) returns no ETag on bucket policies and
+accepts a policy PUT carrying a stale `If-Match` with HTTP 200, so this
+test cannot succeed on Core 7.11.0. Leave
+`QUMULO_POLICY_IF_MATCH_VERIFIED` off and set
+`QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES=true` (Helm
+`qumulo.allowUnconditionalPolicyWrites=true`) with this driver as the
+single coordinated policy writer. Core 7.11.0 also returns principals
+written as `auth_id:<id>` as `local:<name>`; the driver treats the two
+spellings as the same principal only when `<id>` is a live local user or
+group named `<name>`, and it uses `explain-access` to tell a live user's
+statement from one left by a removed identity with the same name.
+
 After a successful test, set `QUMULO_POLICY_IF_MATCH_VERIFIED=true` in
 Kustomize or `qumulo.policyIfMatchVerified=true` in Helm. This setting
 records operator verification. Requalify after a Core upgrade. If validators
