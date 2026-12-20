@@ -78,7 +78,7 @@ func TestQumuloRestoreFSWireContract(t *testing.T) {
 			}
 			switch suffix {
 			case "info/attributes":
-				io.WriteString(w, `{"id":"`+id+`","type":"FS_FILE_TYPE_FILE","size":"12","mode":"0644","owner":"500","group":"513","num_links":1,"extended_attributes":{},"access_time":"2026-01-01T00:00:00Z","modification_time":"2026-01-01T00:00:00Z","creation_time":"2026-01-01T00:00:00Z"}`)
+				io.WriteString(w, `{"id":"`+id+`","type":"FS_FILE_TYPE_FILE","size":"12","mode":"0644","owner":"500","group":"513","num_links":1,"lock":{"legal_hold":false},"extended_attributes":{},"access_time":"2026-01-01T00:00:00Z","modification_time":"2026-01-01T00:00:00Z","creation_time":"2026-01-01T00:00:00Z"}`)
 			case "info/acl":
 				io.WriteString(w, `{"generated":true,"acl":{}}`)
 			case "streams/":
@@ -388,8 +388,12 @@ func TestRestoreMetadataRequiresPositiveEvidence(t *testing.T) {
 		name, endpoint, reply string
 		want                  error
 	}{
-		{"hard link", "info/attributes", `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","extended_attributes":{},"num_links":2}`, errRestoreUnsupported},
-		{"SMB flag", "info/attributes", `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","extended_attributes":{"hidden":true},"num_links":1}`, errRestoreUnsupported},
+		{"missing lock", "info/attributes", `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","extended_attributes":{},"num_links":1}`, errRestoreIncomplete},
+		{"legal hold", "info/attributes", `{"id":"17","lock":{"legal_hold":true}}`, errRestoreUnsupported},
+		{"retention", "info/attributes", `{"id":"17","lock":{"legal_hold":false,"retention_period":"1y"}}`, errRestoreUnsupported},
+		{"archival", "info/attributes", `{"id":"17","archival":{"status":"OFFLINE"}}`, errRestoreUnsupported},
+		{"hard link", "info/attributes", `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","lock":{"legal_hold":false},"extended_attributes":{},"num_links":2}`, errRestoreUnsupported},
+		{"SMB flag", "info/attributes", `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","lock":{"legal_hold":false},"extended_attributes":{"hidden":true},"num_links":1}`, errRestoreUnsupported},
 		{"explicit ACL", "info/acl", `{"generated":false,"acl":{}}`, errRestoreUnsupported},
 		{"ACL omitted", "info/acl", `{}`, errRestoreIncomplete},
 		{"named stream", "streams/", `[{"id":"1","size":"0"}]`, errRestoreUnsupported},
@@ -404,13 +408,16 @@ func TestRestoreMetadataRequiresPositiveEvidence(t *testing.T) {
 					t.Errorf("metadata was not bound to snapshot: %s", r.URL)
 				}
 				suffix := strings.TrimPrefix(r.URL.Path, "/v1/files/17/")
+				if (suffix == "info/attributes") != (r.URL.Query().Get("retrieve-file-lock") == "true") {
+					t.Errorf("unexpected lock query %s", r.URL)
+				}
 				if suffix == tc.endpoint {
 					io.WriteString(w, tc.reply)
 					return
 				}
 				switch suffix {
 				case "info/attributes":
-					io.WriteString(w, `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","extended_attributes":{},"num_links":1}`)
+					io.WriteString(w, `{"id":"17","type":"FS_FILE_TYPE_FILE","size":"1","mode":"0644","owner":"5","group":"6","lock":{"legal_hold":false},"extended_attributes":{},"num_links":1}`)
 				case "info/acl":
 					io.WriteString(w, `{"generated":true,"acl":{}}`)
 				case "streams/":

@@ -741,15 +741,20 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 			if typ == "" {
 				typ = qumulo.FileTypeDirectory
 			}
+			var lock map[string]bool
+			if r.URL.Query().Get("retrieve-file-lock") == "true" {
+				lock = map[string]bool{"legal_hold": false}
+			}
 			writeJSON(w, 200, struct {
 				qumulo.FileAttributes
+				Lock     map[string]bool `json:"lock,omitempty"`
 				Group    string          `json:"group"`
 				Access   string          `json:"access_time"`
 				Modified string          `json:"modification_time"`
 				Created  string          `json:"creation_time"`
 				Links    int             `json:"num_links"`
 				Extended map[string]bool `json:"extended_attributes"`
-			}{qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: typ, Mode: mode, Size: strconv.Itoa(len(body)), Owner: meta.Owner}, meta.Group, meta.Access, meta.Modified, meta.Created, 1, map[string]bool{"hidden": false}})
+			}{qumulo.FileAttributes{ID: id, Path: p, Name: path.Base(p), Type: typ, Mode: mode, Size: strconv.Itoa(len(body)), Owner: meta.Owner}, lock, meta.Group, meta.Access, meta.Modified, meta.Created, 1, map[string]bool{"hidden": false}})
 		case http.MethodPatch:
 			in := struct {
 				Mode string `json:"mode"`

@@ -41,6 +41,11 @@ func (q *qumuloRestoreFS) readRange(ctx context.Context, id, snapshotID string, 
 }
 
 type restoreMetadata struct {
+	Lock *struct {
+		Retention string `json:"retention_period"`
+		LegalHold *bool  `json:"legal_hold"`
+	} `json:"lock"`
+	Archival *struct{}        `json:"archival"`
 	ID       string           `json:"id"`
 	Type     string           `json:"type"`
 	Size     flexInt64        `json:"size"`
@@ -71,8 +76,16 @@ func (q *qumuloRestoreFS) metadata(ctx context.Context, id, snap string) (restor
 		_, err := q.conn.DoJSON(ctx, http.MethodGet, ref+suffix, query, nil, nil, out)
 		return err
 	}
+	query.Set("retrieve-file-lock", "true")
 	if err := get("/info/attributes", &a); err != nil {
 		return a, err
+	}
+	query.Del("retrieve-file-lock")
+	if a.Archival != nil || (a.Lock != nil && (a.Lock.Retention != "" || (a.Lock.LegalHold != nil && *a.Lock.LegalHold))) {
+		return a, fmt.Errorf("%w: file lock or archival state on %s", errRestoreUnsupported, id)
+	}
+	if a.Lock == nil || a.Lock.LegalHold == nil {
+		return a, fmt.Errorf("%w: cannot establish file lock state for %s", errRestoreIncomplete, id)
 	}
 	if a.ID != id || !restoreModePattern.MatchString(a.Mode) || a.Owner == "" || a.Group == "" || a.Extended == nil {
 		return a, fmt.Errorf("%w: missing identity or attributes for %s", errRestoreIncomplete, id)
