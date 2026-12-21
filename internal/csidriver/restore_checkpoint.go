@@ -583,10 +583,27 @@ func (r *checkpointedRestoreRun) fail(err error) {
 func (r *checkpointedRestoreRun) firstError() error {
 	r.errMu.Lock()
 	defer r.errMu.Unlock()
+	if r.firstErr != nil && errors.Is(r.firstErr, context.Canceled) {
+		if err := r.recordedGateError(); err != nil {
+			return err
+		}
+	}
 	return r.firstErr
 }
 
+func (r *checkpointedRestoreRun) recordedGateError() error {
+	r.gateMu.Lock()
+	defer r.gateMu.Unlock()
+	return r.gateErr
+}
+
 func (r *checkpointedRestoreRun) checkGate(ctx context.Context) error {
+	// A recorded gate failure cancels runCtx. Report the gate error itself
+	// rather than the context.Canceled it caused, so callers can tell an
+	// ownership/fence loss apart from a caller cancellation.
+	if err := r.recordedGateError(); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -830,6 +847,9 @@ func (r *checkpointedRestoreRun) submitFile(ctx context.Context, parentDestID, f
 	select {
 	case r.sem <- struct{}{}:
 	case <-ctx.Done():
+		if err := r.recordedGateError(); err != nil {
+			return err
+		}
 		return ctx.Err()
 	}
 	if err := r.beforeMutation(ctx); err != nil {
