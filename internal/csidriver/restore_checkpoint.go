@@ -674,6 +674,12 @@ func (r *checkpointedRestoreRun) walk(ctx context.Context, srcDirID, destDirID, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Sweeping is a bulk destination mutation. It requires the same current
+	// ownership/fence proof as every create, copy, commit and checkpoint write;
+	// otherwise a stale run could delete a replacement run's valid staging.
+	if err := r.beforeMutation(ctx); err != nil {
+		return err
+	}
 	if sweeper, ok := r.io.(CheckpointedRestoreTempSweeper); ok {
 		sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkpointCleanupTimeout)
 		err := sweeper.SweepTempFiles(sweepCtx, destDirID)
@@ -883,6 +889,12 @@ func (r *checkpointedRestoreRun) processFile(ctx context.Context, parentDestID, 
 	stagedParentID, stagedName := "", ""
 	defer func() {
 		if committed {
+			return
+		}
+		// A failed ownership/fence check makes cleanup unsafe: another run may
+		// now own the destination. Keep the exact temporary object for an owned
+		// recovery pass rather than deleting data without a valid fence.
+		if r.recordedGateError() != nil {
 			return
 		}
 		// Always clean up with a detached bounded context. Once CommitFile has
