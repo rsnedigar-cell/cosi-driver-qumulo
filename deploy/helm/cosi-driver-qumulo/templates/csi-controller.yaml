@@ -182,7 +182,6 @@ spec:
         - name: qumulo-csi-controller
           image: {{ include "cosi-driver-qumulo.csiImage" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/qumulo-csi-driver"]
           args:
             - --mode=controller
             - --driver-address=unix:///csi/csi.sock

@@ -147,7 +147,6 @@ spec:
         - name: qumulo-csi-controller
           image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-dev-csi
           imagePullPolicy: IfNotPresent
-          command: ["/qumulo-csi-driver"]
           args:
             - --mode=controller
             - --driver-address=unix:///csi/csi.sock
