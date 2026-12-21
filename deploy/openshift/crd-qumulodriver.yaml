@@ -62,7 +62,6 @@ spec:
                       type: string
                     serverName:
                       type: string
-                  additionalProperties: false
                 cosi:
                   type: object
                   description: Configuration for the s3.qumulo.com COSI driver.
@@ -94,7 +93,6 @@ spec:
                     basePath:
                       type: string
                       default: /k8s-buckets
-                  additionalProperties: false
                 csi:
                   type: object
                   description: Configuration for the file.qumulo.com CSI driver.
@@ -129,7 +127,6 @@ spec:
                       type: object
                       additionalProperties:
                         type: string
-                  additionalProperties: false
                 openshift:
                   type: object
                   description: OpenShift-specific SCC and SELinux controls.
@@ -151,15 +148,13 @@ spec:
                     selinuxContext:
                       type: string
                       description: Optional SELinux context= value for CSI NFS/SMB mounts.
-                      pattern: '^[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:s[0-9]+(:c[0-9]+(,c[0-9]+)*)?$'
-                  additionalProperties: false
+                      pattern: '^[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:s[0-9]+(-s[0-9]+)?(:c[0-9]+(\.c[0-9]+)?(,c[0-9]+(\.c[0-9]+)?)*)?$'
                 selinuxContext:
                   type: string
                   description: >-
                     Optional SELinux context= mount option value
                     (user:role:type:level) applied to CSI volume mounts.
-                  pattern: '^[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:s[0-9]+(:c[0-9]+(,c[0-9]+)*)?$'
-              additionalProperties: false
+                  pattern: '^[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:s[0-9]+(-s[0-9]+)?(:c[0-9]+(\.c[0-9]+)?(,c[0-9]+(\.c[0-9]+)?)*)?$'
             status:
               type: object
               properties:
@@ -182,6 +177,7 @@ spec:
                     - supported-4.22
                     - supported-5.0
                     - legacy-4.x
+                    - unsupported
                     - non-openshift
                 conditions:
                   type: array

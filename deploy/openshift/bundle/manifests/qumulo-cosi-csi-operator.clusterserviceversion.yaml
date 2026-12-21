@@ -10,7 +10,7 @@ metadata:
   annotations:
     capabilities: Seamless Upgrades
     categories: Storage
-    containerImage: ghcr.io/rsnedigar-cell/qumulo-cosi-csi-operator:1.0.0
+    containerImage: ghcr.io/rsnedigar-cell/cosi-driver-qumulo@sha256:49cb96d0ccbb8079dca95233d773716403b365b8e13d83477a0f8e086f12e668
     createdAt: "2026-12-20T00:00:00Z"
     description: >-
       Operator for the Qumulo COSI S3 and CSI NFS/SMB drivers with OpenShift
@@ -48,10 +48,11 @@ spec:
   description: >-
     Deploys and manages the Qumulo COSI (s3.qumulo.com) and CSI
     (file.qumulo.com) drivers. On OpenShift 4.22 and 5.0 it detects the
-    cluster version, assigns restricted-v2 to non-root controllers, creates a
-    least-privilege qumulo-csi-node SCC for the CSI node DaemonSet, respects
-    namespace SCC UID/GID ranges, and supports SELinux context= mount options
-    for NFS and SMB volumes.
+    cluster version, assigns restricted-v2 to controllers, uses the dedicated
+    qumulo-csi-node SCC that a cluster administrator installs and binds to the
+    rendered node ServiceAccount, respects namespace SCC UID/GID ranges, and
+    passes administrator-controlled SELinux context= mount options to the CSI
+    node configuration for NFS and SMB volumes.
   version: 1.0.0
   maturity: alpha
   minKubeVersion: 1.29.0
@@ -98,7 +99,9 @@ spec:
             version: v1
           - kind: DaemonSet
             version: v1
-          - kind: SecurityContextConstraints
+          - kind: ConfigMap
+            version: v1
+          - kind: Secret
             version: v1
         statusDescriptors:
           - path: phase
@@ -116,18 +119,18 @@ spec:
       clusterPermissions:
         - serviceAccountName: qumulo-cosi-csi-operator
           rules:
+            # The dedicated qumulo-csi-node SCC is installed and bound to the
+            # rendered node ServiceAccount by a cluster administrator. The
+            # operator may only read that named SCC; it can never mutate
+            # cluster-scoped admission policy.
             - apiGroups:
                 - security.openshift.io
               resources:
                 - securitycontextconstraints
+              resourceNames:
+                - qumulo-csi-node
               verbs:
-                - create
-                - delete
                 - get
-                - list
-                - patch
-                - update
-                - watch
             - apiGroups:
                 - config.openshift.io
               resources:
@@ -159,7 +162,6 @@ spec:
                 - ""
               resources:
                 - configmaps
-                - secrets
                 - serviceaccounts
                 - services
               verbs:
@@ -170,6 +172,19 @@ spec:
                 - patch
                 - update
                 - watch
+            # Read-only access to the known credential and key Secret names;
+            # the operator does not mint, write, delete or watch Secrets.
+            - apiGroups:
+                - ""
+              resources:
+                - secrets
+              resourceNames:
+                - qumulo-cosi-creds
+                - qumulo-csi-creds
+                - qumulo-csi-handle-key
+                - qumulo-csi-handle-verify-pubkey
+              verbs:
+                - get
             - apiGroups:
                 - apps
               resources:
@@ -219,7 +234,7 @@ spec:
                     type: RuntimeDefault
                 containers:
                   - name: manager
-                    image: ghcr.io/rsnedigar-cell/qumulo-cosi-csi-operator:1.0.0
+                    image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo@sha256:49cb96d0ccbb8079dca95233d773716403b365b8e13d83477a0f8e086f12e668
                     imagePullPolicy: IfNotPresent
                     args:
                       - --leader-elect
@@ -238,3 +253,206 @@ spec:
                       runAsNonRoot: true
                       seccompProfile:
                         type: RuntimeDefault
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: qumulodrivers.storage.qumulo.com
+  labels:
+    app.kubernetes.io/name: qumulo-cosi-csi-operator
+    app.kubernetes.io/component: crd
+spec:
+  group: storage.qumulo.com
+  scope: Namespaced
+  names:
+    plural: qumulodrivers
+    singular: qumulodriver
+    kind: QumuloDriver
+    listKind: QumuloDriverList
+    shortNames:
+      - qqd
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Endpoint
+          type: string
+          jsonPath: .spec.endpoint
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: QumuloDriver configures the Qumulo COSI and CSI drivers on OpenShift.
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              properties:
+                endpoint:
+                  type: string
+                  description: Qumulo REST endpoint hostname or FQDN.
+                  minLength: 1
+                tls:
+                  type: object
+                  description: TLS verification settings for Qumulo REST connections.
+                  properties:
+                    insecureSkipTLSVerify:
+                      type: boolean
+                      default: false
+                    caSecretName:
+                      type: string
+                    caSecretNamespace:
+                      type: string
+                    serverName:
+                      type: string
+                cosi:
+                  type: object
+                  description: Configuration for the s3.qumulo.com COSI driver.
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                    driverName:
+                      type: string
+                      default: s3.qumulo.com
+                    image:
+                      type: string
+                    replicaCount:
+                      type: integer
+                      minimum: 1
+                      maximum: 1
+                      default: 1
+                    endpoint:
+                      type: string
+                    restPort:
+                      type: string
+                      default: "8000"
+                    s3Port:
+                      type: string
+                      default: "9000"
+                    region:
+                      type: string
+                      default: us-east-1
+                    basePath:
+                      type: string
+                      default: /k8s-buckets
+                csi:
+                  type: object
+                  description: Configuration for the file.qumulo.com CSI driver.
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: false
+                    driverName:
+                      type: string
+                      default: file.qumulo.com
+                    image:
+                      type: string
+                    dataServer:
+                      type: string
+                    restPort:
+                      type: string
+                      default: "8000"
+                    basePath:
+                      type: string
+                      default: /k8s-volumes
+                    versionFloor:
+                      type: string
+                      default: "7.2.0"
+                    allowedNetworks:
+                      type: array
+                      items:
+                        type: string
+                    kubeletRoot:
+                      type: string
+                      default: /var/lib/kubelet
+                    nodeSelector:
+                      type: object
+                      additionalProperties:
+                        type: string
+                openshift:
+                  type: object
+                  description: OpenShift-specific SCC and SELinux controls.
+                  properties:
+                    sccMode:
+                      type: string
+                      description: >-
+                        SCC posture. auto detects OpenShift 4.22 or 5.0 and applies
+                        restricted-v2 to controllers and qumulo-csi-node to the CSI
+                        node DaemonSet. restricted-v2 forces the restricted controller
+                        posture; qumulo-csi-node forces the dedicated node SCC;
+                        disabled omits SCC management.
+                      enum:
+                        - auto
+                        - restricted-v2
+                        - qumulo-csi-node
+                        - disabled
+                      default: auto
+                    selinuxContext:
+                      type: string
+                      description: Optional SELinux context= value for CSI NFS/SMB mounts.
+                      pattern: '^[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:s[0-9]+(-s[0-9]+)?(:c[0-9]+(\.c[0-9]+)?(,c[0-9]+(\.c[0-9]+)?)*)?$'
+                selinuxContext:
+                  type: string
+                  description: >-
+                    Optional SELinux context= mount option value
+                    (user:role:type:level) applied to CSI volume mounts.
+                  pattern: '^[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*:s[0-9]+(-s[0-9]+)?(:c[0-9]+(\.c[0-9]+)?(,c[0-9]+(\.c[0-9]+)?)*)?$'
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum:
+                    - Pending
+                    - Ready
+                    - Degraded
+                observedGeneration:
+                  type: integer
+                  format: int64
+                message:
+                  type: string
+                detectedOpenShiftVersion:
+                  type: string
+                supportTier:
+                  type: string
+                  enum:
+                    - supported-4.22
+                    - supported-5.0
+                    - legacy-4.x
+                    - unsupported
+                    - non-openshift
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                    required:
+                      - type
+                      - status
+          required:
+            - spec

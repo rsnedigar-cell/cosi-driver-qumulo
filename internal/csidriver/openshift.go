@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path"
 	"strconv"
 	"strings"
 	"unicode"
@@ -26,6 +27,7 @@ const (
 	SupportTierOpenShift422 SupportTier = "supported-4.22"
 	SupportTierOpenShift50  SupportTier = "supported-5.0"
 	SupportTierLegacy4      SupportTier = "legacy-4.x"
+	SupportTierUnsupported  SupportTier = "unsupported"
 	SupportTierNonOpenShift SupportTier = "non-openshift"
 )
 
@@ -53,6 +55,8 @@ var (
 	ErrInvalidSELinuxOptionKind = errors.New("csidriver: invalid SELinux mount option kind")
 	ErrConflictingSELinuxOption = errors.New("csidriver: conflicting SELinux mount option")
 	ErrSELinuxContextRequired   = errors.New("csidriver: SELinux context is required")
+	ErrNamespaceIDNotAllocated  = errors.New("csidriver: namespace identity is outside the OpenShift allocation")
+	ErrHostPathNotAllowed       = errors.New("csidriver: hostPath is outside the permitted kubelet paths")
 )
 
 // DiscoveryProbe abstracts the Kubernetes/OpenShift discovery calls needed by
@@ -230,15 +234,27 @@ func parseOpenShiftClusterVersion(raw string) (*semver.Version, error) {
 	return v, nil
 }
 
+// classifyOpenShiftVersion maps a parsed ClusterVersion onto the published
+// support matrix. Pre-release builds and versions outside the explicit
+// 4.22.x and 5.0.x lines are classified as unsupported rather than silently
+// inheriting the nearest release's SCC compatibility claims.
 func classifyOpenShiftVersion(v *semver.Version) SupportTier {
+	if v == nil {
+		return SupportTierUnsupported
+	}
+	if v.Prerelease() != "" {
+		return SupportTierUnsupported
+	}
 	major, minor := v.Major(), v.Minor()
 	switch {
-	case major >= 5:
+	case major == 5 && minor == 0:
 		return SupportTierOpenShift50
-	case major == 4 && minor >= 22:
+	case major == 4 && minor == 22:
 		return SupportTierOpenShift422
-	default:
+	case major == 4 && minor < 22:
 		return SupportTierLegacy4
+	default:
+		return SupportTierUnsupported
 	}
 }
 
@@ -325,26 +341,34 @@ func ParseNamespaceSCCRanges(annotations map[string]string) (*NamespaceSCCRanges
 	}
 
 	gidRaw, ok := annotations[AnnotationSCCSupplementalGroups]
-	if !ok || strings.TrimSpace(gidRaw) == "" {
-		return nil, fmt.Errorf("%w: missing %s", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups)
-	}
-	if gidRaw != strings.TrimSpace(gidRaw) {
-		return nil, fmt.Errorf("%w: %s contains surrounding whitespace", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups)
-	}
-	parts := strings.Split(gidRaw, ",")
-	gidRanges := make([]SCCIDRange, 0, len(parts))
-	for _, part := range parts {
-		if part == "" {
-			return nil, fmt.Errorf("%w: %s contains an empty range", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups)
+	var gidRanges []SCCIDRange
+	if !ok {
+		// OpenShift omits the supplemental-groups annotation when a namespace
+		// has no separate allocation; its SCC admission controller falls back
+		// to the UID allocation for supplemental groups.
+		gidRanges = []SCCIDRange{uidRange}
+	} else {
+		if strings.TrimSpace(gidRaw) == "" {
+			return nil, fmt.Errorf("%w: missing %s", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups)
 		}
-		if part != strings.TrimSpace(part) {
-			return nil, fmt.Errorf("%w: %s contains whitespace", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups)
+		if gidRaw != strings.TrimSpace(gidRaw) {
+			return nil, fmt.Errorf("%w: %s contains surrounding whitespace", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups)
 		}
-		g, err := parseSCCIDRange(part)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups, err)
+		parts := strings.Split(gidRaw, ",")
+		gidRanges = make([]SCCIDRange, 0, len(parts))
+		for _, part := range parts {
+			if part == "" {
+				return nil, fmt.Errorf("%w: %s contains an empty range", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups)
+			}
+			if part != strings.TrimSpace(part) {
+				return nil, fmt.Errorf("%w: %s contains whitespace", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups)
+			}
+			g, err := parseSCCIDRange(part)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s: %v", ErrInvalidSCCRange, AnnotationSCCSupplementalGroups, err)
+			}
+			gidRanges = append(gidRanges, g)
 		}
-		gidRanges = append(gidRanges, g)
 	}
 
 	mcsRaw, ok := annotations[AnnotationSCCMCS]
@@ -372,29 +396,61 @@ func parseSCCIDRange(raw string) (SCCIDRange, error) {
 	if raw == "" {
 		return SCCIDRange{}, fmt.Errorf("range is empty")
 	}
-	parts := strings.Split(raw, "/")
-	if len(parts) != 2 {
-		return SCCIDRange{}, fmt.Errorf("range %q must be <start>/<length>", raw)
+	slashCount := strings.Count(raw, "/")
+	dashCount := strings.Count(raw, "-")
+	if slashCount > 0 {
+		if slashCount != 1 || dashCount != 0 {
+			return SCCIDRange{}, fmt.Errorf("range %q must be <start>/<length> or <start>-<end>", raw)
+		}
+		parts := strings.SplitN(raw, "/", 2)
+		start, err := parseCanonicalUint32(parts[0])
+		if err != nil {
+			return SCCIDRange{}, fmt.Errorf("invalid start in %q: %v", raw, err)
+		}
+		length, err := parseCanonicalUint32(parts[1])
+		if err != nil {
+			return SCCIDRange{}, fmt.Errorf("invalid length in %q: %v", raw, err)
+		}
+		if start == 0 {
+			return SCCIDRange{}, fmt.Errorf("range %q starts at root (0), which is not allowed", raw)
+		}
+		if length == 0 {
+			return SCCIDRange{}, fmt.Errorf("range %q has zero length", raw)
+		}
+		end := uint64(start) + uint64(length) - 1
+		if end > math.MaxUint32 {
+			return SCCIDRange{}, fmt.Errorf("range %q overflows uint32", raw)
+		}
+		return SCCIDRange{Start: start, Length: length}, nil
 	}
-	start, err := parseCanonicalUint32(parts[0])
-	if err != nil {
-		return SCCIDRange{}, fmt.Errorf("invalid start in %q: %v", raw, err)
+	if dashCount > 0 {
+		if dashCount != 1 {
+			return SCCIDRange{}, fmt.Errorf("range %q must be <start>/<length> or <start>-<end>", raw)
+		}
+		parts := strings.SplitN(raw, "-", 2)
+		start, err := parseCanonicalUint32(parts[0])
+		if err != nil {
+			return SCCIDRange{}, fmt.Errorf("invalid start in %q: %v", raw, err)
+		}
+		end, err := parseCanonicalUint32(parts[1])
+		if err != nil {
+			return SCCIDRange{}, fmt.Errorf("invalid end in %q: %v", raw, err)
+		}
+		if start == 0 {
+			return SCCIDRange{}, fmt.Errorf("range %q starts at root (0), which is not allowed", raw)
+		}
+		if end < start {
+			return SCCIDRange{}, fmt.Errorf("range %q has an end before its start", raw)
+		}
+		// Compute the inclusive length in a widened integer so the maximum
+		// valid range (1-MaxUint32) does not wrap.
+		length := uint64(end) - uint64(start) + 1
+		if length == 0 || length > math.MaxUint32 {
+			return SCCIDRange{}, fmt.Errorf("range %q overflows uint32", raw)
+		}
+		return SCCIDRange{Start: start, Length: uint32(length)}, nil
 	}
-	length, err := parseCanonicalUint32(parts[1])
-	if err != nil {
-		return SCCIDRange{}, fmt.Errorf("invalid length in %q: %v", raw, err)
-	}
-	if start == 0 {
-		return SCCIDRange{}, fmt.Errorf("range %q starts at root (0), which is not allowed", raw)
-	}
-	if length == 0 {
-		return SCCIDRange{}, fmt.Errorf("range %q has zero length", raw)
-	}
-	end := uint64(start) + uint64(length) - 1
-	if end > math.MaxUint32 {
-		return SCCIDRange{}, fmt.Errorf("range %q overflows uint32", raw)
-	}
-	return SCCIDRange{Start: start, Length: length}, nil
+	return SCCIDRange{}, fmt.Errorf("range %q must be <start>/<length> or <start>-<end>", raw)
 }
 
 func parseCanonicalUint32(raw string) (uint32, error) {
@@ -733,11 +789,30 @@ func BuildSELinuxMountOption(kind SELinuxOptionKind, ctx *SELinuxContext) (strin
 	return fmt.Sprintf(`%s="%s"`, k, canonical.String()), nil
 }
 
+// ParseMountOptions splits one or more comma-separated mount option strings
+// with a quote-aware parser. Commas inside double quotes (for example an
+// SELinux MCS label such as s0:c123,c456) stay in the same option token.
+func ParseMountOptions(options ...string) ([]string, error) {
+	var out []string
+	for _, raw := range options {
+		tokens, err := splitMountOptionTokens(raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, token := range tokens {
+			if token != "" {
+				out = append(out, token)
+			}
+		}
+	}
+	return out, nil
+}
+
 // MergeSELinuxMountOption appends the validated SELinux mount option to
 // existing, or returns existing unchanged when an identical option is already
 // present. A duplicate SELinux option of the same kind with a different context
-// is rejected with ErrConflictingSELinuxOption. The input slice is not
-// modified.
+// is rejected with ErrConflictingSELinuxOption, including conflicting values
+// already present in the existing option list. The input slice is not modified.
 func MergeSELinuxMountOption(existing []string, kind SELinuxOptionKind, rawContext string) ([]string, error) {
 	k, err := normalizeSELinuxOptionKind(kind)
 	if err != nil {
@@ -753,7 +828,7 @@ func MergeSELinuxMountOption(existing []string, kind SELinuxOptionKind, rawConte
 	out = append(out, existing...)
 
 	foundSameKind := false
-	seenContext := ""
+	existingByKind := map[SELinuxOptionKind]string{}
 	for _, entry := range existing {
 		tokens, err := splitMountOptionTokens(entry)
 		if err != nil {
@@ -776,15 +851,20 @@ func MergeSELinuxMountOption(existing []string, kind SELinuxOptionKind, rawConte
 				return nil, fmt.Errorf("%w: existing %s option: %v", ErrInvalidSELinuxContext, key, err)
 			}
 			existingCanonical := existingCtx.String()
-			if SELinuxOptionKind(key) == k {
+			existingKind := SELinuxOptionKind(key)
+			if previous, ok := existingByKind[existingKind]; ok && previous != existingCanonical {
+				return nil, fmt.Errorf("%w: %s has conflicting values %q and %q", ErrConflictingSELinuxOption, key, previous, existingCanonical)
+			}
+			existingByKind[existingKind] = existingCanonical
+			if existingKind == k {
 				if existingCanonical != want {
 					return nil, fmt.Errorf("%w: %s already set to %q, refusing %q", ErrConflictingSELinuxOption, key, existingCanonical, want)
 				}
-				if foundSameKind && seenContext != existingCanonical {
-					return nil, fmt.Errorf("%w: %s has multiple values", ErrConflictingSELinuxOption, key)
-				}
 				foundSameKind = true
-				seenContext = existingCanonical
+				continue
+			}
+			if existingCanonical != want {
+				return nil, fmt.Errorf("%w: existing %s option %q conflicts with requested %s %q", ErrConflictingSELinuxOption, key, existingCanonical, k, want)
 			}
 		}
 	}
@@ -795,6 +875,121 @@ func MergeSELinuxMountOption(existing []string, kind SELinuxOptionKind, rawConte
 	built := fmt.Sprintf(`%s="%s"`, k, want)
 	out = append(out, built)
 	return out, nil
+}
+
+// NodeSELinuxConfig is administrator-controlled SELinux policy applied by the
+// CSI node process. It is deliberately separate from CSI mount-request flags
+// so a StorageClass or PV cannot inject SELinux labels.
+type NodeSELinuxConfig struct {
+	Kind    SELinuxOptionKind
+	Context string
+}
+
+// MergeNodeSELinuxMountOptions builds the final mount option list from the
+// driver's base options, untrusted CSI mount flags, and administrator node
+// configuration. SELinux options are accepted only from NodeSELinuxConfig;
+// any SELinux option supplied through CSI mount flags is rejected.
+func MergeNodeSELinuxMountOptions(base, csiMountFlags []string, cfg *NodeSELinuxConfig) ([]string, error) {
+	baseTokens, err := ParseMountOptions(base...)
+	if err != nil {
+		return nil, err
+	}
+	csiTokens, err := ParseMountOptions(csiMountFlags...)
+	if err != nil {
+		return nil, err
+	}
+	for _, token := range csiTokens {
+		key, _, hasValue := strings.Cut(token, "=")
+		if hasValue && isSELinuxMountOptionKey(key) {
+			return nil, fmt.Errorf("%w: SELinux option %q must come from node configuration", ErrConflictingSELinuxOption, key)
+		}
+	}
+	combined := make([]string, 0, len(baseTokens)+len(csiTokens))
+	seen := make(map[string]struct{}, len(baseTokens)+len(csiTokens))
+	for _, token := range append(append([]string(nil), baseTokens...), csiTokens...) {
+		if _, ok := seen[token]; ok {
+			continue
+		}
+		seen[token] = struct{}{}
+		combined = append(combined, token)
+	}
+	if cfg == nil || cfg.Context == "" {
+		return combined, nil
+	}
+	return MergeSELinuxMountOption(combined, cfg.Kind, cfg.Context)
+}
+
+// NamespaceControllerIdentity returns the namespace-assigned UID and primary
+// supplemental GID an OpenShift controller should use instead of a fixed
+// image UID such as 65532.
+func NamespaceControllerIdentity(ranges *NamespaceSCCRanges) (uint32, uint32, error) {
+	if ranges == nil {
+		return 0, 0, fmt.Errorf("%w: namespace SCC ranges are nil", ErrNamespaceIDNotAllocated)
+	}
+	uid := ranges.UIDRange.Start
+	if uid == 0 || !ranges.ContainsUID(uid) {
+		return 0, 0, fmt.Errorf("%w: UID allocation is empty", ErrNamespaceIDNotAllocated)
+	}
+	if len(ranges.SupplementalGroups) == 0 {
+		return 0, 0, fmt.Errorf("%w: supplemental group allocation is empty", ErrNamespaceIDNotAllocated)
+	}
+	gid := ranges.SupplementalGroups[0].Start
+	if gid == 0 || !ranges.ContainsGID(gid) {
+		return 0, 0, fmt.Errorf("%w: supplemental GID allocation is empty", ErrNamespaceIDNotAllocated)
+	}
+	return uid, gid, nil
+}
+
+// ValidateNamespaceControllerIdentity rejects fixed container identities that
+// fall outside the namespace's OpenShift UID and supplemental group ranges.
+func ValidateNamespaceControllerIdentity(ranges *NamespaceSCCRanges, uid, gid uint32) error {
+	if ranges == nil {
+		return fmt.Errorf("%w: namespace SCC ranges are nil", ErrNamespaceIDNotAllocated)
+	}
+	if uid == 0 || !ranges.ContainsUID(uid) {
+		return fmt.Errorf("%w: UID %d is outside the namespace allocation", ErrNamespaceIDNotAllocated, uid)
+	}
+	if gid == 0 || !ranges.ContainsGID(gid) {
+		return fmt.Errorf("%w: GID %d is outside the namespace allocation", ErrNamespaceIDNotAllocated, gid)
+	}
+	return nil
+}
+
+// ValidateNodeHostPath enforces the kubelet hostPath allowlist for the CSI node
+// workload. It compensates for the OpenShift SCC API having no per-path
+// allowedHostPaths field. The shipped node DaemonSet mounts /var/lib/kubelet
+// with bidirectional propagation plus the plugin and plugin-registry paths.
+func ValidateNodeHostPath(hostPath string) error {
+	if hostPath == "" || strings.ContainsAny(hostPath, "\x00\r\n") || !strings.HasPrefix(hostPath, "/") {
+		return fmt.Errorf("%w: %q must be an absolute path without control characters", ErrHostPathNotAllowed, hostPath)
+	}
+	cleaned := path.Clean(hostPath)
+	if cleaned != hostPath {
+		return fmt.Errorf("%w: %q must be a clean path", ErrHostPathNotAllowed, hostPath)
+	}
+	if hostPath == "/var/lib/kubelet" {
+		return nil
+	}
+	for _, allowed := range []string{
+		"/var/lib/kubelet/plugins",
+		"/var/lib/kubelet/plugins_registry",
+		"/var/lib/kubelet/pods",
+	} {
+		if hostPath == allowed || strings.HasPrefix(hostPath, allowed+"/") {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %q", ErrHostPathNotAllowed, hostPath)
+}
+
+// ValidateNodeHostPaths validates every hostPath volume in a node pod.
+func ValidateNodeHostPaths(hostPaths []string) error {
+	for _, hostPath := range hostPaths {
+		if err := ValidateNodeHostPath(hostPath); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func isSELinuxMountOptionKey(key string) bool {
@@ -852,4 +1047,57 @@ func unquoteSELinuxOptionValue(value string) (string, error) {
 		return inner, nil
 	}
 	return value, nil
+}
+
+// OpenShiftReconciliation is the validated OpenShift posture resolved for one
+// namespace and an optional administrator-controlled node SELinux policy.
+type OpenShiftReconciliation struct {
+	Profile           *OpenShiftProfile
+	Ranges            *NamespaceSCCRanges
+	ControllerUID     uint32
+	ControllerGID     uint32
+	NodeSELinuxOption string
+}
+
+// ReconcileOpenShift wires discovery, namespace SCC range validation, and
+// administrator SELinux node policy into one deterministic result. A
+// non-OpenShift cluster returns only the detected profile; an OpenShift
+// cluster requires valid namespace SCC annotations for controller identity.
+func ReconcileOpenShift(ctx context.Context, detector *OpenShiftDetector, namespace string, nodeSELinux *NodeSELinuxConfig) (*OpenShiftReconciliation, error) {
+	if detector == nil {
+		return nil, fmt.Errorf("%w: detector is nil", ErrOpenShiftProbe)
+	}
+	profile, err := detector.Detect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := &OpenShiftReconciliation{Profile: profile}
+	if !profile.IsOpenShift {
+		return result, nil
+	}
+	if strings.TrimSpace(namespace) == "" {
+		return nil, fmt.Errorf("%w: namespace is required on OpenShift", ErrInvalidSCCRange)
+	}
+	ranges, err := detector.NamespaceSCCRanges(ctx, namespace)
+	if err != nil {
+		return nil, err
+	}
+	uid, gid, err := NamespaceControllerIdentity(ranges)
+	if err != nil {
+		return nil, err
+	}
+	result.Ranges = ranges
+	result.ControllerUID = uid
+	result.ControllerGID = gid
+	if nodeSELinux != nil && nodeSELinux.Context != "" {
+		options, err := MergeNodeSELinuxMountOptions(nil, nil, nodeSELinux)
+		if err != nil {
+			return nil, err
+		}
+		if len(options) != 1 {
+			return nil, fmt.Errorf("%w: expected one SELinux mount option", ErrInvalidSELinuxContext)
+		}
+		result.NodeSELinuxOption = options[0]
+	}
+	return result, nil
 }
