@@ -44,6 +44,9 @@ var (
 	// ErrZeroCopyCleanupUnsupported prevents cleanup from dropping a pin when
 	// the backend cannot delete the exact owned export by immutable identity.
 	ErrZeroCopyCleanupUnsupported = errors.New("zero-copy export cleanup requires immutable identity support")
+	// ErrZeroCopyExportPolicyUnsupported prevents an old path-only backend from
+	// creating an export with insecure server defaults.
+	ErrZeroCopyExportPolicyUnsupported = errors.New("zero-copy export creation requires an explicit security-policy API")
 )
 
 const (
@@ -106,6 +109,14 @@ type ZeroCopySnapshotBackend interface {
 // ZeroCopyTreeCloneBackend is an optional capability interface. Backends that
 // cannot perform server-side tree-clone either do not implement it or return
 // ErrTreeCloneUnsupported from TreeClone.
+// ZeroCopySecureExportBackend creates a dedicated export from the complete
+// desired security policy. It must not silently fill host, authentication or
+// identity fields with server defaults. An existing export is never passed to
+// this method: adoption is read-only and validated separately.
+type ZeroCopySecureExportBackend interface {
+	EnsureROExportSecure(ctx context.Context, req qumulo.NFSExportRequest) (*qumulo.NFSExport, error)
+}
+
 type ZeroCopyTreeCloneBackend interface {
 	TreeClone(ctx context.Context, snapshotID, sourceDirID, destParentID, destName string) error
 }
@@ -144,9 +155,13 @@ type ZeroCopyProvisionRequest struct {
 	SourceDirectoryID         string
 	ExpectedSourceDirectoryID string
 	ExportPath                string
-	MountOptions              []string
-	VolumeCapabilities        []*csi.VolumeCapability
-	Capabilities              []*csi.VolumeCapability
+	// AllowedNetworks is required and is written to every NFS restriction.
+	// Creation always requires a privileged source port, KRB5P, read-only
+	// access and all-user squashing to the nobody UID/GID.
+	AllowedNetworks    []string
+	MountOptions       []string
+	VolumeCapabilities []*csi.VolumeCapability
+	Capabilities       []*csi.VolumeCapability
 }
 
 // ZeroCopyVolume is the provisioned read-only view over a snapshot. It never
@@ -269,6 +284,14 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 	if err != nil {
 		return nil, err
 	}
+	if len(req.AllowedNetworks) == 0 {
+		return nil, fmt.Errorf("%w: at least one explicit host network is required", ErrReadOnlyExportRequired)
+	}
+	for _, network := range req.AllowedNetworks {
+		if _, err := validateTrustedClient(network); err != nil {
+			return nil, fmt.Errorf("%w: invalid zero-copy host restriction: %v", ErrReadOnlyExportRequired, err)
+		}
+	}
 
 	snapshot, err := m.backend.GetSnapshot(ctx, req.SnapshotID)
 	if err != nil {
@@ -373,9 +396,11 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 	// Determine whether the export already existed before this attempt touches
 	// it. Rollback may only remove an export this attempt actually created.
 	exportPreExisting := false
+	preExistingExportID := ""
 	if existingExport, lookupErr := m.backend.GetExport(ctx, exportPath); lookupErr == nil {
 		if existingExport != nil {
 			exportPreExisting = true
+			preExistingExportID = existingExport.ID
 			// Adoption is read-only until the complete ownership and security
 			// policy has been verified. EnsureROExport is never used to patch a
 			// foreign or less restrictive existing export into compliance.
@@ -402,27 +427,48 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 		}, fmt.Errorf("inspect existing read-only export %s: %w", exportPath, lookupErr))
 	}
 
-	actualExportPath, err := m.backend.EnsureROExport(ctx, exportPath, snapshotPath)
-	if err != nil {
-		return nil, m.rollbackProvision(ctx, zeroCopyRollbackPlan{
-			snapshotID:   req.SnapshotID,
-			exportPath:   exportPath,
-			removeExport: !exportPreExisting,
-			pinID:        pinID,
-			removePin:    pinOwned,
-			attemptID:    attemptID,
-			generation:   generation,
-		}, fmt.Errorf("ensure read-only export %s: %w", exportPath, err))
+	actualExportPath := exportPath
+	exportOwnedByAttempt := false
+	var ensuredExport *qumulo.NFSExport
+	if !exportPreExisting {
+		secure, ok := m.backend.(ZeroCopySecureExportBackend)
+		if !ok {
+			return nil, m.rollbackProvision(ctx, zeroCopyRollbackPlan{
+				snapshotID: req.SnapshotID, pinID: pinID, removePin: pinOwned,
+				attemptID: attemptID, generation: generation,
+			}, fmt.Errorf("%w", ErrZeroCopyExportPolicyUnsupported))
+		}
+		desired := qumulo.NFSExportRequest{
+			ExportPath: exportPath, FSPath: snapshotPath, Description: zeroCopyExportOwnership,
+			Restrictions: []qumulo.NFSRestriction{{
+				HostRestrictions: append([]string(nil), req.AllowedNetworks...), RequirePrivilegedPort: true,
+				ReadOnly: true, RequiredAuthenticationMode: qumulo.NFSAuthKRB5P, UserMapping: qumulo.NFSMapAll,
+				MapToUser:  &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: "65534"},
+				MapToGroup: &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: "65534"},
+			}},
+		}
+		ensured, ensureErr := secure.EnsureROExportSecure(ctx, desired)
+		ensuredExport = ensured
+		if ensureErr != nil {
+			return nil, m.rollbackProvision(ctx, zeroCopyRollbackPlan{
+				snapshotID: req.SnapshotID, exportPath: exportPath, removeExport: true,
+				pinID: pinID, removePin: pinOwned, attemptID: attemptID, generation: generation,
+			}, fmt.Errorf("ensure read-only export %s: %w", exportPath, ensureErr))
+		}
+		if ensured != nil && ensured.ExportPath != "" {
+			actualExportPath = ensured.ExportPath
+		}
+		exportOwnedByAttempt = actualExportPath == exportPath
 	}
-	if actualExportPath == "" {
-		actualExportPath = exportPath
-	}
-	exportOwnedByAttempt := !exportPreExisting && actualExportPath == exportPath
 	if actualExportPath != createdPin.ExportPath {
-		return nil, m.rollbackProvision(ctx, zeroCopyRollbackPlan{
-			snapshotID: req.SnapshotID, exportPath: actualExportPath,
+		plan := zeroCopyRollbackPlan{
+			snapshotID: req.SnapshotID, exportPath: exportPath, removeExport: !exportPreExisting,
 			pinID: pinID, removePin: pinOwned, attemptID: attemptID, generation: generation,
-		}, fmt.Errorf("%w: backend returned export %s, requested and pinned %s", errVolumeIdentityChanged, actualExportPath, createdPin.ExportPath))
+		}
+		if ensuredExport != nil {
+			plan.exportID, plan.exportETag = ensuredExport.ID, ensuredExport.ETag
+		}
+		return nil, m.rollbackProvision(ctx, plan, fmt.Errorf("%w: backend returned export %s, requested and pinned %s", errVolumeIdentityChanged, actualExportPath, createdPin.ExportPath))
 	}
 	if err := validateZeroCopyFSPath(actualExportPath, "export path"); err != nil {
 		return nil, m.rollbackProvision(ctx, zeroCopyRollbackPlan{
@@ -450,6 +496,12 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 	exportID, exportETag := "", ""
 	if export != nil {
 		exportID, exportETag = export.ID, export.ETag
+	}
+	if exportPreExisting && exportID != preExistingExportID {
+		return nil, m.rollbackProvision(ctx, zeroCopyRollbackPlan{
+			snapshotID: req.SnapshotID, pinID: pinID, removePin: pinOwned,
+			attemptID: attemptID, generation: generation,
+		}, fmt.Errorf("%w: adopted export at %s changed identity during verification", errVolumeIdentityChanged, exportPath))
 	}
 	if err := validateZeroCopyReadOnlyExport(export, actualExportPath, snapshotPath); err != nil {
 		return nil, m.rollbackProvision(ctx, zeroCopyRollbackPlan{

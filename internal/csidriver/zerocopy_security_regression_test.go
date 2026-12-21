@@ -99,6 +99,116 @@ func TestZeroCopyExportRequiresCompleteSecurityPolicy(t *testing.T) {
 	}
 }
 
+func TestZeroCopyCreationPassesCompleteSecurityPolicy(t *testing.T) {
+	backend, manager := newZeroCopyTestFixture(t)
+	if _, err := manager.ProvisionReadOnlySnapshotVolume(context.Background(), validZeroCopyRequest()); err != nil {
+		t.Fatal(err)
+	}
+	req := backend.lastExportRequest
+	if req.Description != zeroCopyExportOwnership || len(req.Restrictions) != 1 {
+		t.Fatalf("creation request lost ownership or restrictions: %+v", req)
+	}
+	r := req.Restrictions[0]
+	if len(r.HostRestrictions) != 1 || r.HostRestrictions[0] != "192.0.2.1/32" || !r.RequirePrivilegedPort || !r.ReadOnly ||
+		r.RequiredAuthenticationMode != qumulo.NFSAuthKRB5P || r.UserMapping != qumulo.NFSMapAll || r.MapToUser == nil || r.MapToGroup == nil {
+		t.Fatalf("creation request has incomplete security policy: %+v", r)
+	}
+}
+
+type zeroCopyLegacyExportBackend struct{ ZeroCopySnapshotBackend }
+
+func TestZeroCopyLegacyPathOnlyCreatorFailsClosed(t *testing.T) {
+	backend, manager := newZeroCopyTestFixture(t)
+	manager.backend = zeroCopyLegacyExportBackend{ZeroCopySnapshotBackend: backend}
+	_, err := manager.ProvisionReadOnlySnapshotVolume(context.Background(), validZeroCopyRequest())
+	if !errors.Is(err, ErrZeroCopyExportPolicyUnsupported) {
+		t.Fatalf("legacy creator error=%v, want ErrZeroCopyExportPolicyUnsupported", err)
+	}
+	if backend.ensureExportCalls != 0 {
+		t.Fatal("insecure path-only creation was attempted")
+	}
+	pins, exports, _, _ := backend.counts()
+	if pins != 0 || exports != 0 {
+		t.Fatalf("legacy failure left pins=%d exports=%d", pins, exports)
+	}
+}
+
+func TestZeroCopyVerifiedAdoptionDoesNotRewriteExport(t *testing.T) {
+	backend, manager := newZeroCopyTestFixture(t)
+	secure := qumulo.NFSExport{
+		ID: "existing-secure", ExportPath: "/exports/zc-1", FSPath: "/vol/src/.snapshot/1-csi-abcdef0123456789",
+		Description: zeroCopyExportOwnership,
+		Restrictions: []qumulo.NFSRestriction{{
+			HostRestrictions: []string{"192.0.2.1/32"}, RequirePrivilegedPort: true, ReadOnly: true,
+			RequiredAuthenticationMode: qumulo.NFSAuthKRB5P, UserMapping: qumulo.NFSMapAll,
+			MapToUser:  &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: "65534"},
+			MapToGroup: &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: "65534"},
+		}},
+	}
+	backend.exports[secure.ExportPath] = secure
+	if _, err := manager.ProvisionReadOnlySnapshotVolume(context.Background(), validZeroCopyRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if backend.ensureExportCalls != 0 {
+		t.Fatal("verified existing export was unnecessarily rewritten")
+	}
+}
+
+type zeroCopyRESTClientFake struct {
+	export      qumulo.NFSExport
+	createCalls int
+	deleteCalls int
+	deletedRef  string
+	deletedETag string
+}
+
+func (f *zeroCopyRESTClientFake) CreateNFSExport(_ context.Context, req qumulo.NFSExportRequest, _ bool) (*qumulo.NFSExport, error) {
+	f.createCalls++
+	f.export = qumulo.NFSExport{ID: "export-1", ExportPath: req.ExportPath, FSPath: req.FSPath, Description: req.Description, Restrictions: req.Restrictions, ETag: "etag-1"}
+	copy := f.export
+	return &copy, nil
+}
+func (f *zeroCopyRESTClientFake) GetNFSExport(_ context.Context, _ string) (*qumulo.NFSExport, error) {
+	copy := f.export
+	return &copy, nil
+}
+func (f *zeroCopyRESTClientFake) DeleteNFSExport(_ context.Context, ref, etag string) error {
+	f.deleteCalls++
+	f.deletedRef, f.deletedETag = ref, etag
+	return nil
+}
+
+func TestZeroCopyRESTAdapterCreatesAndDeletesWithFences(t *testing.T) {
+	client := &zeroCopyRESTClientFake{}
+	adapter := NewZeroCopyRESTExportBackend(newFakeZeroCopyBackend(), client)
+	req := validZeroCopyRequest()
+	desired := qumulo.NFSExportRequest{
+		ExportPath: req.ExportPath, FSPath: "/vol/src/.snapshot/1-csi-abcdef0123456789", Description: zeroCopyExportOwnership,
+		Restrictions: []qumulo.NFSRestriction{{
+			HostRestrictions: req.AllowedNetworks, RequirePrivilegedPort: true, ReadOnly: true,
+			RequiredAuthenticationMode: qumulo.NFSAuthKRB5P, UserMapping: qumulo.NFSMapAll,
+			MapToUser:  &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: "65534"},
+			MapToGroup: &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: "65534"},
+		}},
+	}
+	if _, err := adapter.EnsureROExportSecure(context.Background(), desired); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.DeleteROExportIfMatch(context.Background(), req.ExportPath, "export-1", "etag-1"); err != nil {
+		t.Fatal(err)
+	}
+	if client.deletedRef != "export-1" || client.deletedETag != "etag-1" {
+		t.Fatalf("delete was not identity/ETag fenced: ref=%q etag=%q", client.deletedRef, client.deletedETag)
+	}
+	client.export.ID = "replacement"
+	if err := adapter.DeleteROExportIfMatch(context.Background(), req.ExportPath, "export-1", "etag-1"); !errors.Is(err, errVolumeIdentityChanged) {
+		t.Fatalf("replacement deletion error=%v", err)
+	}
+	if client.deleteCalls != 1 {
+		t.Fatal("replacement export reached Core deletion")
+	}
+}
+
 func TestZeroCopyStaleDeletionPerformsNoExportMutation(t *testing.T) {
 	backend, manager := newZeroCopyTestFixture(t)
 	vol, err := manager.ProvisionReadOnlySnapshotVolume(context.Background(), validZeroCopyRequest())
