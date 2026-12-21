@@ -407,6 +407,43 @@ func validateTargetPath(root, target string) error {
 	return rejectExistingSymlinkComponents(absRoot, rel)
 }
 
+// validateUnpublishTargetPath validates the structural trust boundary for
+// NodeUnpublishVolume without lstat-ing the leaf mount point. Lstat of a path
+// inside a dead hard NFS mount can block in the kernel; parent components are
+// still rejected if they are symlinks and the leaf is verified through
+// mountinfo (or removed as an empty directory/symlink) instead.
+func validateUnpublishTargetPath(root, target string) error {
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(target) == "" {
+		return fmt.Errorf("kubelet root and target path are required")
+	}
+	if !filepath.IsAbs(root) || !filepath.IsAbs(target) {
+		return fmt.Errorf("kubelet root and target path must be absolute")
+	}
+	if strings.ContainsAny(root+target, "\x00\r\n") || filepath.Clean(root) != root || filepath.Clean(target) != target {
+		return fmt.Errorf("kubelet root and target must be clean paths without control characters")
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(root))
+	if err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(target))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("target path %q is outside kubelet root %q", target, root)
+	}
+	if err := rejectExistingSymlinkComponents(string(filepath.Separator), strings.TrimPrefix(absRoot, string(filepath.Separator))); err != nil {
+		return err
+	}
+	parent := filepath.Dir(rel)
+	if parent == "." {
+		return nil
+	}
+	return rejectExistingSymlinkComponents(absRoot, parent)
+}
+
 func rejectExistingSymlinkComponents(root, rel string) error {
 	current := root
 	for _, component := range strings.Split(rel, string(filepath.Separator)) {

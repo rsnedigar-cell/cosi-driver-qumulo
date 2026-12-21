@@ -22,3 +22,7 @@ func (*unsupportedMounter) Mount(context.Context, string, string, string, []stri
 func (*unsupportedMounter) Unmount(context.Context, string) error {
 	return fmt.Errorf("CSI node mounting is supported only on Linux")
 }
+
+func (*unsupportedMounter) UnmountStage(context.Context, string, tier3UnmountStage) error {
+	return fmt.Errorf("CSI node mounting is supported only on Linux")
+}

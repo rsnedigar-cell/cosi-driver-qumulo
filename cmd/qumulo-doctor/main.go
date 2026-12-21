@@ -18,6 +18,9 @@ import (
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/doctor"
 )
 
+// version is the doctor build version; release builds set it with -X main.version.
+var version = "0.2.0"
+
 const (
 	exitOK    = 0
 	exitFail  = 1
@@ -171,6 +174,7 @@ func buildProbe(f *cliFlags) (*doctor.HTTPProbe, error) {
 		Timeout:            f.timeout,
 		ProbeBucket:        f.probeBucket,
 		GetOnly:            f.getOnly,
+		UserAgent:          "qumulo-doctor/" + version,
 	}
 	return doctor.NewHTTPProbe(cfg)
 }

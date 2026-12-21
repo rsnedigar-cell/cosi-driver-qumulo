@@ -11,7 +11,9 @@ import (
 	"strings"
 )
 
-type platformMounter struct{}
+type platformMounter struct {
+	commands unmountCommandRunner
+}
 
 func newPlatformMounter() mounter { return &platformMounter{} }
 
@@ -116,12 +118,23 @@ func (m *platformMounter) Mount(ctx context.Context, source, target, fsType stri
 	return nil
 }
 
-func (m *platformMounter) Unmount(ctx context.Context, target string) error {
-	out, err := exec.CommandContext(ctx, "umount", target).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("unmount volume: %w: %s", err, strings.TrimSpace(string(out)))
+type execUnmountCommandRunner struct{}
+
+func (execUnmountCommandRunner) Run(ctx context.Context, stage tier3UnmountStage, target string) error {
+	out, err := exec.CommandContext(ctx, "umount", unmountArgs(stage, target)...).CombinedOutput()
+	return classifyUnmountError(err, ctx.Err(), string(out))
+}
+
+func (m *platformMounter) UnmountStage(ctx context.Context, target string, stage tier3UnmountStage) error {
+	runner := m.commands
+	if runner == nil {
+		runner = execUnmountCommandRunner{}
 	}
-	return nil
+	return runner.Run(ctx, stage, target)
+}
+
+func (m *platformMounter) Unmount(ctx context.Context, target string) error {
+	return m.UnmountStage(ctx, target, tier3UnmountNormal)
 }
 
 func unescapeMountInfo(value string) string {

@@ -2677,13 +2677,19 @@ func (c *ShowbackCollector) MustRegister(reg prometheus.Registerer) error {
 // Driver/component wiring helpers for the CSI RPCs and metrics registry
 // ---------------------------------------------------------------------------
 
+type driverCapacityState struct {
+	probe    ClusterCapacityProbe
+	reporter *CapacityReporter
+}
+
 var (
-	driverCapacityProbes sync.Map // map[*Driver]ClusterCapacityProbe
+	driverCapacityProbes sync.Map // map[*Driver]*driverCapacityState
 	driverShowbacks      sync.Map // map[*Driver]*ShowbackCollector
 )
 
 // SetClusterCapacityProbe configures the cluster capacity probe used by the
-// driver's GetCapacity implementation.
+// driver's GetCapacity implementation. The reporter (with its cache and
+// single-flight state) is created once and reused across RPCs.
 func (d *Driver) SetClusterCapacityProbe(probe ClusterCapacityProbe) {
 	if d == nil {
 		return
@@ -2692,7 +2698,13 @@ func (d *Driver) SetClusterCapacityProbe(probe ClusterCapacityProbe) {
 		driverCapacityProbes.Delete(d)
 		return
 	}
-	driverCapacityProbes.Store(d, probe)
+	cfg := d.cfg
+	reporter := NewCapacityReporter(probe)
+	reporter.Config = &cfg
+	reporter.ReservePercent = DefaultReservePercent
+	reporter.CacheTTL = DefaultCapacityCacheTTL
+	reporter.Now = time.Now
+	driverCapacityProbes.Store(d, &driverCapacityState{probe: probe, reporter: reporter})
 }
 
 // WithClusterCapacityProbe configures and returns the driver.
@@ -2701,25 +2713,41 @@ func (d *Driver) WithClusterCapacityProbe(probe ClusterCapacityProbe) *Driver {
 	return d
 }
 
-func (d *Driver) clusterCapacityProbe() ClusterCapacityProbe {
+func (d *Driver) clusterCapacityState() *driverCapacityState {
 	if d == nil {
 		return nil
 	}
-	if probe, ok := driverCapacityProbes.Load(d); ok {
-		return probe.(ClusterCapacityProbe)
+	if state, ok := driverCapacityProbes.Load(d); ok {
+		return state.(*driverCapacityState)
 	}
 	return nil
 }
 
+func (d *Driver) clusterCapacityProbe() ClusterCapacityProbe {
+	state := d.clusterCapacityState()
+	if state == nil {
+		return nil
+	}
+	return state.probe
+}
+
+func (d *Driver) capacityProbeEnabled() bool {
+	return d.clusterCapacityProbe() != nil
+}
+
 // GetCapacity implements csi.ControllerServer's GetCapacity RPC using the same
-// parameter/capability validation as CreateVolume.
+// parameter/capability validation as CreateVolume. Without a configured probe
+// it validates the request and returns Unavailable; GET_CAPACITY is only
+// advertised when a probe is configured.
 func (d *Driver) GetCapacity(ctx context.Context, req *csi.GetCapacityRequest) (*csi.GetCapacityResponse, error) {
 	if d == nil || !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
 	}
+	if state := d.clusterCapacityState(); state != nil && state.reporter != nil {
+		return state.reporter.GetCapacity(ctx, req)
+	}
 	cfg := d.cfg
 	reporter := &CapacityReporter{
-		Probe:          d.clusterCapacityProbe(),
 		ReservePercent: DefaultReservePercent,
 		CacheTTL:       DefaultCapacityCacheTTL,
 		Now:            time.Now,

@@ -2,6 +2,7 @@ package qumulo
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -307,5 +308,143 @@ func TestNewConnectionRejectsIPv6EndpointShapes(t *testing.T) {
 		if _, err := NewConnection(DialConfig{Endpoint: endpoint, Credentials: Credentials{Token: "token"}}); err == nil {
 			t.Errorf("NewConnection(%q) unexpectedly succeeded", endpoint)
 		}
+	}
+}
+
+func TestDoJSONDoesNotFollowRedirectsOrLeakAuthorization(t *testing.T) {
+	var targetHits atomic.Int32
+	var targetAuth atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			targetAuth.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(target.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer redirect-test-token" {
+			t.Errorf("origin request missing auth header: %q", r.Header.Get("Authorization"))
+		}
+		http.Redirect(w, r, target.URL+"/redirected", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	conn, err := NewConnection(DialConfig{Endpoint: srv.URL, Credentials: Credentials{Token: "redirect-test-token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if _, err := conn.DoJSON(context.Background(), http.MethodGet, "/resource", nil, nil, nil, &out); err == nil {
+		t.Fatal("3xx response was treated as success")
+	}
+	if out.OK {
+		t.Fatal("redirect target body was decoded")
+	}
+	if targetHits.Load() != 0 || targetAuth.Load() {
+		t.Fatalf("redirect target was contacted: hits=%d auth=%v", targetHits.Load(), targetAuth.Load())
+	}
+	if conn.http.CheckRedirect == nil {
+		t.Fatal("http client has no redirect guard")
+	}
+}
+
+func TestLoginRedirectDoesNotFollowOrReplayCredentials(t *testing.T) {
+	var targetHits atomic.Int32
+	var targetAuth atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			targetAuth.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"bearer_token":"redirected"}`))
+	}))
+	t.Cleanup(target.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/session/login" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		http.Redirect(w, r, target.URL+"/v1/session/login", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+	conn, err := NewConnection(DialConfig{
+		Endpoint:    srv.URL,
+		Credentials: Credentials{Username: "test-user", Password: "test-password"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.DoJSON(context.Background(), http.MethodGet, "/resource", nil, nil, nil, nil); err == nil {
+		t.Fatal("redirected login unexpectedly succeeded")
+	}
+	if targetHits.Load() != 0 || targetAuth.Load() {
+		t.Fatalf("login redirect target was contacted: hits=%d auth=%v", targetHits.Load(), targetAuth.Load())
+	}
+}
+
+func TestDefaultUserAgentDerivedFromBuildVersion(t *testing.T) {
+	old := DriverVersion
+	t.Cleanup(func() { DriverVersion = old })
+	var gotUA atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA.Store(r.Header.Get("User-Agent"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	DriverVersion = "9.8.7-test"
+	conn, err := NewConnection(DialConfig{Endpoint: srv.URL, Credentials: Credentials{Token: "token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.DoJSON(context.Background(), http.MethodGet, "/v1/version", nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := gotUA.Load().(string); got != "cosi-driver-qumulo/9.8.7-test" {
+		t.Fatalf("User-Agent = %q", got)
+	}
+	DriverVersion = ""
+	conn, err = NewConnection(DialConfig{Endpoint: srv.URL, Credentials: Credentials{Token: "token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.DoJSON(context.Background(), http.MethodGet, "/v1/version", nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := gotUA.Load().(string)
+	if !strings.HasPrefix(got, "cosi-driver-qumulo/") || got == "cosi-driver-qumulo/0.2.0" || got == "cosi-driver-qumulo/" {
+		t.Fatalf("derived User-Agent = %q", got)
+	}
+}
+
+func TestDedicatedGrantKeyHelpers(t *testing.T) {
+	conn, err := NewConnection(DialConfig{Endpoint: "https://qumulo.example.com:8000", Credentials: Credentials{Token: "token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn.HasDedicatedGrantKey() {
+		t.Fatal("missing grant.key reported present")
+	}
+	if err := conn.ValidateDedicatedGrantKey(); !errors.Is(err, ErrGrantRecord) {
+		t.Fatalf("missing grant.key err=%v", err)
+	}
+	short, err := NewConnection(DialConfig{Endpoint: "https://qumulo.example.com:8000", Credentials: Credentials{Token: "token", GrantKey: strings.Repeat("g", 31)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !short.HasDedicatedGrantKey() || !errors.Is(short.ValidateDedicatedGrantKey(), ErrGrantRecord) {
+		t.Fatal("short grant.key was accepted")
+	}
+	okConn, err := NewConnection(DialConfig{Endpoint: "https://qumulo.example.com:8000", Credentials: Credentials{Token: "token", GrantKey: strings.Repeat("g", 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !okConn.HasDedicatedGrantKey() || okConn.ValidateDedicatedGrantKey() != nil {
+		t.Fatal("valid grant.key rejected")
 	}
 }

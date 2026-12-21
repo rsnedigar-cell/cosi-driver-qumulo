@@ -73,7 +73,10 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	if err := validateTargetPath(d.cfg.KubeletRoot, req.GetTargetPath()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	targetState, unlockTarget := d.lockNodeTarget(req.GetTargetPath())
+	targetState, unlockTarget, err := d.lockNodeTargetContext(ctx, req.GetTargetPath())
+	if err != nil {
+		return nil, unmountContextStatus(ctx, err)
+	}
 	defer unlockTarget()
 	h, err := decodeNodeVolumeHandle(req.GetVolumeId(), req.GetVolumeContext(), d.cfg)
 	if err != nil {
@@ -217,10 +220,16 @@ func (d *Driver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublish
 	if strings.TrimSpace(req.GetTargetPath()) == "" {
 		return nil, status.Error(codes.InvalidArgument, "target path is required")
 	}
-	if err := validateTargetPath(d.cfg.KubeletRoot, req.GetTargetPath()); err != nil {
+	if err := validateUnpublishTargetPath(d.cfg.KubeletRoot, req.GetTargetPath()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	targetState, unlockTarget := d.lockNodeTarget(req.GetTargetPath())
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	targetState, unlockTarget, err := d.lockNodeTargetContext(ctx, req.GetTargetPath())
+	if err != nil {
+		return nil, unmountContextStatus(ctx, err)
+	}
 	defer unlockTarget()
 	// Unpublish must stay possible even when the handle can no longer be
 	// decoded (rotated handle key, changed endpoint binding): a volume that
@@ -249,11 +258,8 @@ func (d *Driver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublish
 				return nil, status.Errorf(codes.FailedPrecondition, "target is mounted by a different volume: %v", err)
 			}
 		}
-		if err := d.mounter.Unmount(ctx, req.GetTargetPath()); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-		if _, stillMounted, err := d.mounter.Lookup(ctx, req.GetTargetPath()); err != nil || stillMounted {
-			return nil, status.Errorf(codes.Internal, "verify unmount: mounted=%t error=%v", stillMounted, err)
+		if err := d.unmountTarget(ctx, req.GetTargetPath()); err != nil {
+			return nil, unmountContextStatus(ctx, err)
 		}
 	}
 	if err := removePublishState(d.cfg, req.GetTargetPath()); err != nil {
@@ -269,8 +275,11 @@ func (d *Driver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublish
 
 func (d *Driver) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
 	// Network filesystems are published directly; STAGE_UNSTAGE and node-side
-	// expansion are intentionally not advertised.
-	return &csi.NodeGetCapabilitiesResponse{}, nil
+	// expansion are intentionally not advertised. Volume stats are served by
+	// statfs on the published target and verified against mountinfo.
+	return &csi.NodeGetCapabilitiesResponse{Capabilities: []*csi.NodeServiceCapability{
+		{Type: &csi.NodeServiceCapability_Rpc{Rpc: &csi.NodeServiceCapability_RPC{Type: csi.NodeServiceCapability_RPC_GET_VOLUME_STATS}}},
+	}}, nil
 }
 
 func (d *Driver) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
@@ -356,6 +365,23 @@ func canonicalMapEntries(values map[string]string) []string {
 }
 
 func (d *Driver) lockNodeTarget(target string) (*nodeTargetLock, func()) {
+	lock, unlock, err := d.lockNodeTargetContext(context.Background(), target)
+	if err != nil {
+		// A background context cannot be canceled, so this is unreachable
+		// unless the target map is nil; return a usable no-op lock.
+		lock = &nodeTargetLock{token: make(chan struct{}, 1)}
+		lock.token <- struct{}{}
+		return lock, func() { lock.token <- struct{}{} }
+	}
+	return lock, unlock
+}
+
+// lockNodeTargetContext serializes node operations for one target while
+// honoring ctx while waiting for the per-target lock.
+func (d *Driver) lockNodeTargetContext(ctx context.Context, target string) (*nodeTargetLock, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key := filepath.Clean(target)
 	d.targetMu.Lock()
 	if d.targets == nil {
@@ -363,21 +389,49 @@ func (d *Driver) lockNodeTarget(target string) (*nodeTargetLock, func()) {
 	}
 	lock := d.targets[key]
 	if lock == nil {
-		lock = &nodeTargetLock{}
+		lock = &nodeTargetLock{token: make(chan struct{}, 1)}
+		lock.token <- struct{}{}
 		d.targets[key] = lock
 	}
 	lock.refs++
 	d.targetMu.Unlock()
 
-	lock.mu.Lock()
-	return lock, func() {
+	releaseRef := func() {
 		d.targetMu.Lock()
 		lock.refs--
 		if lock.refs == 0 && lock.publishFingerprint == "" && d.targets[key] == lock {
 			delete(d.targets, key)
 		}
 		d.targetMu.Unlock()
-		lock.mu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		d.targetMu.Lock()
+		lock.refs--
+		if lock.refs == 0 && lock.publishFingerprint == "" && d.targets[key] == lock {
+			delete(d.targets, key)
+		}
+		d.targetMu.Unlock()
+		return nil, nil, err
+	}
+	select {
+	case <-lock.token:
+		if err := ctx.Err(); err != nil {
+			lock.token <- struct{}{}
+			releaseRef()
+			return nil, nil, err
+		}
+		return lock, func() {
+			d.targetMu.Lock()
+			lock.refs--
+			if lock.refs == 0 && lock.publishFingerprint == "" && d.targets[key] == lock {
+				delete(d.targets, key)
+			}
+			d.targetMu.Unlock()
+			lock.token <- struct{}{}
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, nil, ctx.Err()
 	}
 }
 

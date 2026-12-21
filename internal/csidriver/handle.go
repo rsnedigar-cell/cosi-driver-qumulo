@@ -1,6 +1,7 @@
 package csidriver
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -51,6 +52,20 @@ func deriveHandleVerifyPublicKey(key []byte) ed25519.PublicKey {
 	seed := sha256.Sum256(key)
 	privateKey := ed25519.NewKeyFromSeed(seed[:])
 	return append(ed25519.PublicKey(nil), privateKey.Public().(ed25519.PublicKey)...)
+}
+
+// EncodeHandleVerifyPubKey returns the standard-base64 Ed25519 public key
+// derived exactly as handle verification uses it (SHA-256 seed of the handle
+// signing key). The private signing key is never returned or printed.
+func EncodeHandleVerifyPubKey(key []byte) (string, error) {
+	if len(key) < 32 {
+		return "", fmt.Errorf("CSI handle key must contain at least 32 bytes")
+	}
+	pub := deriveHandleVerifyPublicKey(key)
+	if len(pub) != ed25519.PublicKeySize {
+		return "", fmt.Errorf("derive Ed25519 handle verification public key")
+	}
+	return base64.StdEncoding.EncodeToString(pub), nil
 }
 
 func deriveHandleSigningKey(key []byte) ed25519.PrivateKey {
@@ -680,7 +695,13 @@ func decodeVolumeHandle(raw string, cfg Config) (volumeHandle, error) {
 	if len(publicKey) == ed25519.PublicKeySize && len(asymmetricSignature) == ed25519.SignatureSize {
 		asymmetricVerified = ed25519.Verify(ed25519.PublicKey(publicKey), volumeHandleEd25519Message(keyID, jsonPayload), asymmetricSignature)
 	}
-	explicitPubKey := len(cfg.HandleVerifyPubKey) > 0
+	explicitPubKey := cfg.HandleVerifyPubKeyExplicit
+	if !explicitPubKey && len(cfg.HandleVerifyPubKey) > 0 && !cfg.handleVerifyPubKeyDerived {
+		derived := deriveHandleVerifyPublicKey(cfg.HandleKey)
+		if len(derived) == 0 || !bytes.Equal(derived, cfg.HandleVerifyPubKey) {
+			explicitPubKey = true
+		}
+	}
 	if !hmacVerified {
 		if !asymmetricVerified {
 			return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
