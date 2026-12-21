@@ -19,7 +19,7 @@ import (
 )
 
 // version is the doctor build version; release builds set it with -X main.version.
-var version = "0.2.0"
+var version = "1.0.0"
 
 const (
 	exitOK    = 0
@@ -28,6 +28,7 @@ const (
 )
 
 const usageText = `Usage:
+  qumulo-doctor --version
   qumulo-doctor <preflight|doctor> [flags]
   qumulo-doctor support-bundle [flags]
 
@@ -52,6 +53,7 @@ Common flags:
   --snapshots                 Require CSI snapshot privileges/features
   --redact-ips                Redact RFC1918/internal IPv4 addresses in support bundles (default true)
   --json                      Emit JSON output
+  --version                   Print the qumulo-doctor build version and exit
   --timeout DURATION          Request timeout (default 15s)
   --output PATH               support-bundle output path (default - for stdout)
 `
@@ -74,6 +76,7 @@ type cliFlags struct {
 	timeout            time.Duration
 	output             string
 	getOnly            bool
+	showVersion        bool
 }
 
 func envDefault(key, def string) string {
@@ -104,6 +107,7 @@ func bindFlags(fs *flag.FlagSet) *cliFlags {
 	fs.BoolVar(&f.snapshots, "snapshots", false, "require CSI snapshot support and privileges")
 	fs.BoolVar(&f.redactIPs, "redact-ips", true, "redact RFC1918/internal IPv4 addresses")
 	fs.BoolVar(&f.jsonOutput, "json", false, "emit JSON output")
+	fs.BoolVar(&f.showVersion, "version", false, "print the qumulo-doctor build version and exit")
 	fs.DurationVar(&f.timeout, "timeout", 15*time.Second, "request timeout")
 	fs.StringVar(&f.output, "output", "-", "support-bundle output path")
 	fs.StringVar(&f.output, "o", "-", "alias for --output")
@@ -142,6 +146,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch command {
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, usageText)
+		return exitOK
+	case "--version", "-version", "version":
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "--version does not accept additional arguments")
+			return exitUsage
+		}
+		fmt.Fprintf(stdout, "qumulo-doctor %s\n", version)
 		return exitOK
 	case "preflight", "doctor":
 		return runChecks(ctx, command, args[1:], leadingJSON, stdout, stderr)
@@ -228,17 +239,28 @@ func parseFlags(command string, args []string, stderr io.Writer) (*cliFlags, int
 	return f, -1
 }
 
+func safeErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return doctor.RedactString(err.Error(), false)
+}
+
 func runChecks(ctx context.Context, command string, args []string, leadingJSON bool, stdout, stderr io.Writer) int {
 	f, code := parseFlags(command, args, stderr)
 	if code >= 0 {
 		return code
+	}
+	if f.showVersion {
+		fmt.Fprintf(stdout, "qumulo-doctor %s\n", version)
+		return exitOK
 	}
 	if leadingJSON {
 		f.jsonOutput = true
 	}
 	probe, err := buildProbe(f)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: %v\n", command, err)
+		fmt.Fprintf(stderr, "%s: %s\n", command, safeErrorText(err))
 		return exitUsage
 	}
 	ctx, cancel := context.WithTimeout(ctx, f.timeout)
@@ -246,9 +268,9 @@ func runChecks(ctx context.Context, command string, args []string, leadingJSON b
 	report, err := doctor.RunDoctor(ctx, probe, optionsFromFlags(f))
 	if err != nil {
 		if f.jsonOutput {
-			_ = json.NewEncoder(stdout).Encode(map[string]any{"status": string(doctor.StatusFail), "error": err.Error()})
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"status": string(doctor.StatusFail), "error": safeErrorText(err)})
 		} else {
-			fmt.Fprintf(stderr, "%s: %v\n", command, err)
+			fmt.Fprintf(stderr, "%s: %s\n", command, safeErrorText(err))
 		}
 		return exitFail
 	}
@@ -256,7 +278,7 @@ func runChecks(ctx context.Context, command string, args []string, leadingJSON b
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
-			fmt.Fprintf(stderr, "%s: encode report: %v\n", command, err)
+			fmt.Fprintf(stderr, "%s: encode report: %s\n", command, safeErrorText(err))
 			return exitFail
 		}
 	} else {
@@ -283,12 +305,16 @@ func runSupportBundle(ctx context.Context, args []string, leadingJSON bool, stdo
 	if code >= 0 {
 		return code
 	}
+	if f.showVersion {
+		fmt.Fprintf(stdout, "qumulo-doctor %s\n", version)
+		return exitOK
+	}
 	if leadingJSON {
 		f.jsonOutput = true
 	}
 	probe, err := buildProbe(f)
 	if err != nil {
-		fmt.Fprintf(stderr, "support-bundle: %v\n", err)
+		fmt.Fprintf(stderr, "support-bundle: %s\n", safeErrorText(err))
 		return exitUsage
 	}
 	runCtx, cancel := context.WithTimeout(ctx, f.timeout)
@@ -301,7 +327,7 @@ func runSupportBundle(ctx context.Context, args []string, leadingJSON bool, stdo
 	// Ensure the context timeout is honored by bundle collection itself.
 	archive, err := doctor.GenerateSupportBundle(runCtx, bundleOpts)
 	if err != nil {
-		fmt.Fprintf(stderr, "support-bundle: %v\n", err)
+		fmt.Fprintf(stderr, "support-bundle: %s\n", safeErrorText(err))
 		return exitFail
 	}
 	outPath := strings.TrimSpace(f.output)
@@ -319,13 +345,13 @@ func runSupportBundle(ctx context.Context, args []string, leadingJSON bool, stdo
 			return exitOK
 		}
 		if _, err := stdout.Write(archive); err != nil {
-			fmt.Fprintf(stderr, "support-bundle: write output: %v\n", err)
+			fmt.Fprintf(stderr, "support-bundle: write output: %s\n", safeErrorText(err))
 			return exitFail
 		}
 		return exitOK
 	}
 	if err := writePrivateBundleFile(outPath, archive); err != nil {
-		fmt.Fprintf(stderr, "support-bundle: write %s: %v\n", outPath, err)
+		fmt.Fprintf(stderr, "support-bundle: write %s: %s\n", outPath, safeErrorText(err))
 		return exitFail
 	}
 	if f.jsonOutput {

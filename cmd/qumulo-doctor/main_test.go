@@ -158,6 +158,26 @@ func TestCLITextOutputAndLeadingJSONFlag(t *testing.T) {
 	}
 }
 
+func TestCLIVersionReportsInjectedBuildVersion(t *testing.T) {
+	oldVersion := version
+	version = "1.0.0-test.7"
+	t.Cleanup(func() { version = oldVersion })
+	for _, args := range [][]string{
+		{"--version"},
+		{"version"},
+		{"preflight", "--version"},
+		{"support-bundle", "--version"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(context.Background(), args, &stdout, &stderr); code != exitOK {
+			t.Fatalf("run(%v) exit=%d stderr=%s", args, code, stderr.String())
+		}
+		if got, want := stdout.String(), "qumulo-doctor 1.0.0-test.7\n"; got != want {
+			t.Fatalf("run(%v) version output=%q, want %q", args, got, want)
+		}
+	}
+}
+
 func TestCLIFailuresAndExitCodes(t *testing.T) {
 	t.Run("old core fails", func(t *testing.T) {
 		ts := newCLITestServer(t, func(ts *cliTestServer) { ts.version = "Qumulo Core 5.3.3" })
@@ -199,6 +219,23 @@ func TestCLIFailuresAndExitCodes(t *testing.T) {
 		args = append(args, "--strict", "--json")
 		if code := run(context.Background(), args, &stdout, &stderr); code != 1 {
 			t.Fatalf("strict exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("strict fails on an ordinary warning", func(t *testing.T) {
+		ts := newCLITestServer(t, nil)
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"preflight"}, baseFlags(ts)...)
+		args = append(args, "--strict", "--json")
+		if code := run(context.Background(), args, &stdout, &stderr); code != exitFail {
+			t.Fatalf("strict warning exit=%d stdout=%s stderr=%s, want %d", code, stdout.String(), stderr.String(), exitFail)
+		}
+		var report doctor.Report
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if !report.HasWarn() && report.Status != doctor.StatusFail {
+			t.Fatalf("test requires a warning-producing check: %+v", report)
 		}
 	})
 

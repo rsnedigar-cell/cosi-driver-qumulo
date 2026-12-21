@@ -768,6 +768,9 @@ func (d *Doctor) Run(ctx context.Context) (*Report, error) {
 	for _, c := range report.Checks {
 		report.Status = worseStatus(report.Status, c.Status)
 	}
+	// Probe errors can echo credentials or signed URLs. Sanitize every report,
+	// not only support bundles, before it reaches text or JSON output.
+	sanitizeReport(report, false)
 	return report, nil
 }
 
@@ -2438,6 +2441,7 @@ func RedactStringWithSecrets(input string, redactIPs bool, secrets ...string) st
 		return "[REDACTED]"
 	})
 	out = awsKeyRE.ReplaceAllString(out, "[REDACTED]")
+	out = qumulo.RedactSensitiveText(out)
 	if redactIPs {
 		out = ipv4RE.ReplaceAllStringFunc(out, func(ip string) string {
 			parsed := net.ParseIP(ip)

@@ -57,8 +57,17 @@ func parseEnvBoolStrict(key string) (bool, bool, error) {
 }
 
 // applyRESTResilienceEnv fills unset DialConfig resilience fields from the
-// environment and applies safe bounds for enabled features.
+// environment and applies safe bounds for enabled features. The If-Match
+// qualification switch lives here as well so every connection path (including
+// CSI, whose Config predates the journal store) can propagate the same opt-in.
 func applyRESTResilienceEnv(cfg DialConfig) (DialConfig, error) {
+	if !cfg.PolicyIfMatchVerified {
+		v, _, err := parseEnvBoolStrict("QUMULO_POLICY_IF_MATCH_VERIFIED")
+		if err != nil {
+			return cfg, err
+		}
+		cfg.PolicyIfMatchVerified = v
+	}
 	if !cfg.EnableCache {
 		v, _, err := parseEnvBoolStrict(EnvRESTEnableCache)
 		if err != nil {
@@ -131,26 +140,20 @@ func newRESTResilience(cfg DialConfig) (*restResilience, error) {
 	return rt, nil
 }
 
-// cacheableGET restricts caching to safe, idempotent JSON GETs whose result
-// is inventory-like. Version probes, session/login, policy reads (whose ETag
-// drives conditional writes), and raw file data are never cached.
+// cacheableGET restricts caching to the S3 bucket collection, whose entries
+// are inventory rather than a conditional-write or ownership decision. All
+// other reads deliberately bypass the cache. In particular, exports, shares,
+// snapshots, quotas, access grants, users, file attributes/journal records and
+// policies require strict consistency: returning an earlier response could
+// adopt a replacement resource, revoke the wrong key, or lose a CAS update.
+// Mutating requests still clear this small cache before and after the write,
+// including detached in-flight collection loads.
 func cacheableGET(method, pth, mediaType string, body []byte) bool {
 	if method != http.MethodGet || mediaType != "application/json" || len(body) != 0 {
 		return false
 	}
 	clean := "/" + strings.TrimLeft(pth, "/")
-	switch {
-	case clean == "/v1/version":
-		return false
-	case strings.HasPrefix(clean, "/v1/session"):
-		return false
-	case strings.HasSuffix(clean, "/data"):
-		return false
-	case strings.Contains(clean, "/policy"):
-		return false
-	default:
-		return true
-	}
+	return clean == "/v1/s3/buckets/"
 }
 
 func isMutatingMethod(method string) bool {

@@ -34,7 +34,7 @@ func toStatus(err error) error {
 	if _, ok := status.FromError(err); ok {
 		return err
 	}
-	msg := err.Error()
+	msg := qumulo.RedactSensitiveText(err.Error())
 	switch {
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, msg)
@@ -97,12 +97,12 @@ type grpcStatusError struct {
 func (e *grpcStatusError) Error() string {
 	if e != nil && e.status != nil {
 		if msg := e.status.Message(); msg != "" {
-			return msg
+			return qumulo.RedactSensitiveText(msg)
 		}
 		return e.status.Code().String()
 	}
 	if e != nil && e.cause != nil {
-		return e.cause.Error()
+		return qumulo.RedactSensitiveText(e.cause.Error())
 	}
 	return "unknown error"
 }

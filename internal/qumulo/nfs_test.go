@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -142,6 +143,68 @@ func TestNFSExportCRUD(t *testing.T) {
 	}
 	if calls.Load() != 6 {
 		t.Fatalf("calls = %d, want 6", calls.Load())
+	}
+}
+
+func TestNFSExportAccessPolicyRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	restrictions := []NFSRestriction{{
+		HostRestrictions:           []string{"192.0.2.0/24", "198.51.100.0/24"},
+		RequirePrivilegedPort:      true,
+		ReadOnly:                   true,
+		RequiredAuthenticationMode: NFSAuthKRB5I,
+		UserMapping:                NFSMapAll,
+		MapToUser:                  &NFSIdentity{IDType: NFSIdentityUID, IDValue: "65534"},
+		MapToGroup:                 &NFSIdentity{IDType: NFSIdentityGID, IDValue: "65534"},
+	}}
+	desired := NFSExportRequest{
+		ExportPath:   "/exports/secure-snapshot",
+		FSPath:       "/data/.snapshots/secure-snapshot",
+		Description:  "managed secure snapshot export",
+		Restrictions: restrictions,
+	}
+	conn := newProtocolTestConnection(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			var got NFSExportRequest
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("decode create request: %v", err)
+			}
+			if !reflect.DeepEqual(got.Restrictions, restrictions) {
+				t.Errorf("create access policy = %#v, want %#v", got.Restrictions, restrictions)
+			}
+			w.Header().Set(headerETag, `"secure-v1"`)
+			writeProtocolJSON(t, w, http.StatusOK, NFSExport{
+				ID: "41", ExportPath: desired.ExportPath, FSPath: desired.FSPath,
+				Description: desired.Description, Restrictions: restrictions,
+			})
+		case http.MethodGet:
+			w.Header().Set(headerETag, `"secure-v1"`)
+			writeProtocolJSON(t, w, http.StatusOK, NFSExport{
+				ID: "41", ExportPath: desired.ExportPath, FSPath: desired.FSPath,
+				Description: desired.Description, Restrictions: restrictions,
+			})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	})
+
+	created, err := conn.CreateNFSExport(context.Background(), desired, false)
+	if err != nil {
+		t.Fatalf("CreateNFSExport: %v", err)
+	}
+	if !reflect.DeepEqual(created.Restrictions, restrictions) {
+		t.Fatalf("created access policy = %#v, want %#v", created.Restrictions, restrictions)
+	}
+	// A caller considering adoption can read the complete access policy back,
+	// including every field that must match its desired restrictions.
+	existing, err := conn.GetNFSExport(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("GetNFSExport: %v", err)
+	}
+	if !reflect.DeepEqual(existing.Restrictions, restrictions) {
+		t.Fatalf("adoption readback access policy = %#v, want %#v", existing.Restrictions, restrictions)
 	}
 }
 

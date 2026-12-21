@@ -219,7 +219,7 @@ func (d *Driver) issueAccessKey(ctx context.Context, conn *qumulo.Connection, lo
 	}
 	k, err := conn.CreateAccessKey(ctx, qumulo.Identity{AuthID: local.ID})
 	if err != nil {
-		return nil, fmt.Errorf("create access key: %w", err)
+		return nil, fmt.Errorf("create access key: %w", qumulo.RedactError(err))
 	}
 	if k == nil || k.AccessKeyID == "" || k.SecretAccessKey == "" || k.Owner.AuthID != local.ID {
 		return nil, status.Error(codes.FailedPrecondition, "incomplete or incorrectly owned access key")
@@ -234,7 +234,7 @@ func (d *Driver) issueAccessKey(ctx context.Context, conn *qumulo.Connection, lo
 	}
 	if saved == nil {
 		if writeErr != nil {
-			return nil, fmt.Errorf("persist grant credential: %w", writeErr)
+			return nil, fmt.Errorf("persist grant credential: %w", qumulo.RedactError(writeErr))
 		}
 		return nil, qumulo.ErrGrantRecord
 	}

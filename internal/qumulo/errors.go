@@ -92,7 +92,7 @@ func (e *APIError) Error() string {
 		cls = "unknown"
 	}
 	if e.Description != "" {
-		return fmt.Sprintf("qumulo %s (%d): %s", cls, e.StatusCode, e.Description)
+		return fmt.Sprintf("qumulo %s (%d): %s", cls, e.StatusCode, RedactSensitiveText(e.Description))
 	}
 	return fmt.Sprintf("qumulo %s (%d)", cls, e.StatusCode)
 }
@@ -210,6 +210,7 @@ func parseAPIError(status int, body []byte) *APIError {
 			api.Description = strings.TrimSpace(string(body))
 		}
 	}
+	api.Description = RedactSensitiveText(api.Description)
 	if api.ErrorClass == "" {
 		switch status {
 		case http.StatusNotFound:

@@ -21,7 +21,7 @@ import (
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
-var version = "0.2.0"
+var version = "1.0.0"
 
 // EnvLegacyBucketBindings names the environment variable carrying
 // operator-verified v0.2.0 legacy bucket bindings as comma-separated

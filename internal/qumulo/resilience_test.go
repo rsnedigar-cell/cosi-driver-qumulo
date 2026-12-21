@@ -17,6 +17,7 @@ func clearRESTResilienceEnv(t *testing.T) {
 		EnvRESTCacheTTL,
 		EnvRESTEnableBreaker,
 		EnvRESTEnableAdmission,
+		"QUMULO_POLICY_IF_MATCH_VERIFIED",
 	} {
 		t.Setenv(key, "")
 	}
@@ -73,6 +74,28 @@ func TestRESTResilienceEnvDefaultsOffAndOptIn(t *testing.T) {
 		Credentials: Credentials{Token: "token"},
 	}); err == nil {
 		t.Fatal("non-positive cache TTL env unexpectedly accepted")
+	}
+}
+
+func TestPolicyIfMatchVerifiedEnvPropagatesToEveryConnection(t *testing.T) {
+	clearRESTResilienceEnv(t)
+	t.Setenv("QUMULO_POLICY_IF_MATCH_VERIFIED", "true")
+	conn, err := NewConnection(DialConfig{
+		Endpoint:    "https://qumulo.example.com:8000",
+		Credentials: Credentials{Token: "token"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !conn.policyIfMatchVerified {
+		t.Fatal("QUMULO_POLICY_IF_MATCH_VERIFIED did not reach the connection CAS gate")
+	}
+	t.Setenv("QUMULO_POLICY_IF_MATCH_VERIFIED", "not-a-bool")
+	if _, err := NewConnection(DialConfig{
+		Endpoint:    "https://qumulo.example.com:8000",
+		Credentials: Credentials{Token: "token"},
+	}); err == nil {
+		t.Fatal("malformed If-Match qualification env was silently ignored")
 	}
 }
 
@@ -151,6 +174,71 @@ func TestRESTSafeGETCacheAndWriteInvalidation(t *testing.T) {
 	}
 	if stats, ok := conn.CacheStats(); !ok || stats.Hits == 0 {
 		t.Fatalf("cache stats = %+v ok=%v, want at least one hit", stats, ok)
+	}
+}
+
+func TestRESTCacheBypassesStrictConsistencyReads(t *testing.T) {
+	clearRESTResilienceEnv(t)
+	strictPaths := []string{
+		"/v2/nfs/exports/",
+		"/v2/nfs/exports/17",
+		"/v3/nfs/exports/",
+		"/v2/smb/shares/",
+		"/v3/snapshots/",
+		"/v3/snapshots/snapshot-1",
+		"/v1/files/quotas/42",
+		"/v1/s3/access-keys/",
+		"/v1/users/",
+		"/v1/groups/",
+		"/v1/files/42/info/attributes",
+		"/v1/files/42/data",
+		"/v1/s3/buckets/example/policy",
+		"/v1/s3/buckets/example",
+		"/v1/version",
+	}
+	for _, pth := range strictPaths {
+		if cacheableGET(http.MethodGet, pth, "application/json", nil) {
+			t.Errorf("strict-consistency path %q is cacheable", pth)
+		}
+	}
+	if !cacheableGET(http.MethodGet, "/v1/s3/buckets/", "application/json", nil) {
+		t.Fatal("S3 bucket collection lost its inventory cache")
+	}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		if cacheableGET(method, "/v1/s3/buckets/", "application/json", nil) {
+			t.Errorf("mutating method %s is cacheable", method)
+		}
+	}
+}
+
+func TestRESTStrictConsistencyReadsAlwaysReachCore(t *testing.T) {
+	clearRESTResilienceEnv(t)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"entries":[]}`))
+	}))
+	defer srv.Close()
+	conn, err := NewConnection(DialConfig{
+		Endpoint:    srv.URL,
+		Credentials: Credentials{Token: "token"},
+		EnableCache: true,
+		Cache:       CacheConfig{TTL: time.Minute, MaxEntries: 16},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pth := range []string{"/v2/nfs/exports/", "/v3/snapshots/", "/v1/files/quotas/42", "/v1/s3/access-keys/"} {
+		for i := 0; i < 2; i++ {
+			var out map[string]any
+			if _, err := conn.DoJSON(context.Background(), http.MethodGet, pth, nil, nil, nil, &out); err != nil {
+				t.Fatalf("GET %s: %v", pth, err)
+			}
+		}
+	}
+	if got := calls.Load(); got != 8 {
+		t.Fatalf("strict reads reached Core %d times, want 8 (no cache hits)", got)
 	}
 }
 

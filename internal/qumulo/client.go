@@ -65,6 +65,21 @@ type Credentials struct {
 	GrantKey string `json:"-"` // optional, independent COSI replay encryption material
 }
 
+// String deliberately exposes only credential presence, never secret bytes.
+// It also protects accidental structured-log formatting of a Credentials value.
+func (c Credentials) String() string {
+	redact := func(value string) string {
+		if value == "" {
+			return ""
+		}
+		return redactedCredential
+	}
+	return fmt.Sprintf("{Token:%s Username:%q Password:%s GrantKey:%s}", redact(c.Token), c.Username, redact(c.Password), redact(c.GrantKey))
+}
+
+// GoString protects %#v formatting as well as %v/%s formatting.
+func (c Credentials) GoString() string { return c.String() }
+
 func (c Credentials) HasToken() bool { return strings.TrimSpace(c.Token) != "" }
 func (c Credentials) HasPassword() bool {
 	return strings.TrimSpace(c.Username) != "" && strings.TrimSpace(c.Password) != ""
@@ -87,7 +102,9 @@ type DialConfig struct {
 	Timeout     time.Duration
 	Logger      *slog.Logger
 	// PolicyIfMatchVerified means the operator tested stale-write rejection
-	// on this Core build. An ETag alone does not establish enforcement.
+	// on this Core build. An ETag alone does not establish enforcement. When
+	// false, NewConnection also honors QUMULO_POLICY_IF_MATCH_VERIFIED so CSI
+	// and COSI connection paths share the same opt-in and journal CAS gate.
 	PolicyIfMatchVerified bool
 	// AllowUnconditionalPolicyWrites permits bucket-policy mutations when Core
 	// supplies no ETag or ignores If-Match. It is safe only when this process
@@ -166,7 +183,7 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("parse endpoint: %w", err)
+		return nil, fmt.Errorf("parse endpoint: %w", RedactError(err))
 	}
 	if u.Hostname() == "" {
 		return nil, fmt.Errorf("qumulo endpoint has no hostname")
@@ -453,8 +470,8 @@ func (c *Connection) executeRequest(ctx context.Context, method, pth string, que
 			if ctx.Err() != nil {
 				return nil, nil, ctx.Err()
 			}
-			lastErr = fmt.Errorf("qumulo request: %w", err)
-			c.log.Debug("qumulo transport error", "method", method, "path", pth, "err", err, "attempt", attempt)
+			lastErr = fmt.Errorf("qumulo request: %w", RedactError(err))
+			c.log.Debug("qumulo transport error", "method", method, "path", pth, "err", RedactError(err), "attempt", attempt)
 			if !retryable {
 				return nil, nil, lastErr
 			}
@@ -548,18 +565,18 @@ func nextPageAfter(next *string, seen map[string]struct{}) (after string, hasNex
 	}
 	u, err := url.Parse(nextURI)
 	if err != nil {
-		return "", false, fmt.Errorf("parse paging.next URI %q: %w", nextURI, err)
+		return "", false, fmt.Errorf("parse paging.next URI: %w", RedactError(err))
 	}
 	query, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return "", false, fmt.Errorf("parse paging.next query %q: %w", nextURI, err)
+		return "", false, fmt.Errorf("parse paging.next query: %w", RedactError(err))
 	}
 	after = query.Get("after")
 	if after == "" {
-		return "", false, fmt.Errorf("paging.next URI %q has no after cursor", nextURI)
+		return "", false, fmt.Errorf("paging.next URI has no after cursor")
 	}
 	if _, duplicate := seen[after]; duplicate {
-		return "", false, fmt.Errorf("pagination made no progress: repeated after cursor %q", after)
+		return "", false, fmt.Errorf("pagination made no progress: repeated after cursor")
 	}
 	seen[after] = struct{}{}
 	return after, true, nil
@@ -638,7 +655,7 @@ func (c *Connection) doLogin(ctx context.Context) error {
 	req.Header.Set("User-Agent", c.ua)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("login: %w", err)
+		return fmt.Errorf("login: %w", RedactError(err))
 	}
 	b, readErr := readBody(resp)
 	_ = resp.Body.Close()
