@@ -229,3 +229,19 @@ across rollout, requalify If-Match policy writes after a Core upgrade, and
 repeat private-registry Helm image overrides on every upgrade. Release chart
 and image versions are immutable semver; `latest`, `dev`, `main`, and empty
 versions are rejected by the release tooling.
+
+## Release tag protection and supply-chain gates
+
+Release publication is restricted to exact protected semver tag refs
+(`refs/tags/vMAJOR.MINOR.PATCH`) at the commit recorded by the release event;
+`workflow_dispatch` must target that same tag ref. Publishing and keyless
+signing run behind the tag-restricted GitHub `release` environment. COSI, CSI,
+and doctor images are built once into an OCI layout, each `linux/amd64` and
+`linux/arm64` manifest digest is scanned with Trivy and exported as an SPDX
+SBOM before promotion, and the exact scanned index digest is signed before its
+immutable release tag is created. The three images use distinct repositories so
+a prerelease suffix can never collide with another target's tag. The packaged
+Helm chart is produced only after image promotion and embeds the verified COSI
+and CSI digests; mutable development tags such as `latest` or `dev` are not
+valid release inputs. Existing tags that resolve to a different digest are
+rejected rather than overwritten.

@@ -6,6 +6,7 @@ BIN_DIR ?= bin
 CHART_DIR ?= deploy/helm/cosi-driver-qumulo
 CHART_DIST ?= dist
 OCI_REGISTRY ?=
+IMAGE_METADATA_DIR ?= $(BIN_DIR)/image-metadata
 
 .PHONY: all build build-cosi build-csi build-doctor test race vet lint image integration kind-e2e kind-e2e-cluster tidy vulncheck helm-package-oci cve-scan release-verify
 
@@ -44,8 +45,10 @@ vulncheck:
 	govulncheck ./...
 
 image:
-	docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=$(VERSION) -t $(IMAGE):$(TAG) .
-	docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=$(VERSION) -t $(IMAGE):$(TAG)-csi .
+	mkdir -p $(IMAGE_METADATA_DIR)
+	docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=$(VERSION) --metadata-file $(IMAGE_METADATA_DIR)/cosi.json -t $(IMAGE):$(TAG) .
+	docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=$(VERSION) --metadata-file $(IMAGE_METADATA_DIR)/csi.json -t $(IMAGE):$(TAG)-csi .
+	docker buildx build --load --platform linux/amd64 --target doctor --build-arg VERSION=$(VERSION) --metadata-file $(IMAGE_METADATA_DIR)/doctor.json -t $(IMAGE):$(TAG)-doctor .
 
 # Package the Helm chart for an immutable semver release. Mutable labels
 # (latest/dev/main or an empty value) are rejected before linting/packaging.
@@ -76,9 +79,25 @@ helm-package-oci:
 	fi
 
 # Fail the build on fixable or unfixed HIGH/CRITICAL image vulnerabilities.
-cve-scan:
-	trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed=false $(IMAGE):$(TAG)
-	trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed=false $(IMAGE):$(TAG)-csi
+# Builds all three images once and scans the exact manifest digests emitted by
+# buildx metadata (COSI, CSI, and doctor), never a mutable tag.
+cve-scan: image
+	@set -eu; \
+	for spec in "cosi:$(IMAGE)" "csi:$(IMAGE)-csi" "doctor:$(IMAGE)-doctor"; do \
+	  target="$${spec%%:*}"; \
+	  repo="$${spec#*:}"; \
+	  meta="$(IMAGE_METADATA_DIR)/$$target.json"; \
+	  if [ ! -s "$$meta" ]; then \
+	    echo "cve-scan: missing buildx metadata $$meta (run make image)" >&2; \
+	    exit 1; \
+	  fi; \
+	  digest="$$(awk -F'"' '/"containerimage.digest"/ { for (i = 1; i <= NF; i++) if ($$i == "containerimage.digest") { print $$(i + 2); exit } }' "$$meta")"; \
+	  if ! printf '%s\n' "$$digest" | grep -Eq '^sha256:[0-9a-f]{64}$$'; then \
+	    echo "cve-scan: invalid digest '$$digest' in $$meta" >&2; \
+	    exit 1; \
+	  fi; \
+	  trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed=false "$$repo@$$digest"; \
+	done
 
 release-verify:
 	./hack/verify-release-hygiene.sh
