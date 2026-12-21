@@ -32,6 +32,14 @@ const (
 // port, with which credentials and TLS trust. It is the value produced by
 // ParseArrayTarget from one CSI RPC's secrets/parameters.
 type ArrayTarget struct {
+	// ArrayID is the stable operator-assigned identity used in handles and
+	// coordination state. It never changes during credential rotation.
+	ArrayID string
+	// DataServer is the authorized data-plane host for this target, when known.
+	DataServer string
+	// PolicyIfMatchVerified propagates the operator's conditional-write
+	// qualification to remote journal/CAS connections.
+	PolicyIfMatchVerified bool
 	// Endpoint is the normalized https URL of the array host with no port,
 	// userinfo, path, query or fragment (for example
 	// "https://qumulo.example" or "https://[2001:db8::1]"). Bare and
@@ -155,7 +163,7 @@ func (t ArrayTarget) CacheKey() string {
 	} else {
 		port = strings.TrimSpace(port)
 	}
-	return t.normalizedCacheEndpoint() + "\x00" + port + "\x00" + t.CredentialFingerprint()
+	return t.normalizedCacheEndpoint() + "\x00" + port + "\x00" + t.CredentialFingerprint() + "\x00" + strconv.FormatBool(t.PolicyIfMatchVerified)
 }
 
 // DialConfig converts the target to a qumulo.DialConfig. The endpoint
@@ -170,6 +178,7 @@ func (t ArrayTarget) DialConfig() qumulo.DialConfig {
 			InsecureSkipVerify: t.InsecureSkipTLSVerify,
 			CABundlePEM:        t.CABundlePEM(),
 		},
+		PolicyIfMatchVerified: t.PolicyIfMatchVerified,
 	}
 }
 
@@ -382,14 +391,23 @@ func ParseArrayTarget(secrets map[string]string, params map[string]string, defau
 		return ArrayTarget{}, err
 	}
 
-	return ArrayTarget{
+	target := ArrayTarget{
 		Endpoint:              "https://" + arrayURLHost(host),
 		Host:                  host,
 		RESTPort:              restPort,
 		Credentials:           creds,
 		CACert:                append([]byte(nil), bytes.TrimSpace(caBundle)...),
 		InsecureSkipTLSVerify: insecure,
-	}, nil
+		PolicyIfMatchVerified: defaults.PolicyIfMatchVerified,
+	}
+	if defaults.MultiArrayEnabled {
+		array, err := defaults.authorizeArrayTarget(target)
+		if err != nil {
+			return ArrayTarget{}, err
+		}
+		target.ArrayID = array.ArrayID
+	}
+	return target, nil
 }
 
 // rejectRestrictedArrayParameters rejects StorageClass parameters that try to
@@ -563,12 +581,14 @@ func normalizeArrayTarget(target ArrayTarget) (ArrayTarget, error) {
 		return ArrayTarget{}, fmt.Errorf("Qumulo username and password must either both be present or both be absent")
 	}
 	return ArrayTarget{
+		ArrayID: target.ArrayID, DataServer: target.DataServer,
 		Endpoint:              "https://" + arrayURLHost(host),
 		Host:                  host,
 		RESTPort:              port,
 		Credentials:           creds,
 		CACert:                append([]byte(nil), bytes.TrimSpace(target.CACert)...),
 		InsecureSkipTLSVerify: target.InsecureSkipTLSVerify,
+		PolicyIfMatchVerified: target.PolicyIfMatchVerified,
 	}, nil
 }
 
@@ -1079,6 +1099,14 @@ func (r *MultiArrayResolver) ConnectionFor(target ArrayTarget) (*qumulo.Connecti
 	normalized, err := normalizeArrayTarget(target)
 	if err != nil {
 		return nil, err
+	}
+	if r.Defaults.MultiArrayEnabled {
+		array, err := r.Defaults.authorizeArrayTarget(normalized)
+		if err != nil {
+			return nil, err
+		}
+		normalized.ArrayID = array.ArrayID
+		normalized.PolicyIfMatchVerified = r.Defaults.PolicyIfMatchVerified
 	}
 	key := normalized.CacheKey()
 

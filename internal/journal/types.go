@@ -12,12 +12,15 @@ import (
 type OperationKind string
 
 const (
-	OpCreateBucket OperationKind = "create_bucket"
-	OpDeleteBucket OperationKind = "delete_bucket"
-	OpGrantAccess  OperationKind = "grant_access"
-	OpRevokeAccess OperationKind = "revoke_access"
-	OpCreateVolume OperationKind = "create_volume"
-	OpDeleteVolume OperationKind = "delete_volume"
+	OpCreateBucket   OperationKind = "create_bucket"
+	OpDeleteBucket   OperationKind = "delete_bucket"
+	OpGrantAccess    OperationKind = "grant_access"
+	OpRevokeAccess   OperationKind = "revoke_access"
+	OpCreateVolume   OperationKind = "create_volume"
+	OpDeleteVolume   OperationKind = "delete_volume"
+	OpExpandVolume   OperationKind = "expand_volume"
+	OpCreateSnapshot OperationKind = "create_snapshot"
+	OpDeleteSnapshot OperationKind = "delete_snapshot"
 )
 
 // OperationState tracks the write-ahead lifecycle of a recorded intent.

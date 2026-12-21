@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/journal"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
@@ -267,6 +268,12 @@ func findSnapshotByName(ctx context.Context, backend storageBackend, suffix, dir
 }
 
 func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+	return runJournaled(ctx, d, journal.OpCreateSnapshot, req.GetName(), "", req, func(ctx context.Context) (*csi.CreateSnapshotResponse, error) {
+		return d.createSnapshot(ctx, req)
+	})
+}
+
+func (d *Driver) createSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
 	}
@@ -379,6 +386,12 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 // DeleteSnapshot stays available while snapshots are disabled so snapshots
 // taken earlier can still be removed safely.
 func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
+	return runJournaled(ctx, d, journal.OpDeleteSnapshot, req.GetSnapshotId(), "", req, func(ctx context.Context) (*csi.DeleteSnapshotResponse, error) {
+		return d.deleteSnapshot(ctx, req)
+	})
+}
+
+func (d *Driver) deleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
 	}

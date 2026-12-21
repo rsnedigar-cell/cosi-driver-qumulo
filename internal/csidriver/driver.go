@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/journal"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
@@ -33,16 +34,17 @@ type Driver struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedNodeServer
 
-	cfg       Config
-	connector backendConnector
-	mounter   mounter
-	log       *slog.Logger
-	createMu  sync.Mutex
-	creates   map[string]*createNameLock
-	pending   map[string]string
-	targetMu  sync.Mutex
-	targets   map[string]*nodeTargetLock
-	metrics   *csiMetrics
+	cfg        Config
+	connector  backendConnector
+	mounter    mounter
+	log        *slog.Logger
+	createMu   sync.Mutex
+	creates    map[string]*createNameLock
+	pending    map[string]string
+	targetMu   sync.Mutex
+	targets    map[string]*nodeTargetLock
+	metrics    *csiMetrics
+	enterprise *enterpriseRuntime
 
 	handleMu      sync.Mutex
 	handleRecords map[string]recordedVolumeHandle
@@ -94,13 +96,37 @@ type recordedVolumeHandle struct {
 }
 
 func New(cfg Config, log *slog.Logger) *Driver {
+	d, err := NewWithEnterpriseOptions(cfg, log, EnterpriseOptions{})
+	if err != nil {
+		// Keep the historical no-error constructor for cmd and tests. The error
+		// is retained on the driver and returned by ListenAndServe before any
+		// socket is opened; Probe also reports not-ready.
+		if d != nil && d.log != nil {
+			d.log.Error("CSI enterprise initialization failed", "err", err)
+		}
+	}
+	return d
+}
+
+// NewWithEnterpriseOptions constructs a driver with explicitly supplied
+// enterprise dependencies. It is the fallible constructor embedders and cmd
+// wiring can use when they want initialization errors returned directly.
+func NewWithEnterpriseOptions(cfg Config, log *slog.Logger, opts EnterpriseOptions) (*Driver, error) {
 	if log == nil {
 		log = slog.Default()
 	}
 	metrics := newCSIMetrics()
-	connector := newQumuloConnector(cfg, log)
-	connector.metrics = metrics
-	return &Driver{
+	var connector backendConnector
+	if cfg.MultiArrayEnabled {
+		multi := newTrustedArrayConnector(cfg, log)
+		multi.metrics = metrics
+		connector = multi
+	} else {
+		single := newQumuloConnector(cfg, log)
+		single.metrics = metrics
+		connector = single
+	}
+	d := &Driver{
 		cfg:           cfg,
 		connector:     connector,
 		mounter:       newPlatformMounter(),
@@ -122,6 +148,14 @@ func New(cfg Config, log *slog.Logger) *Driver {
 		snapshotDeletePoll: 500 * time.Millisecond,
 		snapshotDeleteWait: 15 * time.Second,
 	}
+	d.enterprise = newEnterpriseRuntime(d, opts)
+	if d.enterprise.journalStore != nil {
+		d.configureJournalReconciler()
+	}
+	if cfg.ShowbackEnabled {
+		d.ShowbackCollector()
+	}
+	return d, d.enterprise.initErr
 }
 
 func (d *Driver) GetPluginInfo(context.Context, *csi.GetPluginInfoRequest) (*csi.GetPluginInfoResponse, error) {
@@ -144,6 +178,9 @@ func (d *Driver) GetPluginCapabilities(context.Context, *csi.GetPluginCapabiliti
 
 func (d *Driver) Probe(context.Context, *csi.ProbeRequest) (*csi.ProbeResponse, error) {
 	ready := strings.TrimSpace(d.cfg.Name) != "" && strings.TrimSpace(d.cfg.Address) != ""
+	if d.enterprise != nil && d.enterprise.initErr != nil {
+		ready = false
+	}
 	if d.controllerEnabled() {
 		ready = ready && len(d.cfg.HandleKey) >= 32 && strings.TrimSpace(d.cfg.Endpoint) != ""
 	}
@@ -154,6 +191,12 @@ func (d *Driver) Probe(context.Context, *csi.ProbeRequest) (*csi.ProbeResponse, 
 }
 
 func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
+	return runJournaled(ctx, d, journal.OpCreateVolume, req.GetName(), "", req, func(ctx context.Context) (*csi.CreateVolumeResponse, error) {
+		return d.createVolume(ctx, req)
+	})
+}
+
+func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest) (response *csi.CreateVolumeResponse, returnErr error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
 	}
@@ -200,6 +243,15 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if req.GetCapacityRange() != nil {
 		opts.CapacityLimit = req.GetCapacityRange().GetLimitBytes()
 	}
+	guardrailAuth, err := d.authorizeVolumeProvision(ctx, req, opts, capacity)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if auditErr := d.finishVolumeGuardrail(guardrailAuth, returnErr); auditErr != nil && returnErr == nil {
+			response, returnErr = nil, toGRPCError(auditErr)
+		}
+	}()
 	if sourceSnap != nil {
 		// A restore of this exact specification failed permanently a moment
 		// ago; answer from memory instead of re-staging and re-copying.
@@ -372,6 +424,8 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		DeleteData:      opts.DeleteData,
 		NFSVersion:      opts.NFSVersion,
 		SMBEncrypted:    opts.SMBRequireEncryption,
+		ArrayID:         opts.ArrayID,
+		TenantID:        opts.TenantID,
 		BoundDirectory:  true,
 	}
 	if sourceSnap != nil {
@@ -411,6 +465,12 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 }
 
 func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+	return runJournaled(ctx, d, journal.OpDeleteVolume, req.GetVolumeId(), "", req, func(ctx context.Context) (*csi.DeleteVolumeResponse, error) {
+		return d.deleteVolume(ctx, req)
+	})
+}
+
+func (d *Driver) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
 	}
@@ -561,6 +621,12 @@ func (d *Driver) ControllerGetCapabilities(context.Context, *csi.ControllerGetCa
 }
 
 func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
+	return runJournaled(ctx, d, journal.OpExpandVolume, req.GetVolumeId(), "", req, func(ctx context.Context) (*csi.ControllerExpandVolumeResponse, error) {
+		return d.controllerExpandVolume(ctx, req)
+	})
+}
+
+func (d *Driver) controllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
 	}

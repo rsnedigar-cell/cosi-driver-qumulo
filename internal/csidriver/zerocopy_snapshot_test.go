@@ -118,9 +118,15 @@ func (f *fakeZeroCopyBackend) EnsureROExport(_ context.Context, exportPath, fsPa
 		}
 	}
 	export.FSPath = fsPath
+	export.Description = zeroCopyExportOwnership
 	export.Restrictions = []qumulo.NFSRestriction{{
-		HostRestrictions: []string{"127.0.0.1/32"},
-		ReadOnly:         !f.exportWritable,
+		HostRestrictions:           []string{"192.0.2.1/32"},
+		RequirePrivilegedPort:      true,
+		ReadOnly:                   !f.exportWritable,
+		RequiredAuthenticationMode: qumulo.NFSAuthKRB5P,
+		UserMapping:                qumulo.NFSMapAll,
+		MapToUser:                  &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: "65534"},
+		MapToGroup:                 &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: "65534"},
 	}}
 	if f.exportMutate != nil {
 		f.exportMutate(&export)
@@ -187,12 +193,19 @@ func (f *fakeZeroCopyBackend) UpdatePinState(_ context.Context, snapshotID strin
 	return cloneZeroCopyPinState(next), nil
 }
 
-func (f *fakeZeroCopyBackend) DeleteROExport(_ context.Context, exportPath string) error {
+func (f *fakeZeroCopyBackend) DeleteROExportIfMatch(_ context.Context, exportPath, exportID, ifMatch string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteExportCalls++
 	if f.deleteExportErr != nil {
 		return f.deleteExportErr
+	}
+	export, ok := f.exports[exportPath]
+	if !ok {
+		return nil
+	}
+	if export.ID != exportID || (ifMatch != "" && export.ETag != ifMatch) {
+		return fmt.Errorf("%w: export identity changed before deletion", errVolumeIdentityChanged)
 	}
 	delete(f.exports, exportPath)
 	return nil
@@ -1150,12 +1163,12 @@ func TestZeroCopyProvisionRollbackPreservesOtherAttemptResources(t *testing.T) {
 		backend.seedPin("1", oldPin)
 		backend.mu.Lock()
 		backend.exports["/exports/zc-1"] = qumulo.NFSExport{
-			ID:         "export-old",
-			ExportPath: "/exports/zc-1",
-			FSPath:     snapshotPath,
+			ID: "export-old", ExportPath: "/exports/zc-1", FSPath: snapshotPath, Description: zeroCopyExportOwnership,
 			Restrictions: []qumulo.NFSRestriction{{
-				HostRestrictions: []string{"127.0.0.1/32"},
-				ReadOnly:         true,
+				HostRestrictions: []string{"192.0.2.1/32"}, RequirePrivilegedPort: true, ReadOnly: true,
+				RequiredAuthenticationMode: qumulo.NFSAuthKRB5P, UserMapping: qumulo.NFSMapAll,
+				MapToUser:  &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: "65534"},
+				MapToGroup: &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: "65534"},
 			}},
 		}
 		backend.mu.Unlock()

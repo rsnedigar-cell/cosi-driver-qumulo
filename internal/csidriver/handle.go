@@ -1,7 +1,6 @@
 package csidriver
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -30,6 +29,9 @@ const (
 	// the ID, and the MAC is a 128-bit truncated HMAC-SHA256. The worst case
 	// (20-digit IDs) is 101 bytes, inside the CSI 128-byte limit.
 	snapshotHandleV2Prefix = "qs2:"
+	// snapshotHandleV3Prefix carries authenticated array/tenant digests so a
+	// compact ID can be routed back to the exact trusted array in multi-array mode.
+	snapshotHandleV3Prefix = "qs3:"
 	snapshotV2MACBytes     = 16
 	// snapshotNameDigestHex is the length of the hex SHA-256 prefix of the
 	// CSI snapshot name used as the Qumulo name suffix (128 bits).
@@ -107,6 +109,35 @@ func configuredHandleVerifyPubKey(cfg Config) ([]byte, error) {
 	return nil, nil
 }
 
+func configuredHandleVerifyPubKeys(cfg Config) ([][]byte, error) {
+	var ring [][]byte
+	add := func(raw []byte) error {
+		if len(raw) == 0 {
+			return nil
+		}
+		pub, err := parseHandleVerifyPubKey(raw)
+		if err != nil {
+			return err
+		}
+		addUniqueHandleKey(&ring, pub)
+		return nil
+	}
+	if err := add(cfg.HandleVerifyPubKey); err != nil {
+		return nil, err
+	}
+	if len(cfg.HandleVerifyPubKey) == 0 && len(cfg.HandleKey) >= 32 {
+		if err := add(deriveHandleVerifyPublicKey(cfg.HandleKey)); err != nil {
+			return nil, err
+		}
+	}
+	for _, raw := range cfg.HandleVerifyPubKeys {
+		if err := add(raw); err != nil {
+			return nil, err
+		}
+	}
+	return ring, nil
+}
+
 func volumeHandleEd25519Message(keyID string, jsonPayload []byte) []byte {
 	message := make([]byte, 0, len(volumeHandlePrefix)+len(keyID)+1+len(jsonPayload))
 	message = append(message, volumeHandlePrefix...)
@@ -124,6 +155,8 @@ type snapshotHandle struct {
 	// SourceFSPath is only present in legacy qs1 IDs.
 	SourceFSPath string `json:"sourceFSPath"`
 	NameSuffix   string `json:"nameSuffix"`
+	ArrayID      string `json:"arrayID,omitempty"`
+	TenantID     string `json:"tenantID,omitempty"`
 }
 
 // encode returns the compact qs2 snapshot ID.
@@ -133,6 +166,9 @@ func (h snapshotHandle) encode(key []byte, keyIDs ...string) (string, error) {
 	}
 	if err := h.validateCommon(); err != nil {
 		return "", err
+	}
+	if h.ArrayID != "" || h.TenantID != "" {
+		return h.encodeV3(key)
 	}
 	keyID := resolvedHandleKeyID(key, keyIDs)
 	if err := validateHandleKeyID(keyID); err != nil {
@@ -194,6 +230,53 @@ func signSnapshotV2(endpoint, restPort, body string, key []byte) string {
 	_, _ = mac.Write([]byte{0})
 	_, _ = mac.Write([]byte(body))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:snapshotV2MACBytes])
+}
+
+func snapshotArrayDigest(arrayID string) string {
+	sum := sha256.Sum256([]byte("qumulo-csi-array-v1\x00" + arrayID))
+	return hex.EncodeToString(sum[:8])
+}
+
+func snapshotTenantDigest(tenantID string) string {
+	sum := sha256.Sum256([]byte("qumulo-csi-tenant-v1\x00" + tenantID))
+	return hex.EncodeToString(sum[:4])
+}
+
+func signSnapshotV3(h snapshotHandle, body string, key []byte) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(snapshotHandleV3Prefix))
+	_, _ = mac.Write([]byte(h.ArrayID))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(h.TenantID))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(strings.ToLower(endpointHost(h.Endpoint))))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(h.RESTPort))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(body))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:snapshotV2MACBytes])
+}
+
+func (h snapshotHandle) encodeV3(key []byte) (string, error) {
+	if len(key) < 32 {
+		return "", fmt.Errorf("CSI handle signing key must contain at least 32 bytes")
+	}
+	if !trustedArrayIDPattern.MatchString(h.ArrayID) {
+		return "", fmt.Errorf("snapshot array identity is invalid")
+	}
+	if err := validateNamespaceName(h.TenantID); err != nil {
+		return "", fmt.Errorf("snapshot tenant identity is invalid: %w", err)
+	}
+	digest, ok := strings.CutPrefix(h.NameSuffix, qumuloSnapshotPrefix)
+	if !ok || !isLowerHex(digest, snapshotNameDigestHex) {
+		return "", fmt.Errorf("snapshot name suffix cannot be encoded compactly")
+	}
+	body := snapshotArrayDigest(h.ArrayID) + "." + snapshotTenantDigest(h.TenantID) + "." + h.SnapshotID + "." + h.SourceDirectory + "." + digest
+	id := snapshotHandleV3Prefix + body + "." + signSnapshotV3(h, body, key)
+	if len(id) > maxCSIIdentifierBytes {
+		return "", fmt.Errorf("snapshot ID would exceed %d bytes", maxCSIIdentifierBytes)
+	}
+	return id, nil
 }
 
 type handleKeyEntry struct {
@@ -482,6 +565,9 @@ func (h snapshotHandle) validateCommon() error {
 	if err != nil || port == 0 {
 		return fmt.Errorf("snapshot REST port is invalid")
 	}
+	if (h.ArrayID == "") != (h.TenantID == "") {
+		return fmt.Errorf("snapshot array and tenant identity must be present together")
+	}
 	return nil
 }
 
@@ -572,6 +658,8 @@ type volumeHandle struct {
 	DeleteData      bool     `json:"deleteData"`
 	NFSVersion      string   `json:"nfsVersion,omitempty"`
 	SMBEncrypted    bool     `json:"smbEncrypted,omitempty"`
+	ArrayID         string   `json:"arrayID,omitempty"`
+	TenantID        string   `json:"tenantID,omitempty"`
 	BoundDirectory  bool     `json:"-"`
 }
 
@@ -642,11 +730,11 @@ func (h volumeHandle) encode(key []byte, keyIDs ...string) (string, error) {
 
 func decodeVolumeHandle(raw string, cfg Config) (volumeHandle, error) {
 	entries := configuredHandleKeys(cfg)
-	publicKey, pubErr := configuredHandleVerifyPubKey(cfg)
+	publicKeys, pubErr := configuredHandleVerifyPubKeys(cfg)
 	if pubErr != nil {
 		return volumeHandle{}, pubErr
 	}
-	if len(entries) == 0 && len(publicKey) == 0 {
+	if len(entries) == 0 && len(publicKeys) == 0 {
 		if cfg.Mode == "node" && cfg.AllowUnverifiedNodeHandles {
 			return decodeVolumeHandlePublic(raw, cfg)
 		}
@@ -692,28 +780,25 @@ func decodeVolumeHandle(raw string, cfg Config) (volumeHandle, error) {
 		return volumeHandle{}, err
 	}
 	asymmetricVerified := false
-	if len(publicKey) == ed25519.PublicKeySize && len(asymmetricSignature) == ed25519.SignatureSize {
-		asymmetricVerified = ed25519.Verify(ed25519.PublicKey(publicKey), volumeHandleEd25519Message(keyID, jsonPayload), asymmetricSignature)
-	}
-	explicitPubKey := cfg.HandleVerifyPubKeyExplicit
-	if !explicitPubKey && len(cfg.HandleVerifyPubKey) > 0 && !cfg.handleVerifyPubKeyDerived {
-		derived := deriveHandleVerifyPublicKey(cfg.HandleKey)
-		if len(derived) == 0 || !bytes.Equal(derived, cfg.HandleVerifyPubKey) {
-			explicitPubKey = true
+	if len(asymmetricSignature) == ed25519.SignatureSize {
+		for _, publicKey := range publicKeys {
+			if len(publicKey) == ed25519.PublicKeySize && ed25519.Verify(ed25519.PublicKey(publicKey), volumeHandleEd25519Message(keyID, jsonPayload), asymmetricSignature) {
+				asymmetricVerified = true
+				break
+			}
 		}
 	}
-	if !hmacVerified {
-		if !asymmetricVerified {
+	if len(entries) > 0 {
+		// Shared HMAC material makes the outer MAC mandatory. An explicit or
+		// overlapping Ed25519 key must never rescue a bad/unknown outer MAC.
+		if !hmacVerified {
 			return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
 		}
-		// An auto-derived public key is only a convenience mirror of the
-		// configured HMAC key. If that HMAC key did not verify the handle,
-		// a valid Ed25519 payload signature must not mask a corrupted HMAC
-		// field or key-ID rotation mismatch.
-		if !explicitPubKey && len(candidates) > 0 {
-			return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
-		}
-		if len(entries) == 0 && !validHandleHMACSignature(signature) {
+	} else {
+		// Public-key-only nodes retain qv1 Ed25519 verification, including a
+		// current+previous/next key ring. The outer field is still required to
+		// have its canonical shape so malformed wire identities fail closed.
+		if !asymmetricVerified || !validHandleHMACSignature(signature) {
 			return volumeHandle{}, fmt.Errorf("volume ID signature is invalid")
 		}
 	}
@@ -827,6 +912,9 @@ func parseVolumeHandleJSON(payload []byte, cfg Config) (volumeHandle, error) {
 			return volumeHandle{}, fmt.Errorf("volume REST port does not match this driver instance")
 		}
 	}
+	if err := cfg.authorizeNodeArray(h); err != nil {
+		return volumeHandle{}, err
+	}
 	return h, nil
 }
 
@@ -879,6 +967,17 @@ func (h volumeHandle) validate() error {
 	} else if strings.Trim(h.ResourceName, "/") != h.ResourceName || strings.Contains(h.ResourceName, "\\") {
 		return fmt.Errorf("SMB share name is unsafe")
 	}
+	if (h.ArrayID == "") != (h.TenantID == "") {
+		return fmt.Errorf("volume array and tenant identity must be present together")
+	}
+	if h.ArrayID != "" {
+		if !trustedArrayIDPattern.MatchString(h.ArrayID) {
+			return fmt.Errorf("volume array identity is invalid")
+		}
+		if err := validateNamespaceName(h.TenantID); err != nil {
+			return fmt.Errorf("volume tenant identity is invalid: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -892,7 +991,8 @@ func decodeNodeVolumeHandle(volumeID string, volumeContext map[string]string, cf
 	if err == nil {
 		return h, nil
 	}
-	if cfg.Mode != "node" || !cfg.AllowUnverifiedNodeHandles || len(cfg.HandleKey) > 0 || len(cfg.HandleVerifyPubKey) > 0 {
+	if cfg.Mode != "node" || cfg.MultiArrayEnabled || !cfg.AllowUnverifiedNodeHandles || len(configuredHandleKeys(cfg)) > 0 ||
+		len(cfg.HandleVerifyPubKey) > 0 || len(cfg.HandleVerifyPubKeys) > 0 {
 		return volumeHandle{}, err
 	}
 	if strings.HasPrefix(volumeID, volumeHandlePrefix) {

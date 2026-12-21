@@ -198,7 +198,18 @@ func runBoundedProbe[T any](executor *ProbeExecutor, ctx context.Context, timeou
 	case res := <-ch:
 		return res.value, res.err
 	case <-pctx.Done():
-		return zero, pctx.Err()
+		// Give cooperative probes one short, bounded chance to publish their
+		// cancellation result. This closes the deadline-versus-result race
+		// without weakening the hard bound for an actually stuck NFS syscall:
+		// the key and concurrency slot remain charged until fn really returns.
+		grace := time.NewTimer(50 * time.Millisecond)
+		defer grace.Stop()
+		select {
+		case res := <-ch:
+			return res.value, res.err
+		case <-grace.C:
+			return zero, pctx.Err()
+		}
 	}
 }
 
