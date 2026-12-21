@@ -13,7 +13,9 @@
     "qumulo",
     "serviceAccount",
     "rbac",
-    "csi"
+    "csi",
+    "telemetry",
+    "openshift"
   ],
   "properties": {
     "podSecurity": {
@@ -161,12 +163,12 @@
             "interval": {
               "type": "string",
               "minLength": 1,
-              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*$"
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
             },
             "scrapeTimeout": {
               "type": "string",
               "minLength": 1,
-              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*$"
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
             },
             "additionalLabels": {
               "type": "object",
@@ -252,7 +254,9 @@
         "allowUnconditionalPolicyWrites",
         "allowTokenPasswordOverlap",
         "credentialsSecretName",
-        "credentialsSecretNamespace"
+        "credentialsSecretNamespace",
+        "secretNamespaces",
+        "rest"
       ],
       "properties": {
         "endpoint": {
@@ -303,6 +307,67 @@
         },
         "credentialsSecretNamespace": {
           "type": "string"
+        },
+        "secretNamespaces": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s,]+$"
+          }
+        },
+        "rest": {
+          "type": "object",
+          "required": [
+            "cache",
+            "breaker",
+            "admission"
+          ],
+          "properties": {
+            "cache": {
+              "type": "object",
+              "required": [
+                "enabled",
+                "ttl"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "ttl": {
+                  "type": "string",
+                  "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
+                }
+              },
+              "additionalProperties": false
+            },
+            "breaker": {
+              "type": "object",
+              "required": [
+                "enabled"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            },
+            "admission": {
+              "type": "object",
+              "required": [
+                "enabled"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -366,7 +431,15 @@
         "previousHandleKeySecret",
         "previousHandleKeyId",
         "handleVerifyPubKeySecret",
-        "openshift"
+        "openshift",
+        "storageCapacity",
+        "allowUnverifiedNodeHandles",
+        "debugReflection",
+        "nextHandleKeySecret",
+        "nextHandleKeyId",
+        "enterprise",
+        "floatingIPs",
+        "tracing"
       ],
       "properties": {
         "openshift": {
@@ -444,7 +517,7 @@
             },
             "restoreTimeout": {
               "type": "string",
-              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*$"
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
             }
           }
         },
@@ -497,7 +570,8 @@
             "resizerImage",
             "livenessImage",
             "resources",
-            "sidecarResources"
+            "sidecarResources",
+            "persistence"
           ],
           "properties": {
             "replicaCount": {
@@ -506,11 +580,11 @@
             },
             "provisionerTimeout": {
               "type": "string",
-              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*$"
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
             },
             "snapshotterTimeout": {
               "type": "string",
-              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|\u03bcs|ms|s|m|h))*$"
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
             },
             "provisionerImage": {
               "type": "string",
@@ -534,6 +608,52 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 65535
+            },
+            "persistence": {
+              "type": "object",
+              "required": [
+                "enabled",
+                "existingClaim",
+                "storageClassName",
+                "size",
+                "accessModes",
+                "annotations"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "existingClaim": {
+                  "type": "string"
+                },
+                "storageClassName": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "accessModes": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "enum": [
+                      "ReadWriteOnce",
+                      "ReadOnlyMany",
+                      "ReadWriteMany",
+                      "ReadWriteOncePod"
+                    ]
+                  }
+                },
+                "annotations": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false
@@ -549,7 +669,8 @@
             "sidecarResources",
             "nodeSelector",
             "tolerations",
-            "metricsPort"
+            "metricsPort",
+            "seLinuxOptions"
           ],
           "properties": {
             "registrarImage": {
@@ -588,6 +709,24 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 65535
+            },
+            "seLinuxOptions": {
+              "type": "object",
+              "properties": {
+                "user": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                },
+                "level": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false
@@ -791,6 +930,103 @@
         },
         "handleVerifyPubKeySecret": {
           "type": "string"
+        },
+        "storageCapacity": {
+          "type": "boolean"
+        },
+        "allowUnverifiedNodeHandles": {
+          "type": "boolean"
+        },
+        "debugReflection": {
+          "type": "boolean"
+        },
+        "nextHandleKeySecret": {
+          "type": "string"
+        },
+        "nextHandleKeyId": {
+          "type": "string"
+        },
+        "enterprise": {
+          "type": "object",
+          "required": [
+            "journal",
+            "dataset",
+            "multiArray"
+          ],
+          "properties": {
+            "journal": {
+              "type": "object",
+              "required": [
+                "enabled",
+                "remoteDir"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "remoteDir": {
+                  "type": "string",
+                  "pattern": "^$|^/[^\\x00-\\x1F]*$"
+                }
+              },
+              "additionalProperties": false
+            },
+            "dataset": {
+              "type": "object",
+              "required": [
+                "enabled"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            },
+            "multiArray": {
+              "type": "object",
+              "required": [
+                "enabled"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "floatingIPs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "^[^\\s,;/]+$"
+          }
+        },
+        "tracing": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "exporter"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "exporter": {
+              "enum": [
+                "none",
+                "memory",
+                "otlp"
+              ]
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -798,12 +1034,159 @@
     "cosi": {
       "type": "object",
       "required": [
-        "enabled"
+        "enabled",
+        "requireGrantKey",
+        "grpcReflection",
+        "legacyBucketBindings",
+        "grantRotation",
+        "grantSecretStore",
+        "guardrails",
+        "audit",
+        "tracing",
+        "persistence"
       ],
       "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "requireGrantKey": {
+          "type": "boolean"
+        },
+        "grpcReflection": {
+          "type": "boolean"
+        },
+        "legacyBucketBindings": {
+          "type": "string"
+        },
+        "grantRotation": {
+          "type": "object",
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "grantSecretStore": {
+          "type": "object",
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "guardrails": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "profile"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "profile": {
+              "enum": [
+                "standard",
+                "restricted",
+                "hipaa",
+                "sec-17a-4",
+                "worm"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "audit": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "signingKeySecret"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "signingKeySecret": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "tracing": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "exporter"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "exporter": {
+              "enum": [
+                "none",
+                "memory",
+                "otlp"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "persistence": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "existingClaim",
+            "storageClassName",
+            "size",
+            "accessModes",
+            "annotations"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "existingClaim": {
+              "type": "string"
+            },
+            "storageClassName": {
+              "type": "string"
+            },
+            "size": {
+              "type": "string",
+              "minLength": 1
+            },
+            "accessModes": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "ReadWriteOnce",
+                  "ReadOnlyMany",
+                  "ReadWriteMany",
+                  "ReadWriteOncePod"
+                ]
+              }
+            },
+            "annotations": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
         }
       }
     },
@@ -848,6 +1231,51 @@
         },
         "namespace": {
           "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "telemetry": {
+      "type": "object",
+      "required": [
+        "otlpEndpoint",
+        "otlpTracesEndpoint",
+        "otlpHeaders",
+        "otlpTimeout",
+        "serviceName"
+      ],
+      "properties": {
+        "otlpEndpoint": {
+          "type": "string"
+        },
+        "otlpTracesEndpoint": {
+          "type": "string"
+        },
+        "otlpHeaders": {
+          "type": "string"
+        },
+        "otlpTimeout": {
+          "type": "string",
+          "pattern": "^$|^[1-9][0-9]*$"
+        },
+        "serviceName": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "openshift": {
+      "type": "object",
+      "required": [
+        "autoDetect",
+        "force"
+      ],
+      "properties": {
+        "autoDetect": {
+          "type": "boolean"
+        },
+        "force": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

@@ -147,6 +147,35 @@ jobs:
             exit 1
           fi
           echo "Release version ${version} is aligned across Chart.yaml, values.yaml, Kustomize (${version}-csi), Makefile, and both driver version variables"
+      - name: Verify doctor source version alignment
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          doctor_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-doctor/main.go)
+          if [[ "${doctor_source_version}" != "${VERSION}" ]]; then
+            echo "::error::version alignment: cmd/qumulo-doctor/main.go version is '${doctor_source_version}', want '${VERSION}'" >&2
+            exit 1
+          fi
+          echo "cmd/qumulo-doctor/main.go source version is aligned with release ${VERSION}"
+      - name: Verify built binary version output
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          trap 'rm -rf "${out}"' EXIT
+          for target in qumulo-cosi-driver qumulo-csi-driver qumulo-doctor; do
+            go build -ldflags "-X main.version=${VERSION}" -o "${out}/${target}" "./cmd/${target}"
+            actual="$("${out}/${target}" --version)"
+            if [[ "${actual}" != "${VERSION}" ]]; then
+              echo "::error::${target} --version reported '${actual}', want '${VERSION}'" >&2
+              exit 1
+            fi
+            echo "${target} --version verified as ${actual}"
+          done
       - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
           version: ${{ env.TRIVY_VERSION }}
@@ -421,7 +450,8 @@ jobs:
             dist/${{ matrix.target }}-amd64.spdx.json
             dist/${{ matrix.target }}-arm64.spdx.json
           if-no-files-found: error
-          retention-days: 30
+          # Retain every per-platform SPDX SBOM with its scanned image bundle.
+          retention-days: 90
 
   promote-image:
     needs: [validate-tag, test, build-and-scan]
@@ -786,3 +816,36 @@ jobs:
             exit 1
           fi
           echo "Published chart ${final_repo}:${version}@${digest}"
+
+  release-assets:
+    needs: [validate-tag, build-and-scan, promote-image, helm-oci]
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Release assets are published only after image promotion, scanning, and
+    # chart publication have succeeded behind the protected release environment.
+    environment:
+      name: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: image-bundle-*
+          path: incoming
+          merge-multiple: true
+      - name: Attach every per-platform SPDX SBOM to the immutable release tag
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v2.3.2
+        with:
+          tag_name: ${{ needs.validate-tag.outputs.tag }}
+          target_commitish: ${{ needs.validate-tag.outputs.commit }}
+          name: ${{ needs.validate-tag.outputs.tag }}
+          prerelease: ${{ contains(needs.validate-tag.outputs.version, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            incoming/cosi-amd64.spdx.json
+            incoming/cosi-arm64.spdx.json
+            incoming/csi-amd64.spdx.json
+            incoming/csi-arm64.spdx.json
+            incoming/doctor-amd64.spdx.json
+            incoming/doctor-arm64.spdx.json

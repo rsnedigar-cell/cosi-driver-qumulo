@@ -1,0 +1,22 @@
+{{- if and .Values.csi.enabled .Values.csi.controller.persistence.enabled (not .Values.csi.controller.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "cosi-driver-qumulo.csiStateClaimName" . }}
+  labels:
+    {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
+    app.kubernetes.io/component: csi-controller
+  {{- with .Values.csi.controller.persistence.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml .Values.csi.controller.persistence.accessModes | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ .Values.csi.controller.persistence.size }}
+  {{- with .Values.csi.controller.persistence.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+{{- end }}

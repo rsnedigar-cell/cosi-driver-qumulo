@@ -100,6 +100,29 @@ spec:
                   fieldPath: spec.nodeName
             - name: QUMULO_CSI_DRIVER_NAME
               value: {{ .Values.csi.driverName | quote }}
+            {{- if .Values.csi.enterprise.multiArray.enabled }}
+            - name: QUMULO_CSI_ENABLE_MULTI_ARRAY
+              value: "true"
+            {{- end }}
+            {{- with .Values.csi.floatingIPs }}
+            - name: QUMULO_CSI_FLOATING_IPS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if .Values.csi.allowUnverifiedNodeHandles }}
+            - name: QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.debugReflection }}
+            - name: QUMULO_CSI_DEBUG_REFLECTION
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.tracing.enabled }}
+            - name: QUMULO_CSI_ENABLE_TRACING
+              value: "true"
+            - name: QUMULO_CSI_TRACE_EXPORTER
+              value: {{ .Values.csi.tracing.exporter | quote }}
+            {{- include "cosi-driver-qumulo.telemetryEnv" . | nindent 12 }}
+            {{- end }}
             - name: QUMULO_CSI_STATE_DIR
               value: /var/lib/qumulo-csi
             - name: QUMULO_CA_FILE
@@ -146,6 +169,10 @@ spec:
             allowPrivilegeEscalation: true
             runAsUser: 0
             runAsGroup: 0
+            {{- with .Values.csi.node.seLinuxOptions }}
+            seLinuxOptions:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi

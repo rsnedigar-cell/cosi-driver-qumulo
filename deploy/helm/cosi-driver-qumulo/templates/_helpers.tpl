@@ -122,12 +122,70 @@ does not apply to digest references). */ -}}
 {{- end -}}
 {{- end -}}
 
-{{- /* OpenShift restricted-v2 compatibility: when podSecurity.omitFixedIDs
-or the CSI-scoped alias csi.openshift.omitFixedIDs is true, omit the
-hard-pinned UID/GID/fsGroup 65532 from COSI and CSI controller pods so SCC
-admission can inject the namespace-assigned identity. */ -}}
+{{- /* OpenShift restricted-v2 compatibility: API discovery is sufficient to
+select namespace-assigned IDs and does not require permission to read SCCs.
+The explicit force switch supports disconnected/offline renders. */ -}}
+{{- define "cosi-driver-qumulo.openShift" -}}
+{{- if or .Values.openshift.force (and .Values.openshift.autoDetect (.Capabilities.APIVersions.Has "security.openshift.io/v1")) -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- /* Omit the hard-pinned UID/GID/fsGroup 65532 from COSI and CSI controller
+pods on OpenShift (or when explicitly requested) so SCC admission can inject
+the namespace-assigned identity. */ -}}
 {{- define "cosi-driver-qumulo.omitFixedIDs" -}}
-{{- if or .Values.podSecurity.omitFixedIDs .Values.podSecurity.omitRunAs .Values.csi.openshift.omitFixedIDs -}}true{{- else -}}false{{- end -}}
+{{- if or .Values.podSecurity.omitFixedIDs .Values.podSecurity.omitRunAs .Values.csi.openshift.omitFixedIDs (eq (include "cosi-driver-qumulo.openShift" .) "true") -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "cosi-driver-qumulo.cosiStateClaimName" -}}
+{{- $prefix := include "cosi-driver-qumulo.fullname" . | trunc 49 | trimSuffix "-" -}}
+{{- printf "%s-cosi-state" $prefix -}}
+{{- end -}}
+
+{{- define "cosi-driver-qumulo.csiStateClaimName" -}}
+{{- $prefix := include "cosi-driver-qumulo.fullname" . | trunc 48 | trimSuffix "-" -}}
+{{- printf "%s-csi-state" $prefix -}}
+{{- end -}}
+
+{{- /* Rendered only when a component tracing opt-in is enabled. */ -}}
+{{- define "cosi-driver-qumulo.telemetryEnv" -}}
+{{- with .Values.telemetry.otlpEndpoint }}
+- name: OTEL_EXPORTER_OTLP_ENDPOINT
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.telemetry.otlpTracesEndpoint }}
+- name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.telemetry.otlpHeaders }}
+- name: OTEL_EXPORTER_OTLP_HEADERS
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.telemetry.otlpTimeout }}
+- name: OTEL_EXPORTER_OTLP_TIMEOUT
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.telemetry.serviceName }}
+- name: OTEL_SERVICE_NAME
+  value: {{ . | quote }}
+{{- end }}
+{{- end -}}
+
+{{- /* REST resilience is shared by both controller connection paths. */ -}}
+{{- define "cosi-driver-qumulo.restResilienceEnv" -}}
+{{- if .Values.qumulo.rest.cache.enabled }}
+- name: QUMULO_REST_ENABLE_CACHE
+  value: "true"
+- name: QUMULO_REST_CACHE_TTL
+  value: {{ .Values.qumulo.rest.cache.ttl | quote }}
+{{- end }}
+{{- if .Values.qumulo.rest.breaker.enabled }}
+- name: QUMULO_REST_ENABLE_BREAKER
+  value: "true"
+{{- end }}
+{{- if .Values.qumulo.rest.admission.enabled }}
+- name: QUMULO_REST_ENABLE_ADMISSION
+  value: "true"
+{{- end }}
 {{- end -}}
 
 {{- /* v0.2.2 objectstorage-sidecar elects a Lease named

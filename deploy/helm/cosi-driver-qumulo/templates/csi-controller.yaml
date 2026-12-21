@@ -2,6 +2,28 @@
 {{- fail "csi.snapshots.enabled=true requires csi.enabled=true: snapshots render the CSI controller, snapshotter sidecar and volumesnapshots RBAC, none of which exist while CSI is disabled; set csi.enabled=true (with qumulo.endpoint and csi.allowedNetworks) or set csi.snapshots.enabled=false" }}
 {{- end }}
 {{- if .Values.csi.enabled }}
+{{- $localCSIState := and (or .Values.csi.enterprise.journal.enabled .Values.csi.enterprise.dataset.enabled) (not (and .Values.csi.enterprise.journal.remoteDir (not .Values.csi.enterprise.dataset.enabled))) }}
+{{- if and $localCSIState (not .Values.csi.controller.persistence.enabled) }}
+{{- fail "local CSI journal/dataset state requires durable state: set csi.controller.persistence.enabled=true and csi.controller.replicaCount=1, or use a remote-journal-only configuration; emptyDir is not permitted" }}
+{{- end }}
+{{- if and .Values.csi.controller.persistence.enabled (ne (.Values.csi.controller.replicaCount | int) 1) }}
+{{- fail "csi.controller.persistence.enabled uses the single-writer PVC/Recreate design and requires csi.controller.replicaCount=1; for HA use remote journal without local dataset/persistence" }}
+{{- end }}
+{{- if and .Values.csi.enterprise.dataset.enabled (ne (.Values.csi.controller.replicaCount | int) 1) }}
+{{- fail "csi.enterprise.dataset.enabled has a local durable writer and requires csi.controller.replicaCount=1" }}
+{{- end }}
+{{- if and .Values.csi.enterprise.journal.remoteDir (not .Values.csi.enterprise.journal.enabled) }}
+{{- fail "csi.enterprise.journal.remoteDir requires csi.enterprise.journal.enabled=true" }}
+{{- end }}
+{{- if and .Values.csi.enterprise.journal.remoteDir (not .Values.qumulo.policyIfMatchVerified) }}
+{{- fail "array-backed remote journal conditional writes require qumulo.policyIfMatchVerified=true after qualifying stale If-Match rejection on the target Core build" }}
+{{- end }}
+{{- if and .Values.csi.enterprise.multiArray.enabled .Values.csi.allowUnverifiedNodeHandles }}
+{{- fail "csi.enterprise.multiArray.enabled cannot be combined with csi.allowUnverifiedNodeHandles: multi-array nodes require verified handles and trusted array/tenant policy" }}
+{{- end }}
+{{- if and .Values.csi.tracing.enabled (eq .Values.csi.tracing.exporter "otlp") (not (or .Values.telemetry.otlpEndpoint .Values.telemetry.otlpTracesEndpoint)) }}
+{{- fail "csi.tracing.exporter=otlp requires telemetry.otlpEndpoint or telemetry.otlpTracesEndpoint" }}
+{{- end }}
 {{- if .Values.csi.caFile }}
 {{- if not (or .Values.csi.caConfigMapName .Values.csi.caSecretName) }}
 {{- fail "csi.caFile requires csi.caConfigMapName or csi.caSecretName; CSI pods never mount the controller admin credentials Secret as a CA source" }}
@@ -13,6 +35,9 @@
 {{- if and .Values.csi.previousHandleKeyId (not .Values.csi.previousHandleKeySecret) }}
 {{- fail "csi.previousHandleKeyId requires csi.previousHandleKeySecret" }}
 {{- end }}
+{{- if and .Values.csi.nextHandleKeyId (not .Values.csi.nextHandleKeySecret) }}
+{{- fail "csi.nextHandleKeyId requires csi.nextHandleKeySecret" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -23,10 +48,14 @@ metadata:
 spec:
   replicas: {{ .Values.csi.controller.replicaCount }}
   strategy:
+    {{- if .Values.csi.controller.persistence.enabled }}
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+    {{- end }}
   selector:
     matchLabels:
       {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 6 }}
@@ -73,6 +102,7 @@ spec:
             - --leader-election-namespace=$(POD_NAMESPACE)
             - --extra-create-metadata=true
             - --feature-gates=VolumeAttributesClass=false
+            - {{ printf "--enable-capacity=%t" .Values.csi.storageCapacity }}
             - {{ printf "--timeout=%s" .Values.csi.controller.provisionerTimeout }}
             - --worker-threads=10
           env:
@@ -207,6 +237,32 @@ spec:
           env:
             - name: QUMULO_CSI_DRIVER_NAME
               value: {{ .Values.csi.driverName | quote }}
+            - name: QUMULO_CSI_STATE_DIR
+              value: /var/lib/qumulo-csi
+            {{- if .Values.qumulo.policyIfMatchVerified }}
+            - name: QUMULO_POLICY_IF_MATCH_VERIFIED
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.debugReflection }}
+            - name: QUMULO_CSI_DEBUG_REFLECTION
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.enterprise.journal.enabled }}
+            - name: QUMULO_CSI_ENABLE_JOURNAL
+              value: "true"
+            {{- with .Values.csi.enterprise.journal.remoteDir }}
+            - name: QUMULO_CSI_JOURNAL_REMOTE_DIR
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.csi.enterprise.dataset.enabled }}
+            - name: QUMULO_CSI_ENABLE_DATASET
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.enterprise.multiArray.enabled }}
+            - name: QUMULO_CSI_ENABLE_MULTI_ARRAY
+              value: "true"
+            {{- end }}
             - name: QUMULO_CA_FILE
               value: {{ .Values.csi.caFile | quote }}
             - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
@@ -225,6 +281,22 @@ spec:
               value: {{ .Values.csi.previousHandleKeyId | quote }}
             {{- end }}
             {{- end }}
+            {{- if .Values.csi.nextHandleKeySecret }}
+            - name: QUMULO_CSI_HANDLE_NEXT_KEY_FILE
+              value: /etc/qumulo/handle-key-next/key
+            {{- if .Values.csi.nextHandleKeyId }}
+            - name: QUMULO_CSI_HANDLE_NEXT_KEY_ID
+              value: {{ .Values.csi.nextHandleKeyId | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.csi.tracing.enabled }}
+            - name: QUMULO_CSI_ENABLE_TRACING
+              value: "true"
+            - name: QUMULO_CSI_TRACE_EXPORTER
+              value: {{ .Values.csi.tracing.exporter | quote }}
+            {{- include "cosi-driver-qumulo.telemetryEnv" . | nindent 12 }}
+            {{- end }}
+            {{- include "cosi-driver-qumulo.restResilienceEnv" . | nindent 12 }}
             # Gate driver snapshot capability to match the sidecar:
             # rendered always ("false" by default) so disabling the
             # snapshotter also stops advertising/creating snapshots.
@@ -283,6 +355,13 @@ spec:
             - name: handle-key
               mountPath: /etc/qumulo/handle-key
               readOnly: true
+            - name: state
+              mountPath: /var/lib/qumulo-csi
+            {{- if .Values.csi.nextHandleKeySecret }}
+            - name: next-handle-key
+              mountPath: /etc/qumulo/handle-key-next
+              readOnly: true
+            {{- end }}
             {{- if .Values.csi.previousHandleKeySecret }}
             - name: previous-handle-key
               mountPath: /etc/qumulo/handle-key-previous
@@ -305,6 +384,21 @@ spec:
           secret:
             secretName: {{ .Values.csi.handleKeySecret }}
             defaultMode: 0440
+        - name: state
+          {{- if .Values.csi.controller.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (include "cosi-driver-qumulo.csiStateClaimName" .) .Values.csi.controller.persistence.existingClaim }}
+          {{- else }}
+          # Scratch only: local journal/dataset state cannot reach this branch.
+          emptyDir:
+            sizeLimit: 64Mi
+          {{- end }}
+        {{- if .Values.csi.nextHandleKeySecret }}
+        - name: next-handle-key
+          secret:
+            secretName: {{ .Values.csi.nextHandleKeySecret }}
+            defaultMode: 0440
+        {{- end }}
         {{- if .Values.csi.previousHandleKeySecret }}
         - name: previous-handle-key
           secret:

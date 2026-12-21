@@ -3,6 +3,46 @@
 # then omitted entirely.
 cosi:
   enabled: true
+  # Enterprise features are opt-in preview capabilities. Local grant/audit
+  # state requires cosi.persistence below; the chart refuses ephemeral state.
+  requireGrantKey: false
+  grpcReflection: false
+  legacyBucketBindings: ""
+  grantRotation:
+    enabled: false
+  grantSecretStore:
+    enabled: false
+  guardrails:
+    enabled: false
+    profile: standard
+  audit:
+    enabled: false
+    # Existing Secret containing a high-entropy `key` file. Never inline keys
+    # in values. The Secret is mounted only when audit is enabled.
+    signingKeySecret: qumulo-cosi-audit-key
+  tracing:
+    enabled: false
+    # none, otlp, or memory (memory is for local debugging only).
+    exporter: none
+  persistence:
+    # Required by grantRotation, grantSecretStore, and audit. COSI already runs
+    # as one Recreate replica, so a ReadWriteOnce claim is sufficient.
+    enabled: false
+    existingClaim: ""
+    storageClassName: ""
+    size: 1Gi
+    accessModes: [ReadWriteOnce]
+    annotations: {}
+
+# Shared OpenTelemetry settings used only by components whose tracing opt-in
+# is enabled. Endpoint values may be OTLP HTTP(S) URLs. otlpTimeout is in
+# milliseconds, matching OTEL_EXPORTER_OTLP_TIMEOUT in the driver.
+telemetry:
+  otlpEndpoint: ""
+  otlpTracesEndpoint: ""
+  otlpHeaders: ""
+  otlpTimeout: ""
+  serviceName: ""
 
 replicaCount: 1
 
@@ -67,6 +107,13 @@ podSecurity:
   # Compatibility alias for podSecurity.omitFixedIDs.
   omitRunAs: false
 
+# OpenShift runtime detection uses only the API discovery information Helm
+# already has; it does not read SCCs or require cluster-admin. force=true is
+# for offline/template pipelines where discovery is unavailable.
+openshift:
+  autoDetect: true
+  force: false
+
 metrics:
   enabled: true
   port: 8081
@@ -124,6 +171,20 @@ qumulo:
   # drivers reject such a Secret by default; with this on, COSI uses the
   # token (with a warning). Rotate to exactly one method per Secret.
   allowTokenPasswordOverlap: false
+  # Optional additional namespaces for COSI Secret reads. Empty preserves the
+  # release-namespace-only application configuration.
+  secretNamespaces: []
+  # Opt-in REST resilience shared by COSI and CSI controller connections.
+  # Cache TTL is a positive Go duration. Policy/ETag, session, version, and raw
+  # file reads are never cached by the driver.
+  rest:
+    cache:
+      enabled: false
+      ttl: 5s
+    breaker:
+      enabled: false
+    admission:
+      enabled: false
   # Optional driver-level credentials Secret read by EVERY COSI RPC,
   # including IDs-only revoke/delete (QUMULO_CREDENTIALS_SECRET_NAME /
   # _NAMESPACE). Empty uses the mounted existingSecret below. The stock
@@ -162,6 +223,15 @@ csi:
   dataServer: ""
   basePath: /k8s-volumes
   allowedNetworks: []
+  # Advertise topology-aware capacity and let external-provisioner maintain
+  # CSIStorageCapacity objects. Matching RBAC and --enable-capacity are rendered
+  # from this switch. Disable only for older clusters or a custom driver build
+  # without the GET_CAPACITY capability.
+  storageCapacity: true
+  # Legacy migration escape hatch; keep false. It cannot be combined with the
+  # multi-array preview because array/tenant verification must remain mandatory.
+  allowUnverifiedNodeHandles: false
+  debugReflection: false
   # Dedicated CSI credentials Secret. Defaults to qumulo-csi-creds and is
   # deliberately separate from the COSI Secret: rotate atomically with
   # exactly one authentication method per Secret (token OR username/password).
@@ -191,6 +261,28 @@ csi:
   # for dual-key rotation (QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE/_ID).
   previousHandleKeySecret: ""
   previousHandleKeyId: ""
+  # Optional next key used for overlapping controller-side handle rotation.
+  nextHandleKeySecret: ""
+  nextHandleKeyId: ""
+  # Enterprise CSI features are opt-in preview capabilities. Journal and dataset
+  # local state must be durable; see csi.controller.persistence safeguards.
+  enterprise:
+    journal:
+      enabled: false
+      # Array-side directory for shared conditional journal writes. This is the
+      # only journal mode allowed with multiple controller replicas. It requires
+      # qumulo.policyIfMatchVerified=true and no local dataset writer.
+      remoteDir: ""
+    dataset:
+      enabled: false
+    multiArray:
+      enabled: false
+  # Comma-separated in the container from this list of literal IP addresses.
+  # Empty preserves static endpoint/data-server mounts.
+  floatingIPs: []
+  tracing:
+    enabled: false
+    exporter: none
   # Process CA bundle for controller/node TLS. When caFile is set, it must be
   # mounted from a dedicated CA-only ConfigMap or Secret configured below;
   # node pods never mount the controller admin credentials Secret.
@@ -221,6 +313,17 @@ csi:
 
   controller:
     replicaCount: 2
+    # Without enterprise state, /var/lib/qumulo-csi is bounded scratch space.
+    # Local journal/dataset state requires this PVC and replicaCount=1. Setting
+    # persistence.enabled always forces the single-writer Recreate design;
+    # multi-replica HA is supported only for a remote-journal-only configuration.
+    persistence:
+      enabled: false
+      existingClaim: ""
+      storageClassName: ""
+      size: 1Gi
+      accessModes: [ReadWriteOnce]
+      annotations: {}
     # Sidecar pins are digest-pinned and must stay identical in
     # deploy/csi/base/*.yaml. Qualified against the Kubernetes 1.37/1.38 floor;
     # re-verify each pin on upgrade (lag alone is not a vulnerability).
@@ -265,6 +368,9 @@ csi:
     registrarImage: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0@sha256:f9de845b170155199f2a2a3f9531cf13d78e31235e9db6b6582a8b0db0a50dad
     livenessImage: registry.k8s.io/sig-storage/livenessprobe:v2.19.0@sha256:06da0d5b8908072f2e4522692aee8dc119fba7247a9658497e1153992cd777e9
     kubeletPath: /var/lib/kubelet
+    # Optional explicit SELinux context for sites whose OpenShift policy
+    # requires one. Empty lets SCC admission supply the context.
+    seLinuxOptions: {}
     resources:
       requests:
         cpu: 50m
