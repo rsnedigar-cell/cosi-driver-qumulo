@@ -101,13 +101,26 @@ type BackendCapabilities struct {
 }
 
 func defaultBackendCapabilities() BackendCapabilities {
+	// Unknown/unprobed capabilities default closed: compliance features must
+	// be explicitly confirmed by the backend probe.
 	return BackendCapabilities{
-		ObjectLock:          true,
-		Versioning:          true,
-		ComplianceRetention: true,
-		LegalHold:           true,
+		ObjectLock:          false,
+		Versioning:          false,
+		ComplianceRetention: false,
+		LegalHold:           false,
 		FilesystemRetention: false,
 		DatasetBindingLock:  false,
+	}
+}
+
+func intersectBackendCapabilities(probed, requested BackendCapabilities) BackendCapabilities {
+	return BackendCapabilities{
+		ObjectLock:          probed.ObjectLock && requested.ObjectLock,
+		Versioning:          probed.Versioning && requested.Versioning,
+		ComplianceRetention: probed.ComplianceRetention && requested.ComplianceRetention,
+		LegalHold:           probed.LegalHold && requested.LegalHold,
+		FilesystemRetention: probed.FilesystemRetention && requested.FilesystemRetention,
+		DatasetBindingLock:  probed.DatasetBindingLock && requested.DatasetBindingLock,
 	}
 }
 
@@ -1009,7 +1022,7 @@ func validateProvision(profile ComplianceProfile, req ProvisionRequest) []Violat
 	if req.resolvedCapabilities != nil {
 		caps = *req.resolvedCapabilities
 	} else if req.BackendCapabilities != nil {
-		caps = *req.BackendCapabilities
+		caps = intersectBackendCapabilities(caps, *req.BackendCapabilities)
 	}
 	out = append(out, validateObjectLockForRequest(profile, req, caps)...)
 	return out
@@ -1331,7 +1344,8 @@ func (e *GuardrailEngine) EvaluateProvision(ctx context.Context, req ProvisionRe
 	}
 	caps := engineCaps
 	if req.BackendCapabilities != nil {
-		caps = *req.BackendCapabilities
+		// A request may narrow but never widen the probed capabilities.
+		caps = intersectBackendCapabilities(engineCaps, *req.BackendCapabilities)
 	}
 	req.resolvedCapabilities = &caps
 	req.bindingIdentityOK = false
@@ -2132,12 +2146,9 @@ func (e *GuardrailEngine) evaluateTransition(cfg transitionConfig, action, defau
 	}
 	eventID := cfg.operationID
 	if eventID == "" {
-		eventID = cfg.objectVersion
-		if eventID == "" {
-			eventID = newAuditEventID(e.Revision())
-		} else {
-			eventID = action + ":" + eventID
-		}
+		// Every evaluation gets a unique ID so deleting/retrying the same
+		// object version cannot alias or overwrite an earlier audit event.
+		eventID = newAuditEventID(e.Revision())
 	}
 	meta := map[string]string{
 		"phase":           "decision",

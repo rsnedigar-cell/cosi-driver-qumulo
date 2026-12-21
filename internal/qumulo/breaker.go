@@ -125,10 +125,10 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn any) (err error) {
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			b.record(gen, probe, &breakerPanicError{recovered: r})
+			b.record(gen, probe, ctx, &breakerPanicError{recovered: r})
 			panic(r)
 		}
-		b.record(gen, probe, err)
+		b.record(gen, probe, ctx, err)
 	}()
 
 	err = call(ctx)
@@ -143,7 +143,7 @@ func (e *breakerPanicError) Error() string {
 	return fmt.Sprintf("qumulo: breaker function panic: %v", e.recovered)
 }
 
-func (b *CircuitBreaker) record(gen uint64, probe bool, err error) {
+func (b *CircuitBreaker) record(gen uint64, probe bool, ctx context.Context, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if gen != b.gen {
@@ -166,7 +166,7 @@ func (b *CircuitBreaker) record(gen uint64, probe bool, err error) {
 		return
 	}
 
-	if !shouldTripBreaker(err) {
+	if !shouldTripBreaker(ctx, err) {
 		if probe && b.state == BreakerHalfOpen && b.probes > 0 {
 			b.probes--
 		}
@@ -188,16 +188,17 @@ func (b *CircuitBreaker) record(gen uint64, probe bool, err error) {
 }
 
 // shouldTripBreaker classifies whether err indicates an unhealthy backend.
-// Only HTTP 429/5xx API errors, typed network/transport errors, and panicking
-// operations count; local/caller errors (cancellation, deadlines, admission
-// rejection) and client 4xx API errors never trip the breaker.
-func shouldTripBreaker(err error) bool {
+// Only HTTP 429/5xx API errors, typed network/transport errors (including
+// net.Error timeouts), and panicking operations count. Local/caller errors
+// and client 4xx API errors never trip the breaker. Cancellation or deadline
+// errors are ignored only when the caller's own context has ended; a network
+// timeout observed while the caller context is still live is a backend
+// failure even though net/http timeouts match context.DeadlineExceeded.
+func shouldTripBreaker(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, ErrQueueFull) ||
+	if errors.Is(err, ErrQueueFull) ||
 		errors.Is(err, ErrAdmissionTimeout) ||
 		errors.Is(err, ErrCircuitOpen) {
 		return false
@@ -205,6 +206,18 @@ func shouldTripBreaker(err error) bool {
 	var panicErr *breakerPanicError
 	if errors.As(err, &panicErr) {
 		return true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		// The caller canceled or its deadline ended; this outcome says
+		// nothing about backend health.
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
 	}
 	if api, ok := AsAPIError(err); ok {
 		if api == nil {
@@ -219,7 +232,6 @@ func shouldTripBreaker(err error) bool {
 	if errors.As(err, &urlErr) {
 		return true
 	}
-	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return true
 	}

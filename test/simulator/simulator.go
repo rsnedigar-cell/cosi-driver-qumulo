@@ -65,7 +65,11 @@ type RequestRecord struct {
 	StatusCode   int
 	Committed    bool
 	FaultApplied bool
-	Timestamp    time.Time
+	// FaultNotApplied marks a matched FaultAfterCommit rule whose handler did
+	// not commit; the rule did not fire and must not degrade silently.
+	FaultNotApplied bool
+	FaultName       string
+	Timestamp       time.Time
 }
 
 // ArraySimulatorOptions configures a new ArraySimulator.
@@ -95,6 +99,7 @@ type ArraySimulator struct {
 	mux                 *http.ServeMux
 	faults              []*FaultRule
 	trace               []RequestRecord
+	unappliedFaults     uint64
 	fileSeq             uint64
 	exportSeq           int64
 	shareSeq            int64
@@ -483,7 +488,21 @@ func (s *ArraySimulator) ResetTrace() {
 func (s *ArraySimulator) record(rec RequestRecord) {
 	s.mu.Lock()
 	s.trace = append(s.trace, rec)
+	if rec.FaultNotApplied {
+		s.unappliedFaults++
+	}
 	s.mu.Unlock()
+}
+
+// UnappliedFaults returns the number of matched after-commit rules whose
+// handler did not commit and therefore did not apply the fault.
+func (s *ArraySimulator) UnappliedFaults() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unappliedFaults
 }
 
 type simResponseWriter struct {
@@ -599,7 +618,11 @@ func (s *ArraySimulator) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeCaptured(w, status, capture.header, capture.body.Bytes())
-			s.record(RequestRecord{Method: r.Method, Path: r.URL.Path, StatusCode: status, Committed: capture.committed, FaultApplied: false, Timestamp: start})
+			s.record(RequestRecord{
+				Method: r.Method, Path: r.URL.Path, StatusCode: status,
+				Committed: capture.committed, FaultApplied: false,
+				FaultNotApplied: true, FaultName: rule.Name, Timestamp: start,
+			})
 			return
 		case FaultLatency:
 			if rule.Latency > 0 {
@@ -927,6 +950,7 @@ func protocolOperationName(kind, method, rest string) string {
 func (s *ArraySimulator) resetLocked() {
 	s.faults = nil
 	s.trace = nil
+	s.unappliedFaults = 0
 	s.fileSeq = 1
 	s.exportSeq = 0
 	s.shareSeq = 0
@@ -1414,10 +1438,24 @@ func (s *ArraySimulator) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *ArraySimulator) handleVersion(w http.ResponseWriter, _ *http.Request) {
+	if raw, ok := s.profile.Fixture(FixtureVersion); ok {
+		var info qumulo.VersionInfo
+		if err := json.Unmarshal(raw, &info); err == nil && info.RevisionID != "" {
+			writeJSON(w, http.StatusOK, info)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, qumulo.VersionInfo{RevisionID: s.profile.RevisionID})
 }
 
 func (s *ArraySimulator) handleS3Settings(w http.ResponseWriter, _ *http.Request) {
+	if raw, ok := s.profile.Fixture(FixtureS3Settings); ok {
+		var settings qumulo.S3Settings
+		if err := json.Unmarshal(raw, &settings); err == nil {
+			writeJSON(w, http.StatusOK, settings)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, qumulo.S3Settings{Enabled: true, BasePath: "/", HTTPS: true, Port: 9000})
 }
 

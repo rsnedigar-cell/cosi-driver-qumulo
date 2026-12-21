@@ -657,7 +657,7 @@ func verifyDirectoryIdentity(id DRVolumeIdentity, currentClusterID, currentFileI
 	if !strings.HasPrefix(observed, root+"/") {
 		return match, fmt.Errorf("%w: observed directory path is outside the authorized replication root", ErrDRIdentityMismatch)
 	}
-	if !drObservedPathMatchesIdentity(canonical, observed) {
+	if !drObservedPathMatchesIdentity(canonical, root, observed) {
 		return match, fmt.Errorf("%w: observed directory path does not match the volume identity path under the replication root", ErrDRIdentityMismatch)
 	}
 
@@ -729,16 +729,22 @@ func normalizeDRObservedPath(raw string) (string, error) {
 }
 
 // drObservedPathMatchesIdentity reports whether the normalized observed path
-// is the identity's directory: RelativePath itself in per-volume mode, or
-// RelativePath (the shared parent) / RelativePath plus the resource segment
-// in shared-subdir mode.
-func drObservedPathMatchesIdentity(id DRVolumeIdentity, observed string) bool {
-	if observed == id.RelativePath {
+// is the identity's directory under the normalized replication root:
+// root + "/" + RelativePath itself in per-volume mode, or that shared parent
+// plus the resource segment in shared-subdir mode.
+func drObservedPathMatchesIdentity(id DRVolumeIdentity, root, observed string) bool {
+	root = strings.Trim(root, "/")
+	relative := strings.Trim(strings.TrimSpace(id.RelativePath), "/")
+	expected := relative
+	if root != "" {
+		expected = root + "/" + relative
+	}
+	if observed == expected {
 		return true
 	}
 	if id.Mode == DRModeSharedSubdir {
 		segment := drLastPathSegment(strings.Trim(id.ResourceName, "/"))
-		if segment != "" && observed == id.RelativePath+"/"+segment {
+		if segment != "" && observed == expected+"/"+segment {
 			return true
 		}
 	}

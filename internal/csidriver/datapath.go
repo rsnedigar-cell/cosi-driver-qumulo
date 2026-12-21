@@ -2,9 +2,11 @@ package csidriver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -74,6 +77,9 @@ type FloatingIPConfig struct {
 	AllowLoopback    bool
 	AllowUnspecified bool
 	AllowMulticast   bool
+	// SelectionFile optionally persists per-volume selections to shared
+	// storage so controller/node restarts reuse the recorded mount source.
+	SelectionFile string
 }
 
 // Aliases kept for callers that prefer an options-style name.
@@ -98,6 +104,12 @@ func WithAllowUnspecified() FloatingIPSelectorOption {
 // WithAllowMulticast permits multicast addresses.
 func WithAllowMulticast() FloatingIPSelectorOption {
 	return func(c *FloatingIPConfig) { c.AllowMulticast = true }
+}
+
+// WithFloatingIPSelectionFile persists selected addresses to path so a
+// restart keeps using the address an existing volume was mounted from.
+func WithFloatingIPSelectionFile(path string) FloatingIPSelectorOption {
+	return func(c *FloatingIPConfig) { c.SelectionFile = path }
 }
 
 type floatingIPEntry struct {
@@ -129,12 +141,14 @@ type FloatingIPSnapshot struct {
 // FloatingIPSelector selects a deterministic floating IP for a volume or
 // volume+node pair and fails over around unhealthy addresses.
 type FloatingIPSelector struct {
-	mu         sync.RWMutex
-	ips        []floatingIPEntry
-	index      map[string]int
-	allowLoop  bool
-	allowUnsp  bool
-	allowMcast bool
+	mu            sync.RWMutex
+	ips           []floatingIPEntry
+	index         map[string]int
+	allowLoop     bool
+	allowUnsp     bool
+	allowMcast    bool
+	selections    map[string]string
+	selectionFile string
 }
 
 // NewFloatingIPSelector validates and deduplicates the configured floating IP
@@ -149,6 +163,9 @@ func NewFloatingIPSelector(addresses []string, opts ...any) (*FloatingIPSelector
 			cfg.AllowLoopback = cfg.AllowLoopback || o.AllowLoopback
 			cfg.AllowUnspecified = cfg.AllowUnspecified || o.AllowUnspecified
 			cfg.AllowMulticast = cfg.AllowMulticast || o.AllowMulticast
+			if cfg.SelectionFile == "" {
+				cfg.SelectionFile = o.SelectionFile
+			}
 			if len(addresses) == 0 && len(o.Addresses) > 0 {
 				addresses = append([]string(nil), o.Addresses...)
 			}
@@ -157,6 +174,9 @@ func NewFloatingIPSelector(addresses []string, opts ...any) (*FloatingIPSelector
 				cfg.AllowLoopback = cfg.AllowLoopback || o.AllowLoopback
 				cfg.AllowUnspecified = cfg.AllowUnspecified || o.AllowUnspecified
 				cfg.AllowMulticast = cfg.AllowMulticast || o.AllowMulticast
+				if cfg.SelectionFile == "" {
+					cfg.SelectionFile = o.SelectionFile
+				}
 				if len(addresses) == 0 && len(o.Addresses) > 0 {
 					addresses = append([]string(nil), o.Addresses...)
 				}
@@ -177,10 +197,12 @@ func NewFloatingIPSelector(addresses []string, opts ...any) (*FloatingIPSelector
 		return nil, fmt.Errorf("%w: no addresses configured", ErrInvalidFloatingIPConfig)
 	}
 	selector := &FloatingIPSelector{
-		index:      map[string]int{},
-		allowLoop:  cfg.AllowLoopback,
-		allowUnsp:  cfg.AllowUnspecified,
-		allowMcast: cfg.AllowMulticast,
+		index:         map[string]int{},
+		allowLoop:     cfg.AllowLoopback,
+		allowUnsp:     cfg.AllowUnspecified,
+		allowMcast:    cfg.AllowMulticast,
+		selections:    map[string]string{},
+		selectionFile: cfg.SelectionFile,
 	}
 	for _, raw := range addresses {
 		if raw == "" || strings.TrimSpace(raw) != raw {
@@ -213,7 +235,91 @@ func NewFloatingIPSelector(addresses []string, opts ...any) (*FloatingIPSelector
 	if len(selector.ips) == 0 {
 		return nil, ErrInvalidFloatingIPConfig
 	}
+	if selector.selectionFile != "" {
+		if err := selector.loadSelectionsLocked(); err != nil {
+			return nil, err
+		}
+	}
 	return selector, nil
+}
+
+func (s *FloatingIPSelector) selectionKey(volumeID, nodeID string) string {
+	if nodeID == "" {
+		return volumeID
+	}
+	return volumeID + "\x00" + nodeID
+}
+
+func (s *FloatingIPSelector) loadSelectionsLocked() error {
+	raw, err := os.ReadFile(s.selectionFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("load floating IP selections: %w", err)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	var persisted map[string]string
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		return fmt.Errorf("decode floating IP selections: %w", err)
+	}
+	for key, ip := range persisted {
+		canonical, err := canonicalFloatingIP(ip)
+		if err != nil {
+			continue
+		}
+		if _, ok := s.index[canonical]; ok {
+			s.selections[key] = canonical
+		}
+	}
+	return nil
+}
+
+func (s *FloatingIPSelector) persistSelectionsLocked() error {
+	if s.selectionFile == "" {
+		return nil
+	}
+	dir := filepath.Dir(s.selectionFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create floating IP selection directory: %w", err)
+	}
+	raw, err := json.Marshal(s.selections)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".floating-ip-selections-*")
+	if err != nil {
+		return fmt.Errorf("create floating IP selection temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, s.selectionFile); err != nil {
+		return fmt.Errorf("persist floating IP selections: %w", err)
+	}
+	cleanup = false
+	return nil
 }
 
 func canonicalFloatingIP(value any) (string, error) {
@@ -291,14 +397,26 @@ func (s *FloatingIPSelector) Select(volumeID string, args ...any) (string, error
 // the currently healthy addresses: an unaffected placement stays on the same
 // IP when another IP fails, while displaced volumes spread across survivors.
 func (s *FloatingIPSelector) SelectAt(now time.Time, volumeID string, nodeID ...string) (string, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(s.ips) == 0 {
 		return "", ErrNoHealthyFloatingIP
 	}
 	scopeNode := ""
 	if len(nodeID) > 0 {
 		scopeNode = nodeID[0]
+	}
+	key := s.selectionKey(volumeID, scopeNode)
+	if s.selections == nil {
+		s.selections = map[string]string{}
+	}
+	if selected, ok := s.selections[key]; ok {
+		if _, configured := s.index[selected]; configured {
+			// An existing mount keeps its recorded address: health changes
+			// must not silently move an already mounted volume to a new IP.
+			return selected, nil
+		}
+		delete(s.selections, key)
 	}
 	bestIP := ""
 	bestScore := uint64(0)
@@ -317,7 +435,87 @@ func (s *FloatingIPSelector) SelectAt(now time.Time, volumeID string, nodeID ...
 	if !found {
 		return "", ErrNoHealthyFloatingIP
 	}
+	if s.selectionFile != "" {
+		s.selections[key] = bestIP
+		if err := s.persistSelectionsLocked(); err != nil {
+			delete(s.selections, key)
+			return "", err
+		}
+	}
 	return bestIP, nil
+}
+
+// SelectedIP returns the persisted/live selection for a volume, if any.
+func (s *FloatingIPSelector) SelectedIP(volumeID string, nodeID ...string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	scopeNode := ""
+	if len(nodeID) > 0 {
+		scopeNode = nodeID[0]
+	}
+	selected, ok := s.selections[s.selectionKey(volumeID, scopeNode)]
+	if !ok {
+		return "", false
+	}
+	if _, configured := s.index[selected]; !configured {
+		return "", false
+	}
+	return selected, true
+}
+
+// RecordSelection persists the address already used by an existing mount.
+// Any configured pool address is accepted for an existing mount even if it is
+// currently unhealthy or differs from a new rendezvous selection.
+func (s *FloatingIPSelector) RecordSelection(volumeID, nodeID, ip string) error {
+	canonical, err := canonicalFloatingIP(ip)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.index[canonical]; !ok {
+		return fmt.Errorf("%w: %s", ErrFloatingIPNotFound, canonical)
+	}
+	if s.selections == nil {
+		s.selections = map[string]string{}
+	}
+	key := s.selectionKey(volumeID, nodeID)
+	previous, had := s.selections[key]
+	s.selections[key] = canonical
+	if err := s.persistSelectionsLocked(); err != nil {
+		if had {
+			s.selections[key] = previous
+		} else {
+			delete(s.selections, key)
+		}
+		return err
+	}
+	return nil
+}
+
+// AcceptsExistingMountSource validates that source (an NFS mount source such
+// as "addr:/export" or a bare address) uses any configured floating IP. It is
+// intentionally broader than the current rendezvous selection so an existing
+// mount remains valid after health or selection changes.
+func (s *FloatingIPSelector) AcceptsExistingMountSource(source string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	host := strings.TrimSpace(source)
+	if strings.HasPrefix(host, "[") {
+		if end := strings.Index(host, "]"); end > 1 {
+			host = host[1:end]
+		}
+	} else if strings.Count(host, ":") == 1 {
+		host = host[:strings.Index(host, ":")]
+	} else if idx := strings.Index(host, ":/"); idx >= 0 {
+		host = host[:idx]
+	}
+	canonical, err := canonicalFloatingIP(host)
+	if err != nil {
+		return false
+	}
+	_, ok := s.index[canonical]
+	return ok
 }
 
 // MarkUnhealthy puts ip in cooldown until now+cooldown. When the cooldown
@@ -458,9 +656,16 @@ type NFSMountOptionsConfig struct {
 type NFSMountOptionsRequest = NFSMountOptionsConfig
 type NFSMountOptionsParams = NFSMountOptionsConfig
 
+const (
+	// nfsRetransmitSetting is shared by every profile so the options the
+	// driver mounts with always satisfy validateExistingMount's verifier
+	// (timeo=600, retrans=2) in mount.go.
+	nfsRetransmitSetting = "2"
+)
+
 var workloadProfiles = map[WorkloadProfile][]string{
 	WorkloadProfileDefault: {
-		"nconnect=4", "hard", "timeo=600", "retrans=3", "noatime", "nodev", "nosuid",
+		"nconnect=4", "hard", "timeo=600", "retrans=" + nfsRetransmitSetting, "noatime", "nodev", "nosuid",
 	},
 	WorkloadProfileTrainingRead: {
 		"nconnect=8", "rsize=1048576", "wsize=1048576", "ac", "actimeo=60",
@@ -468,7 +673,7 @@ var workloadProfiles = map[WorkloadProfile][]string{
 	},
 	WorkloadProfileCheckpointWrite: {
 		"nconnect=8", "rsize=1048576", "wsize=1048576", "noatime", "hard",
-		"timeo=600", "retrans=3", "nodev", "nosuid",
+		"timeo=600", "retrans=" + nfsRetransmitSetting, "nodev", "nosuid",
 	},
 	WorkloadProfileSmallFile: {
 		"nconnect=4", "lookupcache=all", "ac", "actimeo=30", "noatime",
@@ -1390,7 +1595,32 @@ func (m *StageMountManager) BindPublish(volumeID, stagingPath, targetPath string
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state := m.mounts[canonical]
-	if state == nil || !state.mounted || state.busy {
+	if state == nil {
+		// After a node-plugin restart in-memory stage state is empty even
+		// though the physical staging mount is still present. Adopt it only
+		// after mountinfo verifies it is a driver-owned mount for this volume.
+		record, mounted, lookupErr := m.lookupStageMount(context.Background(), canonical)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if !mounted {
+			return ErrStageNotMounted
+		}
+		if err := m.verifyStageMount(record, volumeID, ""); err != nil {
+			return err
+		}
+		state = &stagedMount{
+			volumeID:    volumeID,
+			stagingPath: canonical,
+			mountID:     record.MountID,
+			source:      record.Source,
+			fstype:      record.FSType,
+			mounted:     true,
+			publishes:   map[string]int{},
+		}
+		m.mounts[canonical] = state
+	}
+	if !state.mounted || state.busy {
 		return ErrStageNotMounted
 	}
 	if state.volumeID != volumeID {
@@ -1992,6 +2222,12 @@ type UnmountLadderConfig struct {
 	ExpectedSource    string
 	SourcePrefix      string
 	ExpectedMountID   string
+	// PublishReferences reports the number of still-active publish targets
+	// referencing the unmount target (or its staging source). Escalation past
+	// normal unmount is refused while it returns > 0.
+	PublishReferences func(target string) int
+	// OtherPublishReferences is a boolean alias for the same guard.
+	OtherPublishReferences func(target string) bool
 }
 
 // UnmountLadderOptions is an alias for UnmountLadderConfig.
@@ -2116,6 +2352,27 @@ func WithUnmountExpectedMountID(id string) UnmountLadderOption {
 	return func(l *UnmountLadder) { l.expectedMountID = id }
 }
 
+// WithUnmountPublishReferences prevents escalation while other publish
+// references still exist for the target.
+func WithUnmountPublishReferences(fn func(target string) int) UnmountLadderOption {
+	return func(l *UnmountLadder) { l.publishRefs = fn }
+}
+
+// WithUnmountOtherPublishReferences prevents escalation while fn reports any
+// other publish reference for the target.
+func WithUnmountOtherPublishReferences(fn func(target string) bool) UnmountLadderOption {
+	return func(l *UnmountLadder) {
+		if fn != nil {
+			l.publishRefs = func(target string) int {
+				if fn(target) {
+					return 1
+				}
+				return 0
+			}
+		}
+	}
+}
+
 type unmountTargetGate struct {
 	token chan struct{}
 	refs  int
@@ -2148,6 +2405,8 @@ type UnmountLadder struct {
 
 	targetMu sync.Mutex
 	targets  map[string]*unmountTargetGate
+
+	publishRefs func(string) int
 
 	attemptMu  sync.Mutex
 	unresolved map[*unresolvedUnmountAttempt]struct{}
@@ -2219,6 +2478,17 @@ func NewUnmountLadder(args ...any) *UnmountLadder {
 		}
 		if v.ExpectedMountID != "" {
 			l.expectedMountID = v.ExpectedMountID
+		}
+		if v.PublishReferences != nil {
+			l.publishRefs = v.PublishReferences
+		}
+		if v.OtherPublishReferences != nil {
+			l.publishRefs = func(target string) int {
+				if v.OtherPublishReferences(target) {
+					return 1
+				}
+				return 0
+			}
 		}
 	}
 	timeoutsSet := 0
@@ -2615,6 +2885,35 @@ func runUnmountCallback(ctx context.Context, fn func(context.Context) error) (er
 	return fn(ctx)
 }
 
+// unmountErrorAllowsEscalation reports whether a failed unmount attempt
+// indicates a timed-out or unreachable-server condition where escalation
+// (force/lazy) is justified. Local errors such as EBUSY or EPERM are never
+// escalated blindly.
+func unmountErrorAllowsEscalation(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	for _, target := range []error{syscall.ETIMEDOUT, syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.ENETDOWN, syscall.EHOSTDOWN} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	message := strings.ToLower(err.Error())
+	for _, token := range []string{"timed out", "timeout", "unreachable", "no route to host", "connection refused"} {
+		if strings.Contains(message, token) {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *UnmountLadder) runSupervisedAttempt(ctx context.Context, target, mountID, stage string, timeout time.Duration, fn func(context.Context) error) error {
 	attemptCtx, cancel := l.withTimeout(ctx, timeout)
 	defer cancel()
@@ -2742,6 +3041,7 @@ func (l *UnmountLadder) Unmount(ctx context.Context, target string) (UnmountResu
 	}
 
 	var normalErr, forceErr, lazyErr error
+	var previousErr error
 	for i, stage := range stages {
 		// Revalidate the path before every escalation so a symlink swapped in
 		// between attempts cannot redirect force or lazy detach.
@@ -2782,6 +3082,16 @@ func (l *UnmountLadder) Unmount(ctx context.Context, target string) (UnmountResu
 				haveRecord = true
 				result.MountID = current.MountID
 			}
+			if l.publishRefs != nil && l.publishRefs(target) > 0 {
+				l.failedCount.Add(1)
+				result.Stage = UnmountStageFailed
+				return result, fmt.Errorf("%w: refusing to escalate to %s for %s while other publish references exist", ErrUnmountFailed, stage.name, target)
+			}
+			if !unmountErrorAllowsEscalation(previousErr) {
+				l.failedCount.Add(1)
+				result.Stage = UnmountStageFailed
+				return result, fmt.Errorf("%w: %s failed for %s (%v); refusing to escalate to %s", ErrUnmountFailed, stages[i-1].name, target, previousErr, stage.name)
+			}
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			l.failedCount.Add(1)
@@ -2797,6 +3107,7 @@ func (l *UnmountLadder) Unmount(ctx context.Context, target string) (UnmountResu
 		attemptErr := l.runSupervisedAttempt(ctx, target, expectedID, stage.name, stage.timeout, func(attemptCtx context.Context) error {
 			return stageFn(attemptCtx, target)
 		})
+		previousErr = attemptErr
 		switch stage.name {
 		case UnmountStageNormal:
 			normalErr = attemptErr

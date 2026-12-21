@@ -1102,3 +1102,108 @@ func TestTracerFromEnvOptIn(t *testing.T) {
 		t.Fatal("invalid timeout accepted")
 	}
 }
+
+func TestRedactValueStringifiesAndRedactsUnknownTypes(t *testing.T) {
+	type payload struct {
+		Password string `json:"password"`
+		Bucket   string `json:"bucket"`
+	}
+	raw := payload{Password: "leak-secret-value", Bucket: "photos"}
+	got := RedactAttribute("bucket", raw)
+	str, ok := got.(string)
+	if !ok {
+		t.Fatalf("unknown attribute type was not stringified: %#v (%T)", got, got)
+	}
+	if strings.Contains(str, "leak-secret-value") || !strings.Contains(str, "[REDACTED]") {
+		t.Fatalf("stringified attribute not redacted: %q", str)
+	}
+	if got := RedactAttribute("bucket", 42); got != 42 {
+		t.Fatalf("numeric attribute changed: %#v", got)
+	}
+	if got := RedactAttribute("bucket", true); got != true {
+		t.Fatalf("boolean attribute changed: %#v", got)
+	}
+}
+
+func TestOTLPHTTPExporterPendingBatchBoundedOnFailure(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	exporter, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:      srv.URL,
+		BatchSize:     1,
+		FlushInterval: 2 * time.Millisecond,
+		QueueSize:     4096,
+		Timeout:       100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewOTLPHTTPExporter: %v", err)
+	}
+	spans := make([]SpanData, 2000)
+	for i := range spans {
+		spans[i] = SpanData{Name: "span", Status: StatusOK}
+	}
+	if err := exporter.ExportSpans(context.Background(), spans); err != nil {
+		t.Fatalf("ExportSpans: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if requests.Load() > 0 && exporter.DroppedSpans() >= 900 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pending failure did not drop oldest spans: requests=%d dropped=%d failed=%d",
+				requests.Load(), exporter.DroppedSpans(), exporter.FailedExports())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The pending cap is 1024 (or BatchSize*4), so at least 900 spans were
+	// dropped from the 2000-span failing stream instead of retained forever.
+	if dropped := exporter.DroppedSpans(); dropped < 900 {
+		t.Fatalf("dropped spans = %d, want bounded pending to drop most spans", dropped)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_ = exporter.Shutdown(shutdownCtx)
+}
+
+func TestOTLPHTTPExporterBacksOffAfterFailedSend(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	exporter, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:      srv.URL,
+		BatchSize:     1,
+		FlushInterval: 2 * time.Millisecond,
+		QueueSize:     8,
+		Timeout:       100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewOTLPHTTPExporter: %v", err)
+	}
+	if err := exporter.ExportSpans(context.Background(), []SpanData{{Name: "one", Status: StatusOK}}); err != nil {
+		t.Fatalf("ExportSpans: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for requests.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("first export attempt did not occur")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(120 * time.Millisecond)
+	// With exponential backoff starting at 50ms only a couple of attempts
+	// should occur, not one per 2ms flush tick.
+	if got := requests.Load(); got > 4 {
+		t.Fatalf("failed exporter retried without backoff: requests=%d in 120ms", got)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_ = exporter.Shutdown(shutdownCtx)
+}

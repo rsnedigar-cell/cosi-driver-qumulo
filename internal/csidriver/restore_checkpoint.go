@@ -102,6 +102,16 @@ type CheckpointedRestoreIO interface {
 	VerifyPOSIXACL(ctx context.Context, fileID, mode, owner, group string) error
 }
 
+// CheckpointedRestoreTempSweeper is an optional IO capability that removes
+// staged temporary files left in a destination directory by a canceled or
+// crashed restore. The engine invokes it on resume (and before walking each
+// destination directory) using a detached bounded cleanup context.
+type CheckpointedRestoreTempSweeper interface {
+	SweepTempFiles(ctx context.Context, parentID string) error
+}
+
+const checkpointCleanupTimeout = 10 * time.Second
+
 // CheckpointedRestoreConfig configures a CheckpointedRestoreEngine. Zero
 // values select the defaults.
 type CheckpointedRestoreConfig struct {
@@ -168,12 +178,31 @@ type CheckpointedRestoreResult struct {
 type MemoryCheckpointStore struct {
 	mu          sync.Mutex
 	checkpoints map[string]*RestoreCheckpoint
+	testOnly    bool
 }
 
 // NewMemoryCheckpointStore returns an empty in-memory checkpoint store.
+// Production constructors refuse it unless explicitly test-marked; use
+// NewTestMemoryCheckpointStore in tests or NewFileCheckpointStore for shared
+// state across controller replicas.
 func NewMemoryCheckpointStore() *MemoryCheckpointStore {
 	return &MemoryCheckpointStore{checkpoints: map[string]*RestoreCheckpoint{}}
 }
+
+// NewTestMemoryCheckpointStore returns a MemoryCheckpointStore explicitly
+// marked for test-only use.
+func NewTestMemoryCheckpointStore() *MemoryCheckpointStore {
+	s := NewMemoryCheckpointStore()
+	s.testOnly = true
+	return s
+}
+
+func (m *MemoryCheckpointStore) MarkTestOnly() *MemoryCheckpointStore {
+	m.testOnly = true
+	return m
+}
+
+func (m *MemoryCheckpointStore) isTestOnlyStore() bool { return m != nil && m.testOnly }
 
 var _ CheckpointStore = (*MemoryCheckpointStore)(nil)
 
@@ -347,6 +376,11 @@ type CheckpointedRestoreEngine struct {
 // NewCheckpointedRestoreEngine constructs an engine with the supplied
 // dependencies and configuration.
 func NewCheckpointedRestoreEngine(store CheckpointStore, io CheckpointedRestoreIO, cfg CheckpointedRestoreConfig) *CheckpointedRestoreEngine {
+	if marker, ok := store.(interface{ isTestOnlyStore() bool }); ok && !marker.isTestOnlyStore() {
+		// Process-local checkpoints cannot be resumed by another controller
+		// replica or after a restart. Refuse unless explicitly test-marked.
+		store = nil
+	}
 	return &CheckpointedRestoreEngine{Store: store, IO: io, Config: cfg}
 }
 
@@ -623,6 +657,14 @@ func (r *checkpointedRestoreRun) walk(ctx context.Context, srcDirID, destDirID, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if sweeper, ok := r.io.(CheckpointedRestoreTempSweeper); ok {
+		sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkpointCleanupTimeout)
+		err := sweeper.SweepTempFiles(sweepCtx, destDirID)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("sweep leftover temporary files in %s: %w", destPath, err)
+		}
+	}
 	entries, err := r.io.ListEntries(ctx, r.req.SnapshotID, srcDirID)
 	if err != nil {
 		return fmt.Errorf("list snapshot directory %s: %w", destPath, err)
@@ -821,11 +863,12 @@ func (r *checkpointedRestoreRun) processFile(ctx context.Context, parentDestID, 
 		if committed {
 			return
 		}
-		if err := r.beforeMutation(ctx); err != nil {
-			// Ownership is gone; do not perform further destination writes.
-			return
-		}
-		_ = r.io.RemoveFile(ctx, tempFileID)
+		// Always remove the owned temporary file, even when the restore
+		// context was canceled or ownership changed; use a detached bounded
+		// context so cancellation cannot skip cleanup.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkpointCleanupTimeout)
+		defer cancel()
+		_ = r.io.RemoveFile(cleanupCtx, tempFileID)
 	}()
 	if bytesCopied != entry.Size {
 		return fmt.Errorf("%w: copy of %s transferred %d bytes, snapshot has %d", errRestoreIncomplete, fullPath, bytesCopied, entry.Size)

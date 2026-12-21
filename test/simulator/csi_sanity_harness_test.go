@@ -43,8 +43,13 @@ func startCSIHarness(t *testing.T, profileVersion string) *csiHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	socketDir, err := os.MkdirTemp("/tmp", "csi-h-")
+	if err != nil {
+		t.Fatalf("create short socket dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
 	root := t.TempDir()
-	socketPath := filepath.Join(root, "csi.sock")
+	socketPath := filepath.Join(socketDir, "csi.sock")
 	cfg := csidriver.Config{
 		Name:                  csidriver.DefaultDriverName,
 		Version:               "csi-sanity-test",
@@ -503,6 +508,16 @@ func createAndGetVolume(t *testing.T, h *csiHarness, name string) *csi.Volume {
 	return resp.GetVolume()
 }
 
+func assertFaultApplied(t *testing.T, sim *ArraySimulator) {
+	t.Helper()
+	for _, rec := range sim.Trace() {
+		if rec.FaultApplied {
+			return
+		}
+	}
+	t.Fatalf("injected fault did not fire; trace=%+v faults=%+v", sim.Trace(), sim.Faults())
+}
+
 func TestCSISanityFaultAfterCommitRecoversIdempotently(t *testing.T) {
 	t.Run("CreateVolume", func(t *testing.T) {
 		h := startCSIHarness(t, "7.11.0")
@@ -521,6 +536,7 @@ func TestCSISanityFaultAfterCommitRecoversIdempotently(t *testing.T) {
 		if _, err := h.controller.CreateVolume(ctx, req); err == nil {
 			t.Fatal("first CreateVolume unexpectedly succeeded through after-commit fault")
 		}
+		assertFaultApplied(t, h.sim)
 		state := h.sim.SnapshotState()
 		if len(state.NFSExports) != 1 || len(state.Quotas) != 0 {
 			t.Fatalf("after committed failure state: exports=%d quotas=%d", len(state.NFSExports), len(state.Quotas))
@@ -563,6 +579,7 @@ func TestCSISanityFaultAfterCommitRecoversIdempotently(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateVolume with internally reconciled lost response: %v", err)
 		}
+		assertFaultApplied(t, h.sim)
 		second, err := h.controller.CreateVolume(ctx, req)
 		if err != nil {
 			t.Fatalf("CreateVolume retry: %v", err)
@@ -592,6 +609,7 @@ func TestCSISanityFaultAfterCommitRecoversIdempotently(t *testing.T) {
 		if _, err := h.controller.CreateSnapshot(ctx, req); err == nil {
 			t.Fatal("first CreateSnapshot unexpectedly succeeded through after-commit fault")
 		}
+		assertFaultApplied(t, h.sim)
 		state := h.sim.SnapshotState()
 		if len(state.Snapshots) != 1 {
 			t.Fatalf("committed snapshot count = %d, want 1", len(state.Snapshots))
@@ -635,6 +653,7 @@ func TestCSISanityFaultAfterCommitRecoversIdempotently(t *testing.T) {
 		if _, err := h.controller.DeleteVolume(ctx, delReq); err == nil {
 			t.Fatal("first DeleteVolume unexpectedly succeeded through after-commit fault")
 		}
+		assertFaultApplied(t, h.sim)
 		state := h.sim.SnapshotState()
 		if len(state.NFSExports) != 0 || len(state.Quotas) != 0 {
 			t.Fatalf("committed delete leaked resources: exports=%d quotas=%d", len(state.NFSExports), len(state.Quotas))

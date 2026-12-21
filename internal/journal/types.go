@@ -47,6 +47,9 @@ type IntentRecord struct {
 	CreatedAt   time.Time         `json:"created_at"`
 	UpdatedAt   time.Time         `json:"updated_at"`
 	LeaseUntil  time.Time         `json:"lease_until"`
+	// NextAttemptAt delays retrying a failed intent until the backoff
+	// window elapses. Zero means immediately eligible once the lease expires.
+	NextAttemptAt time.Time `json:"next_attempt_at,omitempty"`
 }
 
 // Store persists write-ahead intent records durably.
@@ -58,7 +61,16 @@ type Store interface {
 	// state and attempt, advancing OwnerID, Attempt and LeaseUntil. A stale
 	// expectation returns ErrStateConflict without modifying the record.
 	ClaimIntent(ctx context.Context, id string, expectedState OperationState, expectedAttempt int, ownerID string, leaseUntil time.Time) (IntentRecord, error)
+	// UpdateStateFenced transitions id only when the stored state, attempt and
+	// owner still match the caller's claim. A takeover or stale writer gets
+	// ErrStateConflict without modifying the record.
+	UpdateStateFenced(ctx context.Context, id string, expectedState, nextState OperationState, lastErr string, expectedAttempt int, ownerID string, nextAttemptAt time.Time) (IntentRecord, error)
+	// RenewLease extends the lease on an active claim without advancing its
+	// attempt. A stale owner or attempt gets ErrStateConflict.
+	RenewLease(ctx context.Context, id string, expectedState OperationState, expectedAttempt int, ownerID string, leaseUntil time.Time) (IntentRecord, error)
 	ListPending(ctx context.Context) ([]IntentRecord, error)
+	// ListAll returns every record including terminal records (used by GC).
+	ListAll(ctx context.Context) ([]IntentRecord, error)
 	DeleteIntent(ctx context.Context, id string) error
 }
 

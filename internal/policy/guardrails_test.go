@@ -53,6 +53,12 @@ func testSignedAuditLogger(t *testing.T) (*AuditLogger, *MemoryAuditSink, *KeyRi
 func engineWithProfile(t *testing.T, profile ComplianceProfile, namespace string) *GuardrailEngine {
 	t.Helper()
 	eng := NewGuardrailEngine()
+	// The shared fixture models a probed backend that confirms compliance
+	// capabilities; default engine capabilities remain fail-closed.
+	eng.SetBackendCapabilities(BackendCapabilities{
+		ObjectLock: true, Versioning: true, ComplianceRetention: true, LegalHold: true,
+		FilesystemRetention: true, DatasetBindingLock: true,
+	})
 	if err := eng.RegisterProfile(profile); err != nil {
 		t.Fatalf("register profile: %v", err)
 	}

@@ -1216,3 +1216,31 @@ func TestSimulatorNFSRequireTLSVersionGate(t *testing.T) {
 }
 
 func ptrString(v string) *string { return &v }
+
+func TestSimulatorUnmatchedAfterCommitFaultIsFlagged(t *testing.T) {
+	sim := NewPlainArraySimulator(MustRecordedProfile("7.11.0"))
+	t.Cleanup(sim.Close)
+	ctx := context.Background()
+	sim.AddFault(FaultRule{
+		Name:          "after-commit-on-read",
+		Method:        http.MethodGet,
+		OperationName: "version.get",
+		FaultPoint:    FaultAfterCommit,
+		StatusCode:    http.StatusBadGateway,
+	})
+	resp, _, err := simHTTP(ctx, sim, http.MethodGet, "/v1/version", nil, nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("read through unmatched after-commit fault = %v, %v; want normal 200", resp, err)
+	}
+	trace := sim.Trace()
+	if len(trace) != 1 {
+		t.Fatalf("trace = %+v, want one record", trace)
+	}
+	last := trace[0]
+	if last.FaultApplied || !last.FaultNotApplied || last.FaultName != "after-commit-on-read" {
+		t.Fatalf("unmatched after-commit fault not flagged: %+v", last)
+	}
+	if got := sim.UnappliedFaults(); got != 1 {
+		t.Fatalf("UnappliedFaults = %d, want 1", got)
+	}
+}

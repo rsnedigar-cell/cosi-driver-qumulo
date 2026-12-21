@@ -73,7 +73,7 @@ func (failingListStore) ListVolumeSnapshots(context.Context, string) ([]qumulo.S
 // and mint nothing; a different source volume gets AlreadyExists.
 func TestReserveSnapshotNameConcurrentRace(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryFenceStore()
+	store := NewTestMemoryFenceStore()
 	mgr := newFenceTestManager(store)
 
 	const racers = 10
@@ -175,7 +175,7 @@ func TestReserveSnapshotNameConcurrentRace(t *testing.T) {
 func TestExpiredReservationTakeoverViaCAS(t *testing.T) {
 	ctx := context.Background()
 	clock := newFenceFakeClock()
-	mgr := NewSnapshotFenceManagerWithOptions(NewMemoryFenceStore(), SnapshotFenceManagerOptions{
+	mgr := NewSnapshotFenceManagerWithOptions(NewTestMemoryFenceStore(), SnapshotFenceManagerOptions{
 		LeaseTTL: time.Minute,
 		Now:      clock.now,
 	})
@@ -240,7 +240,7 @@ func TestExpiredReservationTakeoverViaCAS(t *testing.T) {
 func TestExpiredReservationTakeoverRace(t *testing.T) {
 	ctx := context.Background()
 	clock := newFenceFakeClock()
-	mgr := NewSnapshotFenceManagerWithOptions(NewMemoryFenceStore(), SnapshotFenceManagerOptions{
+	mgr := NewSnapshotFenceManagerWithOptions(NewTestMemoryFenceStore(), SnapshotFenceManagerOptions{
 		LeaseTTL: time.Minute,
 		Now:      clock.now,
 	})
@@ -276,7 +276,7 @@ func TestExpiredReservationTakeoverRace(t *testing.T) {
 
 func TestFinalizeAndReleaseReservation(t *testing.T) {
 	ctx := context.Background()
-	mgr := newFenceTestManager(NewMemoryFenceStore())
+	mgr := newFenceTestManager(NewTestMemoryFenceStore())
 
 	_, err := mgr.ReserveSnapshotName(ctx, "snap-fr", "file-1", "owner-a")
 	fenceMustNoErr(t, err)
@@ -320,7 +320,7 @@ func TestFinalizeAndReleaseReservation(t *testing.T) {
 
 func TestSnapshotFenceBlocksVolumeDeletion(t *testing.T) {
 	ctx := context.Background()
-	mgr := newFenceTestManager(NewMemoryFenceStore())
+	mgr := newFenceTestManager(NewTestMemoryFenceStore())
 
 	fenceMustNoErr(t, mgr.AcquireSnapshotFence(ctx, "file-1", "snap-owner"))
 	fenceMustErrIs(t, mgr.BeginVolumeDeletion(ctx, "file-1", "deleter"), ErrVolumeSnapshotInProgress)
@@ -345,7 +345,7 @@ func TestSnapshotFenceBlocksVolumeDeletion(t *testing.T) {
 
 func TestBeginVolumeDeletionBlockedByReservation(t *testing.T) {
 	ctx := context.Background()
-	mgr := newFenceTestManager(NewMemoryFenceStore())
+	mgr := newFenceTestManager(NewTestMemoryFenceStore())
 
 	// A reservation alone (no fence acquired yet by its owner) blocks
 	// deletion: the CAS on the fence record cannot see it, so Begin
@@ -361,7 +361,7 @@ func TestBeginVolumeDeletionBlockedByReservation(t *testing.T) {
 
 func TestCreateSnapshotVsDeleteVolumeFenceRace(t *testing.T) {
 	ctx := context.Background()
-	mgr := newFenceTestManager(NewMemoryFenceStore())
+	mgr := newFenceTestManager(NewTestMemoryFenceStore())
 
 	// Phase A: a live snapshot fence blocks DeleteVolume's fence.
 	fenceMustNoErr(t, mgr.AcquireSnapshotFence(ctx, "file-race", "creator"))
@@ -421,7 +421,7 @@ func TestCreateSnapshotVsDeleteVolumeFenceRace(t *testing.T) {
 func TestExpiredFencesDoNotBlockDeletion(t *testing.T) {
 	ctx := context.Background()
 	clock := newFenceFakeClock()
-	mgr := NewSnapshotFenceManagerWithOptions(NewMemoryFenceStore(), SnapshotFenceManagerOptions{
+	mgr := NewSnapshotFenceManagerWithOptions(NewTestMemoryFenceStore(), SnapshotFenceManagerOptions{
 		LeaseTTL: time.Minute,
 		Now:      clock.now,
 	})
@@ -444,7 +444,7 @@ func TestExpiredFencesDoNotBlockDeletion(t *testing.T) {
 // unfinalized reservations, and succeeds only once all are cleared.
 func TestCheckVolumeDeletionAllowedDisableResilient(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryFenceStore()
+	store := NewTestMemoryFenceStore()
 	mgr := newFenceTestManager(store)
 	check := func(enabled bool) error {
 		return mgr.CheckVolumeDeletionAllowed(ctx, "file-1", enabled)
@@ -505,7 +505,7 @@ func TestCheckVolumeDeletionAllowedDisableResilient(t *testing.T) {
 func TestCheckVolumeDeletionAllowedExpiredReservationStillBlocks(t *testing.T) {
 	ctx := context.Background()
 	clock := newFenceFakeClock()
-	mgr := NewSnapshotFenceManagerWithOptions(NewMemoryFenceStore(), SnapshotFenceManagerOptions{
+	mgr := NewSnapshotFenceManagerWithOptions(NewTestMemoryFenceStore(), SnapshotFenceManagerOptions{
 		LeaseTTL: time.Minute,
 		Now:      clock.now,
 	})
@@ -522,7 +522,7 @@ func TestCheckVolumeDeletionAllowedExpiredReservationStillBlocks(t *testing.T) {
 }
 
 func TestCheckVolumeDeletionAllowedFailsClosedOnStoreError(t *testing.T) {
-	mgr := NewSnapshotFenceManager(failingListStore{MemoryFenceStore: NewMemoryFenceStore()})
+	mgr := NewSnapshotFenceManager(failingListStore{MemoryFenceStore: NewTestMemoryFenceStore()})
 	err := mgr.CheckVolumeDeletionAllowed(context.Background(), "file-1", false)
 	if err == nil {
 		t.Fatal("store error must fail closed, got nil")
@@ -535,7 +535,7 @@ func TestCheckVolumeDeletionAllowedFailsClosedOnStoreError(t *testing.T) {
 func TestFenceStatePersistence(t *testing.T) {
 	ctx := context.Background()
 	clock := newFenceFakeClock()
-	mgr := NewSnapshotFenceManagerWithOptions(NewMemoryFenceStore(), SnapshotFenceManagerOptions{
+	mgr := NewSnapshotFenceManagerWithOptions(NewTestMemoryFenceStore(), SnapshotFenceManagerOptions{
 		LeaseTTL: time.Minute,
 		Now:      clock.now,
 	})
@@ -572,7 +572,7 @@ func TestFenceStatePersistence(t *testing.T) {
 
 func TestMemoryFenceStoreAtomicity(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryFenceStore()
+	store := NewTestMemoryFenceStore()
 
 	// CreateExclusive admits exactly one writer under a race.
 	const racers = 10
@@ -645,7 +645,7 @@ func TestMemoryFenceStoreAtomicity(t *testing.T) {
 
 func TestSnapshotFenceValidation(t *testing.T) {
 	ctx := context.Background()
-	mgr := newFenceTestManager(NewMemoryFenceStore())
+	mgr := newFenceTestManager(NewTestMemoryFenceStore())
 
 	if _, err := mgr.ReserveSnapshotName(ctx, "", "file-1", "owner"); !errors.Is(err, ErrFenceInvalidArgument) {
 		t.Fatalf("empty name reserve: %v", err)
@@ -746,7 +746,7 @@ func TestBeginVolumeDeletionCatchesSnapshotAppearingUnderFence(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("seeded before begin", func(t *testing.T) {
-		store := NewMemoryFenceStore()
+		store := NewTestMemoryFenceStore()
 		mgr := newFenceTestManager(store)
 		store.AddVolumeSnapshot(qumulo.Snapshot{
 			ID: 31, Name: "31-" + snapshotNameSuffix("snap-gap"), SourceFileID: "file-1",
@@ -763,7 +763,7 @@ func TestBeginVolumeDeletionCatchesSnapshotAppearingUnderFence(t *testing.T) {
 	})
 
 	t.Run("appears in gap at fence transition", func(t *testing.T) {
-		inner := NewMemoryFenceStore()
+		inner := NewTestMemoryFenceStore()
 		store := &snapshotAppearingFenceStore{
 			MemoryFenceStore: inner,
 			dirID:            "file-1",
@@ -788,7 +788,7 @@ func TestBeginVolumeDeletionCatchesSnapshotAppearingUnderFence(t *testing.T) {
 
 func TestBeginVolumeDeletionFailsClosedOnSnapshotListError(t *testing.T) {
 	ctx := context.Background()
-	mgr := NewSnapshotFenceManager(failingListStore{MemoryFenceStore: NewMemoryFenceStore()})
+	mgr := NewSnapshotFenceManager(failingListStore{MemoryFenceStore: NewTestMemoryFenceStore()})
 	err := mgr.BeginVolumeDeletion(ctx, "file-1", "deleter")
 	if err == nil {
 		t.Fatal("listing error under the deletion fence must fail closed, got nil")
@@ -809,7 +809,7 @@ func TestBeginVolumeDeletionFailsClosedOnSnapshotListError(t *testing.T) {
 func TestExpiredReservationTakeoverReconcilesCoreSnapshot(t *testing.T) {
 	ctx := context.Background()
 	clock := newFenceFakeClock()
-	store := NewMemoryFenceStore()
+	store := NewTestMemoryFenceStore()
 	mgr := NewSnapshotFenceManagerWithOptions(store, SnapshotFenceManagerOptions{
 		LeaseTTL: time.Minute,
 		Now:      clock.now,
@@ -863,7 +863,7 @@ func TestExpiredReservationTakeoverReconcilesCoreSnapshot(t *testing.T) {
 func TestExpiredReservationTakeoverFailsClosedOnListError(t *testing.T) {
 	ctx := context.Background()
 	clock := newFenceFakeClock()
-	mgr := NewSnapshotFenceManagerWithOptions(failingListStore{MemoryFenceStore: NewMemoryFenceStore()}, SnapshotFenceManagerOptions{
+	mgr := NewSnapshotFenceManagerWithOptions(failingListStore{MemoryFenceStore: NewTestMemoryFenceStore()}, SnapshotFenceManagerOptions{
 		LeaseTTL: time.Minute,
 		Now:      clock.now,
 	})
@@ -889,7 +889,7 @@ func TestExpiredReservationTakeoverFailsClosedOnListError(t *testing.T) {
 func TestRenewAndCompleteVolumeDeletionClaimPersistence(t *testing.T) {
 	ctx := context.Background()
 	clock := newFenceFakeClock()
-	mgr := NewSnapshotFenceManagerWithOptions(NewMemoryFenceStore(), SnapshotFenceManagerOptions{
+	mgr := NewSnapshotFenceManagerWithOptions(NewTestMemoryFenceStore(), SnapshotFenceManagerOptions{
 		LeaseTTL: time.Minute,
 		Now:      clock.now,
 	})

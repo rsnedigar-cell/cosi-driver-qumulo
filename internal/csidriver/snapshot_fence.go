@@ -189,15 +189,33 @@ type MemoryFenceStore struct {
 	mu        sync.RWMutex
 	kv        map[string][]byte
 	snapshots map[string]qumulo.Snapshot // dirID + "\x00" + snapshot ID
+	testOnly  bool
 }
 
-// NewMemoryFenceStore returns an empty MemoryFenceStore.
+// NewMemoryFenceStore returns an empty MemoryFenceStore. Production
+// constructors refuse it because controller replicas cannot share it; use
+// NewTestMemoryFenceStore in tests or NewFileFenceStore for shared state.
 func NewMemoryFenceStore() *MemoryFenceStore {
 	return &MemoryFenceStore{
 		kv:        map[string][]byte{},
 		snapshots: map[string]qumulo.Snapshot{},
 	}
 }
+
+// NewTestMemoryFenceStore returns a MemoryFenceStore explicitly marked for
+// test-only use so SnapshotFenceManager accepts it.
+func NewTestMemoryFenceStore() *MemoryFenceStore {
+	s := NewMemoryFenceStore()
+	s.testOnly = true
+	return s
+}
+
+func (s *MemoryFenceStore) MarkTestOnly() *MemoryFenceStore {
+	s.testOnly = true
+	return s
+}
+
+func (s *MemoryFenceStore) isTestOnlyStore() bool { return s != nil && s.testOnly }
 
 func cloneFenceBytes(b []byte) []byte {
 	if b == nil {
@@ -462,6 +480,11 @@ func NewSnapshotFenceManager(store SnapshotFenceStore) *SnapshotFenceManager {
 
 // NewSnapshotFenceManagerWithOptions returns a manager using opts.
 func NewSnapshotFenceManagerWithOptions(store SnapshotFenceStore, opts SnapshotFenceManagerOptions) *SnapshotFenceManager {
+	if marker, ok := store.(interface{ isTestOnlyStore() bool }); ok && !marker.isTestOnlyStore() {
+		// A process-local memory store cannot fence across controller
+		// replicas or restarts. Refuse it unless explicitly test-marked.
+		store = nil
+	}
 	m := &SnapshotFenceManager{store: store, leaseTTL: opts.LeaseTTL, now: opts.Now}
 	if m.leaseTTL <= 0 {
 		m.leaseTTL = defaultSnapshotFenceLeaseTTL

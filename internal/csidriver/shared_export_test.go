@@ -115,6 +115,34 @@ func (f *fakeSharedBackend) EnsureDirectory(ctx context.Context, fsPath, mode st
 	return fakeSharedAttrsCopy(node), nil
 }
 
+func (f *fakeSharedBackend) SetDirectoryMode(ctx context.Context, fsPath, mode string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	node, ok := f.byPath[path.Clean(fsPath)]
+	if !ok {
+		return fakeSharedNotFound("path " + fsPath)
+	}
+	if node.attrs.Type != qumulo.FileTypeDirectory {
+		return fmt.Errorf("path %s is not a directory", fsPath)
+	}
+	node.attrs.Mode = mode
+	return nil
+}
+
+func (f *fakeSharedBackend) createFileWithPath(fsPath string) (*qumulo.FileAttributes, error) {
+	parent := path.Dir(fsPath)
+	name := path.Base(fsPath)
+	return f.CreateFile(context.Background(), parent, name)
+}
+
+func (f *fakeSharedBackend) ensureDirWithPath(fsPath string) error {
+	_, err := f.EnsureDirectory(context.Background(), fsPath, "")
+	return err
+}
+
 func (f *fakeSharedBackend) CreateDirectory(ctx context.Context, parent, name string) (*qumulo.FileAttributes, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -440,6 +468,15 @@ func (f *fakeSharedBackend) hasPath(p string) bool {
 	return ok
 }
 
+func (f *fakeSharedBackend) modeAtPath(p string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if node, ok := f.byPath[path.Clean(p)]; ok {
+		return node.attrs.Mode
+	}
+	return ""
+}
+
 func (f *fakeSharedBackend) idAtPath(p string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -663,8 +700,11 @@ func TestSharedSubdirProvisionFivePVsSingleNFSExport(t *testing.T) {
 		if !fake.hasPath(vol.FullPath) {
 			t.Errorf("pvc-%d directory %q missing in backend", i, vol.FullPath)
 		}
-		if !fake.hasPath(path.Join(vol.FullPath, sharedSubdirMarkerName)) {
-			t.Errorf("pvc-%d ownership marker missing", i)
+		if !fake.hasPath(sharedTestMarkerPath(t, vol.BasePath, vol.DirectoryID)) {
+			t.Errorf("pvc-%d ownership marker missing outside PV tree", i)
+		}
+		if fake.hasPath(path.Join(vol.FullPath, sharedSubdirMarkerName)) {
+			t.Errorf("pvc-%d ownership marker must not live inside PV tree", i)
 		}
 		ids[vol.DirectoryID] = struct{}{}
 		paths[vol.FullPath] = struct{}{}
@@ -1050,7 +1090,7 @@ func TestSharedSubdirUnownedDirectoryRefused(t *testing.T) {
 	// A real volume whose marker is lost becomes unowned and refuses
 	// deletion rather than guessing from the path.
 	vol := mustProvisionShared(t, mgr, ProvisionSubdirRequest{VolumeName: "pvc-lost-marker", CapacityBytes: 1 << 30})
-	fake.removePath(path.Join(vol.FullPath, sharedSubdirMarkerName))
+	fake.removePath(sharedTestMarkerPath(t, vol.BasePath, vol.DirectoryID))
 	if err := mgr.DeleteSubdir(ctx, vol, true); err == nil {
 		t.Fatal("DeleteSubdir with lost marker succeeded, want refusal")
 	}
@@ -1237,19 +1277,32 @@ func TestSharedSubdirManagerConstructionAndAdapter(t *testing.T) {
 
 // --- Two-phase provisioning (P0 #1) ---------------------------------------
 
-func seedSharedMarkerJSON(t *testing.T, fake *fakeSharedBackend, dirPath, name string, marker sharedSubdirMarker) {
+func sharedTestMarkerPath(t *testing.T, basePath, directoryID string) string {
+	t.Helper()
+	markerPath, err := sharedSubdirMarkerPath(basePath, directoryID)
+	if err != nil {
+		t.Fatalf("sharedSubdirMarkerPath: %v", err)
+	}
+	return markerPath
+}
+
+func seedSharedMarkerJSON(t *testing.T, fake *fakeSharedBackend, markerPath string, marker sharedSubdirMarker) {
 	t.Helper()
 	ctx := context.Background()
-	attrs, err := fake.CreateFile(ctx, dirPath, name)
+	parent := path.Dir(markerPath)
+	if err := fake.ensureDirWithPath(parent); err != nil {
+		t.Fatalf("seed marker directory %s: %v", parent, err)
+	}
+	attrs, err := fake.CreateFile(ctx, parent, path.Base(markerPath))
 	if err != nil {
-		t.Fatalf("seed marker file %s/%s: %v", dirPath, name, err)
+		t.Fatalf("seed marker file %s: %v", markerPath, err)
 	}
 	raw, err := json.Marshal(marker)
 	if err != nil {
 		t.Fatalf("marshal seeded marker: %v", err)
 	}
 	if err := fake.WriteFileData(ctx, attrs.ID, raw); err != nil {
-		t.Fatalf("write seeded marker %s/%s: %v", dirPath, name, err)
+		t.Fatalf("write seeded marker %s: %v", markerPath, err)
 	}
 }
 
@@ -1272,7 +1325,7 @@ func TestSharedSubdirPendingMarkerNeverAdoptedAndLegacyAccepted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed pending directory: %v", err)
 	}
-	seedSharedMarkerJSON(t, fake, "/shared/pvc-pending", sharedSubdirPendingMarkerName, sharedSubdirMarker{
+	seedSharedMarkerJSON(t, fake, sharedTestMarkerPath(t, "/shared", pendingAttrs.ID)+".pending", sharedSubdirMarker{
 		Version:        sharedSubdirMarkerVersion,
 		State:          sharedMarkerStatePending,
 		OwnerToken:     "crashed-attempt-token",
@@ -1316,7 +1369,7 @@ func TestSharedSubdirPendingMarkerNeverAdoptedAndLegacyAccepted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed legacy directory: %v", err)
 	}
-	seedSharedMarkerJSON(t, fake, "/shared/pvc-legacy", sharedSubdirMarkerName, sharedSubdirMarker{
+	seedSharedMarkerJSON(t, fake, sharedTestMarkerPath(t, "/shared", legacyAttrs.ID), sharedSubdirMarker{
 		Version:        sharedSubdirMarkerVersion,
 		VolumeName:     "pvc-legacy",
 		SubdirName:     "pvc-legacy",
@@ -1351,7 +1404,7 @@ func (b *ambiguousPublishBackend) WriteFileData(ctx context.Context, id string, 
 		return nil
 	}
 	attrs, err := b.fakeSharedBackend.FileAttributes(ctx, id)
-	if err == nil && attrs != nil && path.Base(attrs.Path) == sharedSubdirMarkerName {
+	if err == nil && attrs != nil && strings.HasPrefix(attrs.Path, "/shared/"+sharedSubdirMetadataDirName+"/") && strings.HasSuffix(attrs.Path, sharedSubdirMarkerSuffix) {
 		b.fired = true
 		return fmt.Errorf("ambiguous publish: write committed but response lost (injected)")
 	}
@@ -1434,7 +1487,7 @@ func (b *failingCanonicalCreateBackend) CreateDirectory(ctx context.Context, par
 }
 
 func (b *failingCanonicalCreateBackend) CreateFile(ctx context.Context, parent, name string) (*qumulo.FileAttributes, error) {
-	if name == sharedSubdirMarkerName {
+	if strings.HasPrefix(parent, "/shared/"+sharedSubdirMetadataDirName) && strings.HasSuffix(name, sharedSubdirMarkerSuffix) {
 		return nil, fmt.Errorf("canonical marker create failed before commit (injected)")
 	}
 	return b.fakeSharedBackend.CreateFile(ctx, parent, name)
@@ -1948,4 +2001,31 @@ func TestSharedEnsureSMBSharePolicyMismatchRefused(t *testing.T) {
 			t.Fatalf("compatible reuse created a replacement share (%d creates)", n)
 		}
 	})
+}
+
+func TestSharedSubdirAppliesDirectoryModeAndStoresMarkerOutsidePVTree(t *testing.T) {
+	fake := newFakeSharedBackend()
+	cfg := SharedSubdirConfig{
+		BasePath:        "/shared",
+		Protocol:        protocolNFS,
+		Server:          "qumulo-data.example.com",
+		AllowedNetworks: []string{"192.0.2.0/24"},
+		DirectoryMode:   "0750",
+		NFSExportPath:   "/shared-nfs",
+	}
+	mgr, err := NewSharedSubdirManager(fake, cfg)
+	if err != nil {
+		t.Fatalf("NewSharedSubdirManager: %v", err)
+	}
+	vol := mustProvisionShared(t, mgr, ProvisionSubdirRequest{VolumeName: "pvc-mode", CapacityBytes: 1 << 30})
+	if got := fake.modeAtPath(vol.FullPath); got != "0750" {
+		t.Fatalf("subdirectory mode = %q, want configured DirectoryMode 0750", got)
+	}
+	markerPath := sharedTestMarkerPath(t, vol.BasePath, vol.DirectoryID)
+	if !fake.hasPath(markerPath) {
+		t.Fatalf("ownership marker not at external metadata path %q", markerPath)
+	}
+	if fake.hasPath(path.Join(vol.FullPath, sharedSubdirMarkerName)) {
+		t.Fatalf("ownership marker is inside the workload PV tree %q", vol.FullPath)
+	}
 }

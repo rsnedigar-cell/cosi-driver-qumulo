@@ -22,7 +22,7 @@ func drFixtureIdentity() DRVolumeIdentity {
 	return DRVolumeIdentity{
 		Version:            "qv2",
 		Protocol:           "nfs",
-		RelativePath:       "k8s-volumes/nfs/pvc-123",
+		RelativePath:       "nfs/pvc-123",
 		ResourceName:       "pvc-123",
 		ClusterHint:        "cluster-a",
 		SameArrayClusterID: "cluster-a-id",
@@ -369,7 +369,7 @@ func TestVerifyDirectoryIdentityCrossClusterRejectedWithoutPolicy(t *testing.T) 
 func TestVerifyDirectoryIdentityPathOnlyAndUnguarded(t *testing.T) {
 	pathOnly := DRVolumeIdentity{
 		Version: "qv2", Protocol: "nfs",
-		RelativePath: "k8s-volumes/nfs/pvc-1", ResourceName: "pvc-1",
+		RelativePath: "nfs/pvc-1", ResourceName: "pvc-1",
 		Mode: "per-volume",
 	}
 

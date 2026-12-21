@@ -307,20 +307,32 @@ func ParseArrayTarget(secrets map[string]string, params map[string]string, defau
 			}
 		}
 	}
+	if err := rejectRestrictedArrayParameters(params); err != nil {
+		return ArrayTarget{}, err
+	}
 
-	// Bind Secret credentials to the authority the Secret itself named:
-	// parameters must not redirect them to a different host or pinned port.
-	// pinnedPort, when non-empty, is the port the Secret pinned (explicit
-	// restPort, else a port embedded in its endpoint) and is reapplied after
-	// resolution below so a same-host parameter spelling without a port
-	// cannot silently drop it via the defaults fallback.
-	pinnedPort, err := validateSecretAuthorityBinding(secrets, params)
+	secretCreds := secretHasOwnCredentials(secrets)
+	if !secretCreds {
+		for _, group := range [][]string{arrayEndpointKeys, arrayPortKeys, arrayInsecureKeys} {
+			for _, key := range group {
+				if _, ok := secrets[key]; ok {
+					return ArrayTarget{}, fmt.Errorf("request Secret key %q requires credentials in the same Secret", key)
+				}
+			}
+		}
+	}
+
+	// Bind Secret credentials to the authority the Secret itself named.
+	pinnedPort, err := validateSecretAuthorityBinding(secrets, nil)
 	if err != nil {
 		return ArrayTarget{}, err
 	}
 
-	endpointRaw := firstValue(params, arrayEndpointKeys...)
-	if endpointRaw == "" {
+	// Endpoint, port, insecure flag and CA material are accepted only from
+	// the request Secret that carries the credentials, or from driver
+	// configuration. StorageClass parameters never select or weaken them.
+	endpointRaw := ""
+	if secretCreds {
 		endpointRaw = firstValue(secrets, arrayEndpointKeys...)
 	}
 	if endpointRaw == "" {
@@ -330,8 +342,8 @@ func ParseArrayTarget(secrets map[string]string, params map[string]string, defau
 		return ArrayTarget{}, fmt.Errorf("Qumulo endpoint is required")
 	}
 
-	explicitPort := firstValue(params, arrayPortKeys...)
-	if explicitPort == "" {
+	explicitPort := ""
+	if secretCreds {
 		explicitPort = firstValue(secrets, arrayPortKeys...)
 	}
 	var explicitPortNorm string
@@ -370,18 +382,6 @@ func ParseArrayTarget(secrets map[string]string, params map[string]string, defau
 		return ArrayTarget{}, err
 	}
 
-	// Fallback (driver-default) credentials require verified TLS: a
-	// per-request caller -- parameters, or a Secret with no credentials of
-	// its own -- must not be able to switch them to insecureSkipTLSVerify.
-	// arrayCredentials has succeeded, so with no Secret credentials the
-	// credentials in use are necessarily the fallback ones. The driver's
-	// own configured default remains allowed (no per-request value present).
-	if requestInsecure, present, flagErr := perRequestInsecureFlag(params, secrets); flagErr != nil {
-		return ArrayTarget{}, flagErr
-	} else if present && requestInsecure && !secretHasOwnCredentials(secrets) {
-		return ArrayTarget{}, fmt.Errorf("insecureSkipTLSVerify=true in per-request parameters or the request Secret is not allowed with driver-default credentials: fallback credentials require verified TLS")
-	}
-
 	return ArrayTarget{
 		Endpoint:              "https://" + arrayURLHost(host),
 		Host:                  host,
@@ -390,6 +390,21 @@ func ParseArrayTarget(secrets map[string]string, params map[string]string, defau
 		CACert:                append([]byte(nil), bytes.TrimSpace(caBundle)...),
 		InsecureSkipTLSVerify: insecure,
 	}, nil
+}
+
+// rejectRestrictedArrayParameters rejects StorageClass parameters that try to
+// supply authority or TLS-trust fields. These must come from a request Secret
+// carrying credentials or from driver configuration; parameters end up in PVs
+// and are a less-trusted source.
+func rejectRestrictedArrayParameters(params map[string]string) error {
+	for _, group := range [][]string{arrayEndpointKeys, arrayPortKeys, arrayInsecureKeys, arrayCAKeys} {
+		for _, key := range group {
+			if _, ok := params[key]; ok {
+				return fmt.Errorf("parameter %q is not accepted; supply endpoint, port, CA and TLS verification settings in the request Secret or driver configuration", key)
+			}
+		}
+	}
+	return nil
 }
 
 // secretHasOwnCredentials reports whether the Secret carries credential
@@ -609,32 +624,18 @@ func arrayURLHost(host string) string {
 	return host
 }
 
-func arrayInsecureFlag(params, secrets map[string]string, defaults Config) (bool, error) {
-	if value, present, err := perRequestInsecureFlag(params, secrets); err != nil {
-		return false, err
-	} else if present {
-		return value, nil
+func arrayInsecureFlag(_ map[string]string, secrets map[string]string, defaults Config) (bool, error) {
+	if secretHasOwnCredentials(secrets) {
+		raw := firstValue(secrets, arrayInsecureKeys...)
+		if raw != "" {
+			value, err := strconv.ParseBool(raw)
+			if err != nil {
+				return false, fmt.Errorf("request Secret insecureSkipTLSVerify is not a valid boolean")
+			}
+			return value, nil
+		}
 	}
 	return defaults.InsecureSkipTLSVerify, nil
-}
-
-// perRequestInsecureFlag returns the insecureSkipTLSVerify value carried by
-// the request itself (parameters first, then the Secret) and whether either
-// source supplied one. It lets ParseArrayTarget tell a caller's explicit
-// choice apart from the driver's own configured default.
-func perRequestInsecureFlag(params, secrets map[string]string) (bool, bool, error) {
-	raw := firstValue(params, arrayInsecureKeys...)
-	if raw == "" {
-		raw = firstValue(secrets, arrayInsecureKeys...)
-	}
-	if raw == "" {
-		return false, false, nil
-	}
-	b, err := strconv.ParseBool(raw)
-	if err != nil {
-		return false, true, fmt.Errorf("parameter insecureSkipTLSVerify is not a valid boolean")
-	}
-	return b, true, nil
 }
 
 // pickArraySecret returns the trimmed value for an alias group, whether any
@@ -690,13 +691,8 @@ func arrayCredentials(secrets map[string]string, params map[string]string, defau
 	if err != nil {
 		return qumulo.Credentials{}, nil, fmt.Errorf("request Secret: %w", err)
 	}
-	if !caPresent {
-		// A CA bundle is public material, so parameters may carry it when
-		// the Secret does not. Credentials are never read from parameters.
-		requestCA, caPresent, err = pickArraySecret(params, arrayCAKeys)
-		if err != nil {
-			return qumulo.Credentials{}, nil, fmt.Errorf("parameter: %w", err)
-		}
+	if caPresent && !secretHasOwnCredentials(secrets) {
+		return qumulo.Credentials{}, nil, fmt.Errorf("request Secret CA requires credentials in the same Secret; driver-configured credentials use the driver CA")
 	}
 	if usernamePresent != passwordPresent {
 		return qumulo.Credentials{}, nil, fmt.Errorf("request Secret username and password must either both be present or both be absent")

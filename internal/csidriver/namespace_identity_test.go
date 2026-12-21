@@ -131,6 +131,9 @@ func (v nd3MapADVerifier) ResolveIdentitySID(_ context.Context, domain, name str
 
 func nd3MustResolver(t *testing.T, cfg NamespaceIdentityConfig) *NamespaceIdentityResolver {
 	t.Helper()
+	if cfg.Registry == nil {
+		cfg.Registry = NewMemoryIdentityRegistry()
+	}
 	if cfg.IdentityProvisioner == nil && !cfg.RequireCoreProvisioner {
 		cfg.IdentityProvisioner = &nd3FakeProvisioner{}
 	}
@@ -568,6 +571,7 @@ func TestNamespaceIdentityModes(t *testing.T) {
 		if _, err := NewNamespaceIdentityResolver(NamespaceIdentityConfig{
 			DefaultMode:         mode,
 			DisallowWorldAccess: true,
+			Registry:            NewMemoryIdentityRegistry(),
 		}); err != nil {
 			t.Fatalf("valid mode %q rejected: %v", mode, err)
 		}
@@ -1916,5 +1920,15 @@ func TestIDBoundaryRejectsAllOnesSentinel(t *testing.T) {
 	}
 	if err := ValidateADGroupSID("S-1-5-21-4294967294-1-2-3"); err != nil {
 		t.Fatalf("valid max-minus-one SID component rejected: %v", err)
+	}
+}
+
+func TestNamespaceIdentityRequiresExplicitRegistryAndUID(t *testing.T) {
+	if _, err := NewNamespaceIdentityResolver(NamespaceIdentityConfig{}); !errors.Is(err, ErrIdentityRegistryUnavailable) {
+		t.Fatalf("nil registry error = %v, want ErrIdentityRegistryUnavailable", err)
+	}
+	r := nd3MustResolver(t, NamespaceIdentityConfig{})
+	if _, err := r.ResolveNamespaceWithUID(context.Background(), "tenant-a", ""); !errors.Is(err, ErrNamespaceUIDRequired) {
+		t.Fatalf("empty namespace UID error = %v, want ErrNamespaceUIDRequired", err)
 	}
 }
