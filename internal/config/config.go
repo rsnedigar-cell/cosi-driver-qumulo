@@ -54,6 +54,20 @@ const (
 	// compatibility; new installations should enable it.
 	EnvRequireDedicatedGrantKey = "QUMULO_COSI_REQUIRE_GRANT_KEY"
 
+	// Enterprise COSI feature switches. All default off so an unchanged
+	// deployment behaves exactly as before. The Helm chart and Kustomize base
+	// expose the same names.
+	EnvEnableGrantRotation   = "QUMULO_COSI_ENABLE_GRANT_ROTATION"
+	EnvGrantRotationStateDir = "QUMULO_COSI_GRANT_ROTATION_STATE_DIR"
+	EnvGrantSecretFileDir    = "QUMULO_COSI_GRANT_SECRET_FILE_DIR"
+	EnvEnableGuardrails      = "QUMULO_COSI_ENABLE_GUARDRAILS"
+	EnvGuardrailProfile      = "QUMULO_COSI_GUARDRAIL_PROFILE"
+	EnvEnableAudit           = "QUMULO_COSI_ENABLE_AUDIT"
+	EnvAuditFile             = "QUMULO_COSI_AUDIT_FILE"
+	EnvAuditSigningKeyFile   = "QUMULO_COSI_AUDIT_SIGNING_KEY_FILE"
+	EnvEnableTracing         = "QUMULO_COSI_ENABLE_TRACING"
+	EnvTraceExporter         = "QUMULO_COSI_TRACE_EXPORTER"
+
 	// Leader election switches. Election is off by default so CLI/local
 	// runs work without a Kubernetes API server; the Helm chart turns it on
 	// (replicas: 1 is still expected to be safe, but two replicas must never
@@ -101,6 +115,10 @@ var strictBoolEnvs = []string{
 	EnvAllowTokenPasswordOverlap,
 	EnvEnableGRPCReflection,
 	EnvRequireDedicatedGrantKey,
+	EnvEnableGrantRotation,
+	EnvEnableGuardrails,
+	EnvEnableAudit,
+	EnvEnableTracing,
 	EnvLeaderElection,
 }
 
@@ -157,6 +175,18 @@ type Driver struct {
 	// grant.key is configured. Off by default only to preserve upgrade
 	// compatibility with 0.2.0 grant records wrapped by the REST credential.
 	RequireDedicatedGrantKey bool
+
+	// Enterprise opt-in features (all disabled by default).
+	EnableGrantRotation   bool
+	GrantRotationStateDir string
+	GrantSecretFileDir    string
+	EnableGuardrails      bool
+	GuardrailProfile      string
+	EnableAudit           bool
+	AuditFile             string
+	AuditSigningKeyFile   string
+	EnableTracing         bool
+	TraceExporter         string
 
 	// Leader election (Kubernetes Lease). Disabled by default for
 	// CLI/local runs; the Helm chart enables it. Zero durations mean
@@ -287,6 +317,17 @@ func FromEnv() Driver {
 		EnableGRPCReflection:           envBool(EnvEnableGRPCReflection),
 		RequireDedicatedGrantKey:       envBool(EnvRequireDedicatedGrantKey),
 
+		EnableGrantRotation:   envBool(EnvEnableGrantRotation),
+		GrantRotationStateDir: strings.TrimSpace(os.Getenv(EnvGrantRotationStateDir)),
+		GrantSecretFileDir:    strings.TrimSpace(os.Getenv(EnvGrantSecretFileDir)),
+		EnableGuardrails:      envBool(EnvEnableGuardrails),
+		GuardrailProfile:      strings.TrimSpace(os.Getenv(EnvGuardrailProfile)),
+		EnableAudit:           envBool(EnvEnableAudit),
+		AuditFile:             strings.TrimSpace(os.Getenv(EnvAuditFile)),
+		AuditSigningKeyFile:   strings.TrimSpace(os.Getenv(EnvAuditSigningKeyFile)),
+		EnableTracing:         envBool(EnvEnableTracing),
+		TraceExporter:         strings.ToLower(strings.TrimSpace(os.Getenv(EnvTraceExporter))),
+
 		LeaderElectionEnabled:   envBool(EnvLeaderElection),
 		LeaderElectionNamespace: first(strings.TrimSpace(os.Getenv(EnvLeaderElectionNamespace)), ns),
 		LeaderElectionLeaseName: first(strings.TrimSpace(os.Getenv(EnvLeaderElectionLeaseName)), DefaultLeaderElectionLeaseName),
@@ -377,6 +418,42 @@ func (d Driver) Validate() error {
 	if id := d.LeaderElectionIdentity; id != "" && strings.IndexFunc(id, unicode.IsControl) >= 0 {
 		errs = append(errs, fmt.Errorf("%w: %s %q contains control characters", ErrInvalidDriverConfig, EnvLeaderElectionIdentity, id))
 	}
+
+	validatePath := func(env, value string, required bool) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			if required {
+				errs = append(errs, fmt.Errorf("%w: %s is required when its feature is enabled", ErrInvalidDriverConfig, env))
+			}
+			return
+		}
+		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			errs = append(errs, fmt.Errorf("%w: %s contains control characters", ErrInvalidDriverConfig, env))
+		}
+	}
+	if strings.TrimSpace(d.GrantSecretFileDir) != "" {
+		validatePath(EnvGrantSecretFileDir, d.GrantSecretFileDir, false)
+	}
+	if d.EnableGrantRotation {
+		validatePath(EnvGrantRotationStateDir, d.GrantRotationStateDir, true)
+	}
+	if d.EnableGuardrails {
+		name := d.EffectiveGuardrailProfile()
+		if _, ok := policy.BuiltinProfile(name); !ok {
+			errs = append(errs, fmt.Errorf("%w: %s=%q is not a built-in profile (supported: standard, restricted, hipaa, sec-17a-4, worm)", ErrInvalidDriverConfig, EnvGuardrailProfile, name))
+		}
+	}
+	if d.EnableAudit {
+		validatePath(EnvAuditFile, d.AuditFile, true)
+		validatePath(EnvAuditSigningKeyFile, d.AuditSigningKeyFile, true)
+	}
+	if d.EnableTracing {
+		switch d.EffectiveTraceExporter() {
+		case "none", "memory", "otlp":
+		default:
+			errs = append(errs, fmt.Errorf("%w: %s=%q must be one of none, memory, otlp", ErrInvalidDriverConfig, EnvTraceExporter, d.TraceExporter))
+		}
+	}
 	for _, tc := range []struct {
 		env string
 		dur time.Duration
@@ -400,6 +477,25 @@ func (d Driver) Validate() error {
 		errs = append(errs, fmt.Errorf("%w: %s (%s) must be greater than %s (%s) by the leader-election jitter factor", ErrInvalidDriverConfig, EnvLeaderElectionRenewDeadline, renew, EnvLeaderElectionRetryPeriod, retry))
 	}
 	return errors.Join(errs...)
+}
+
+// EffectiveGuardrailProfile returns the configured guardrail profile or the
+// conservative built-in "standard" profile when guardrails are enabled
+// without an explicit name.
+func (d Driver) EffectiveGuardrailProfile() string {
+	if name := strings.TrimSpace(d.GuardrailProfile); name != "" {
+		return name
+	}
+	return "standard"
+}
+
+// EffectiveTraceExporter returns the configured trace exporter, defaulting to
+// "none" when tracing is enabled without an exporter selection.
+func (d Driver) EffectiveTraceExporter() string {
+	if v := strings.ToLower(strings.TrimSpace(d.TraceExporter)); v != "" {
+		return v
+	}
+	return "none"
 }
 
 // Warnings lists settings that are valid but probably not what the operator

@@ -95,6 +95,16 @@ type DialConfig struct {
 	// leader-elected replica and no external policy editors). Leave false to
 	// fail closed.
 	AllowUnconditionalPolicyWrites bool
+
+	// Optional REST resilience. Every field defaults to disabled so existing
+	// DialConfig literals keep the historical behaviour. When left zero,
+	// NewConnection also reads the QUMULO_REST_* environment switches.
+	EnableCache     bool
+	Cache           CacheConfig
+	EnableBreaker   bool
+	Breaker         BreakerConfig
+	EnableAdmission bool
+	Admission       AdmissionConfig
 }
 
 // Connection is a concurrent-safe Qumulo REST client.
@@ -118,6 +128,11 @@ type Connection struct {
 	// conditional policy write without changing the ETag, i.e. If-Match cannot
 	// detect concurrent writers. Later mutations then require the opt-in.
 	policyValidatorsIneffective bool
+
+	// Optional REST resilience components; nil means disabled.
+	cache     *InventoryCache[cachedGETResponse]
+	breaker   *CircuitBreaker
+	admission *AdmissionController
 }
 
 type loginCall struct {
@@ -132,6 +147,14 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 	}
 	if !cfg.Credentials.HasToken() && !cfg.Credentials.HasPassword() {
 		return nil, fmt.Errorf("qumulo credentials: provide an access token or username/password")
+	}
+	cfg, err := applyRESTResilienceEnv(cfg)
+	if err != nil {
+		return nil, err
+	}
+	resilience, err := newRESTResilience(cfg)
+	if err != nil {
+		return nil, err
 	}
 	port := cfg.RESTPort
 	if port == "" {
@@ -242,6 +265,9 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 		timeout:                        timeout,
 		policyIfMatchVerified:          cfg.PolicyIfMatchVerified,
 		allowUnconditionalPolicyWrites: cfg.AllowUnconditionalPolicyWrites,
+		cache:                          resilience.cache,
+		breaker:                        resilience.breaker,
+		admission:                      resilience.admission,
 	}
 	if cfg.Credentials.HasToken() {
 		c.bearer = strings.TrimSpace(cfg.Credentials.Token)
@@ -303,6 +329,15 @@ func (c *Connection) ValidateDedicatedGrantKey() error {
 	return nil
 }
 
+// DedicatedGrantKey returns a defensive copy of the validated dedicated
+// grant.key material for hardened grant stores and rotation records.
+func (c *Connection) DedicatedGrantKey() ([]byte, error) {
+	if err := c.ValidateDedicatedGrantKey(); err != nil {
+		return nil, err
+	}
+	return []byte(c.creds.GrantKey), nil
+}
+
 // DoJSON performs a JSON REST call with retry, context, and 401 re-login.
 //
 // Automatic retries are limited to operations whose request can be replayed
@@ -329,6 +364,36 @@ func (c *Connection) DoJSON(ctx context.Context, method, pth string, query url.V
 // doRequest also carries opaque encrypted file data. Only the response
 // decoder and media type differ from ordinary JSON API requests.
 func (c *Connection) doRequest(ctx context.Context, method, pth string, query url.Values, headers http.Header, body []byte, mediaType string, out any) (http.Header, error) {
+	if c.cache != nil {
+		if cacheableGET(method, pth, mediaType, body) {
+			key := requestCacheKey(method, pth, query, headers)
+			cached, err := c.cache.GetOrLoad(ctx, key, func(loadCtx context.Context) (cachedGETResponse, error) {
+				hdr, respBody, err := c.executeWithResilience(loadCtx, method, pth, query, headers, body, mediaType)
+				if err != nil {
+					return cachedGETResponse{}, err
+				}
+				return cachedGETResponse{header: cloneHeader(hdr), body: append([]byte(nil), respBody...)}, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			return decodeRESTResponse(cloneHeader(cached.header), cached.body, pth, mediaType, out)
+		}
+		if isMutatingMethod(method) {
+			// Invalidate before and after a write so a concurrent GET cannot
+			// leave stale data behind even if the write fails ambiguously.
+			c.cache.Clear()
+			defer c.cache.Clear()
+		}
+	}
+	hdr, respBody, err := c.executeWithResilience(ctx, method, pth, query, headers, body, mediaType)
+	if err != nil {
+		return hdr, err
+	}
+	return decodeRESTResponse(hdr, respBody, pth, mediaType, out)
+}
+
+func (c *Connection) executeRequest(ctx context.Context, method, pth string, query url.Values, headers http.Header, body []byte, mediaType string) (http.Header, []byte, error) {
 	u := *c.baseURL
 	// File refs are a single segment with slashes percent-encoded
 	// (`/v1/files/%2Fk8s-buckets%2Fname/info/attributes`). Set Path +
@@ -356,12 +421,12 @@ func (c *Connection) doRequest(ctx context.Context, method, pth string, query ur
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			if err := sleepBackoff(ctx, attempt); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		// Core's file data PUT consumes octets but returns JSON. Only
 		// a data GET returns the raw contents of the file.
@@ -380,18 +445,18 @@ func (c *Connection) doRequest(ctx context.Context, method, pth string, query ur
 			}
 		}
 		if err := c.authorize(ctx, req); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		resp, err := c.http.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, nil, ctx.Err()
 			}
 			lastErr = fmt.Errorf("qumulo request: %w", err)
 			c.log.Debug("qumulo transport error", "method", method, "path", pth, "err", err, "attempt", attempt)
 			if !retryable {
-				return nil, lastErr
+				return nil, nil, lastErr
 			}
 			continue
 		}
@@ -402,10 +467,10 @@ func (c *Connection) doRequest(ctx context.Context, method, pth string, query ur
 			respBody, err = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 			_ = resp.Body.Close()
 			if err != nil {
-				return resp.Header, fmt.Errorf("read file data: %w", err)
+				return resp.Header, nil, fmt.Errorf("read file data: %w", err)
 			}
 			if len(respBody) > 1<<20 || resp.StatusCode != http.StatusOK {
-				return resp.Header, fmt.Errorf("invalid file data response")
+				return resp.Header, nil, fmt.Errorf("invalid file data response")
 			}
 		} else {
 			var readErr error
@@ -413,14 +478,14 @@ func (c *Connection) doRequest(ctx context.Context, method, pth string, query ur
 			_ = resp.Body.Close()
 			if readErr != nil && resp.StatusCode < 400 {
 				// Never decode a truncated or unreadable success body.
-				return resp.Header, fmt.Errorf("qumulo response from %s: %w", pth, readErr)
+				return resp.Header, nil, fmt.Errorf("qumulo response from %s: %w", pth, readErr)
 			}
 		}
 
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized && c.creds.HasPassword() && !relogged:
 			if err := c.relogin(ctx); err != nil {
-				return resp.Header, err
+				return resp.Header, nil, err
 			}
 			// A 401 is known not to have committed the request, so even a POST
 			// may be replayed once after refreshing the session.
@@ -431,28 +496,21 @@ func (c *Connection) doRequest(ctx context.Context, method, pth string, query ur
 			lastErr = parseAPIError(resp.StatusCode, respBody)
 			c.log.Debug("qumulo retryable status", "status", resp.StatusCode, "class", lastErr.(*APIError).ErrorClass, "attempt", attempt)
 			if !retryable {
-				return resp.Header, lastErr
+				return resp.Header, nil, lastErr
 			}
 			continue
 		case resp.StatusCode >= 400:
-			return resp.Header, parseAPIError(resp.StatusCode, respBody)
+			return resp.Header, nil, parseAPIError(resp.StatusCode, respBody)
 		case resp.StatusCode >= 300:
-			return resp.Header, parseAPIError(resp.StatusCode, respBody)
+			return resp.Header, nil, parseAPIError(resp.StatusCode, respBody)
 		default:
-			if raw, ok := out.(*[]byte); ok && accept == "application/octet-stream" {
-				*raw = respBody
-			} else if out != nil && len(respBody) > 0 {
-				if err := json.Unmarshal(respBody, out); err != nil {
-					return resp.Header, fmt.Errorf("decode response from %s: %w", pth, err)
-				}
-			}
-			return resp.Header, nil
+			return resp.Header, respBody, nil
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("qumulo request failed after retries")
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
 // replaySafeMethod reflects the semantics of the Qumulo calls made by this

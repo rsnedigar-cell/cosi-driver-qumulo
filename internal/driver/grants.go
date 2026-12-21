@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/cipher"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"path"
 
@@ -154,9 +155,11 @@ func readGrant(ctx context.Context, conn *qumulo.Connection, local *qumulo.Local
 }
 
 type grantRecord struct {
-	file  string
-	aead  cipher.AEAD
-	saved *qumulo.AccessKey
+	file        string
+	aead        cipher.AEAD
+	secretStore *SecretGrantStore
+	secretKey   string
+	saved       *qumulo.AccessKey
 }
 
 // requireGrantKey enforces the dedicated grant.key policy before a grant
@@ -185,7 +188,14 @@ func (d *Driver) grantRecordFor(conn *qumulo.Connection, local *qumulo.LocalUser
 	if err != nil {
 		return nil, err
 	}
-	return &grantRecord{file: file, aead: aead}, nil
+	record := &grantRecord{file: file, aead: aead}
+	if store, serr := d.grantSecretStoreFor(conn); serr != nil {
+		return nil, serr
+	} else if store != nil {
+		record.secretStore = store
+		record.secretKey = file
+	}
+	return record, nil
 }
 
 // Validate persisted state before changing the policy or ACL. In particular
@@ -195,7 +205,7 @@ func (d *Driver) openGrant(ctx context.Context, conn *qumulo.Connection, local *
 	if err != nil {
 		return nil, err
 	}
-	record.saved, err = readGrant(ctx, conn, local, record.file, record.aead)
+	record.saved, err = d.readGrantByRecord(ctx, conn, local, record)
 	return record, err
 }
 
@@ -203,7 +213,7 @@ func (d *Driver) openGrant(ctx context.Context, conn *qumulo.Connection, local *
 // once. Persist and authenticate it before the response can leave this
 // process. A cancellation, lost response, competing writer or ambiguous
 // key POST never triggers a sweep of potentially delivered credentials.
-func (r *grantRecord) issueAccessKey(ctx context.Context, conn *qumulo.Connection, local *qumulo.LocalUser) (*qumulo.AccessKey, error) {
+func (d *Driver) issueAccessKey(ctx context.Context, conn *qumulo.Connection, local *qumulo.LocalUser, r *grantRecord) (*qumulo.AccessKey, error) {
 	if r.saved != nil {
 		return r.saved, nil
 	}
@@ -217,8 +227,8 @@ func (r *grantRecord) issueAccessKey(ctx context.Context, conn *qumulo.Connectio
 	// Finish persisting even when the caller has disconnected.
 	cctx, cancel := accessKeyCleanupContext(ctx)
 	defer cancel()
-	writeErr := conn.CreateGrantRecord(cctx, r.file, r.aead, k)
-	saved, err := readGrant(cctx, conn, local, r.file, r.aead)
+	writeErr := d.persistGrantByRecord(cctx, conn, r, k)
+	saved, err := d.readGrantByRecord(cctx, conn, local, r)
 	if err != nil {
 		return nil, err
 	}
@@ -231,9 +241,27 @@ func (r *grantRecord) issueAccessKey(ctx context.Context, conn *qumulo.Connectio
 	return saved, nil
 }
 
-func (d *Driver) clearGrant(ctx context.Context, conn *qumulo.Connection, username, authID string) error {
+func (d *Driver) clearGrant(ctx context.Context, conn *qumulo.Connection, username, authID, bucketName string) error {
+	if d.grantRotationEnabled() {
+		if err := d.revokeRotatedGrant(ctx, conn, username, authID, bucketName); err != nil {
+			return err
+		}
+	}
 	dir := d.grantDir(username, authID)
-	if err := conn.DeleteGrantRecord(ctx, path.Join(dir, grantRecordName)); err != nil {
+	file := path.Join(dir, grantRecordName)
+	if store, err := d.grantSecretStoreFor(conn); err != nil {
+		return err
+	} else if store != nil {
+		_, rev, lerr := store.LoadGrantRecord(ctx, file)
+		if lerr == nil {
+			if derr := store.DeleteGrantRecord(ctx, file, rev); derr != nil && !errors.Is(derr, ErrGrantRecordNotFound) {
+				return derr
+			}
+		} else if !errors.Is(lerr, ErrGrantRecordNotFound) {
+			return lerr
+		}
+	}
+	if err := conn.DeleteGrantRecord(ctx, file); err != nil {
 		return err
 	}
 	return removeReceipt(ctx, conn, dir)

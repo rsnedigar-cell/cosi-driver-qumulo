@@ -108,6 +108,16 @@ func loadConfig(args []string) (config.Driver, int, error) {
 	fs.StringVar(&cfg.LeaderElectionNamespace, "leader-election-namespace", cfg.LeaderElectionNamespace, "namespace of the leader-election Lease (defaults to --secret-namespace) ("+config.EnvLeaderElectionNamespace+")")
 	fs.StringVar(&cfg.LeaderElectionLeaseName, "leader-election-lease-name", cfg.LeaderElectionLeaseName, "name of the leader-election Lease ("+config.EnvLeaderElectionLeaseName+")")
 	fs.StringVar(&cfg.LeaderElectionIdentity, "leader-election-identity", cfg.LeaderElectionIdentity, "leader-election holder identity for this replica (defaults to POD_NAME or hostname) ("+config.EnvLeaderElectionIdentity+")")
+	fs.BoolVar(&cfg.EnableGrantRotation, "enable-grant-rotation", cfg.EnableGrantRotation, "enable hardened two-key grant rotation state ("+config.EnvEnableGrantRotation+")")
+	fs.StringVar(&cfg.GrantRotationStateDir, "grant-rotation-state-dir", cfg.GrantRotationStateDir, "directory for durable grant rotation state ("+config.EnvGrantRotationStateDir+")")
+	fs.StringVar(&cfg.GrantSecretFileDir, "grant-secret-file-dir", cfg.GrantSecretFileDir, "directory for the file-backed off-filesystem grant secret store ("+config.EnvGrantSecretFileDir+")")
+	fs.BoolVar(&cfg.EnableGuardrails, "enable-guardrails", cfg.EnableGuardrails, "enable policy guardrail evaluation before bucket/grant mutations ("+config.EnvEnableGuardrails+")")
+	fs.StringVar(&cfg.GuardrailProfile, "guardrail-profile", cfg.GuardrailProfile, "built-in guardrail compliance profile ("+config.EnvGuardrailProfile+")")
+	fs.BoolVar(&cfg.EnableAudit, "enable-audit", cfg.EnableAudit, "enable signed durable audit events for mutating RPCs ("+config.EnvEnableAudit+")")
+	fs.StringVar(&cfg.AuditFile, "audit-file", cfg.AuditFile, "signed audit log file (or directory) path ("+config.EnvAuditFile+")")
+	fs.StringVar(&cfg.AuditSigningKeyFile, "audit-signing-key-file", cfg.AuditSigningKeyFile, "file containing the audit signing key ("+config.EnvAuditSigningKeyFile+")")
+	fs.BoolVar(&cfg.EnableTracing, "enable-tracing", cfg.EnableTracing, "enable gRPC server span tracing ("+config.EnvEnableTracing+")")
+	fs.StringVar(&cfg.TraceExporter, "trace-exporter", cfg.TraceExporter, "trace exporter: none, memory, or otlp ("+config.EnvTraceExporter+")")
 	fs.DurationVar(&cfg.LeaseDuration, "leader-election-lease-duration", cfg.LeaseDuration, "leader-election Lease duration ("+config.EnvLeaderElectionLeaseDuration+")")
 	fs.DurationVar(&cfg.RenewDeadline, "leader-election-renew-deadline", cfg.RenewDeadline, "leader-election renew deadline ("+config.EnvLeaderElectionRenewDeadline+")")
 	fs.DurationVar(&cfg.RetryPeriod, "leader-election-retry-period", cfg.RetryPeriod, "leader-election retry period ("+config.EnvLeaderElectionRetryPeriod+")")
@@ -124,6 +134,12 @@ func loadConfig(args []string) (config.Driver, int, error) {
 	cfg.LeaderElectionNamespace = strings.TrimSpace(cfg.LeaderElectionNamespace)
 	cfg.LeaderElectionLeaseName = strings.TrimSpace(cfg.LeaderElectionLeaseName)
 	cfg.LeaderElectionIdentity = strings.TrimSpace(cfg.LeaderElectionIdentity)
+	cfg.GrantRotationStateDir = strings.TrimSpace(cfg.GrantRotationStateDir)
+	cfg.GrantSecretFileDir = strings.TrimSpace(cfg.GrantSecretFileDir)
+	cfg.GuardrailProfile = strings.TrimSpace(cfg.GuardrailProfile)
+	cfg.AuditFile = strings.TrimSpace(cfg.AuditFile)
+	cfg.AuditSigningKeyFile = strings.TrimSpace(cfg.AuditSigningKeyFile)
+	cfg.TraceExporter = strings.ToLower(strings.TrimSpace(cfg.TraceExporter))
 	if envErr != nil {
 		return cfg, *v, envErr
 	}
@@ -204,13 +220,26 @@ func main() {
 		log.Error("invalid legacy bucket bindings", "err", err)
 		os.Exit(2)
 	}
+	if err := d.InitEnterprise(); err != nil {
+		log.Error("invalid enterprise configuration", "err", err)
+		os.Exit(2)
+	}
+	shutdownEnterprise := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := d.ShutdownEnterprise(shutdownCtx); err != nil {
+			log.Error("enterprise shutdown failed", "err", err)
+		}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if cfg.LeaderElectionEnabled {
 		if err := serveWithLeaderElection(ctx, stop, cfg, d, log); err != nil {
 			log.Error("server exited", "err", err)
+			shutdownEnterprise()
 			os.Exit(1)
 		}
+		shutdownEnterprise()
 		return
 	}
 	// /readyz is meaningful even without election: it reports shutdown
@@ -218,8 +247,10 @@ func main() {
 	readiness := driver.NewReadinessChecker(driver.ReadinessOptions{Probe: readinessProbeFor(cfg, d)})
 	if err := driver.ListenAndServeWithOptions(ctx, cfg.Address, cfg.MetricsAddress, d, log, driver.ServerOptions{Readiness: readiness}); err != nil {
 		log.Error("server exited", "err", err)
+		shutdownEnterprise()
 		os.Exit(1)
 	}
+	shutdownEnterprise()
 }
 
 // readinessProbeFor returns the cluster reachability probe for /readyz, or

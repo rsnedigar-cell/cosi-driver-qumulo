@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/reflection"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/observability"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
@@ -429,9 +430,18 @@ func ListenAndServeWithOptions(ctx context.Context, addr, metricsAddr string, d 
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 
-	s := grpc.NewServer(
+	serverOpts := []grpc.ServerOption{
 		grpc.UnaryInterceptor(d.metrics.UnaryInterceptor(log)),
-	)
+	}
+	if tracer := d.tracingTracer(); tracer != nil {
+		serverOpts = []grpc.ServerOption{
+			grpc.ChainUnaryInterceptor(
+				d.metrics.UnaryInterceptor(log),
+				observability.UnaryServerTracingInterceptor(tracer),
+			),
+		}
+	}
+	s := grpc.NewServer(serverOpts...)
 	cosi.RegisterIdentityServer(s, d)
 	cosi.RegisterProvisionerServer(s, d)
 	hs := health.NewServer()

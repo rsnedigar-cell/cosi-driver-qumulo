@@ -37,6 +37,16 @@ func setSwitchEnv(t *testing.T, kv map[string]string) {
 		config.EnvLeaderElectionLeaseDuration,
 		config.EnvLeaderElectionRenewDeadline,
 		config.EnvLeaderElectionRetryPeriod,
+		config.EnvEnableGrantRotation,
+		config.EnvGrantRotationStateDir,
+		config.EnvGrantSecretFileDir,
+		config.EnvEnableGuardrails,
+		config.EnvGuardrailProfile,
+		config.EnvEnableAudit,
+		config.EnvAuditFile,
+		config.EnvAuditSigningKeyFile,
+		config.EnvEnableTracing,
+		config.EnvTraceExporter,
 		"POD_NAMESPACE",
 		"POD_NAME",
 		"HOSTNAME",
@@ -73,6 +83,49 @@ func TestLoadConfigReadsPackagedEnv(t *testing.T) {
 		cfg.LeaderElectionLeaseName != "cosi-driver-qumulo-leader" || cfg.LeaderElectionIdentity != "pod-0" ||
 		cfg.LeaseDuration.String() != "20s" || cfg.RenewDeadline.String() != "12s" || cfg.RetryPeriod.String() != "3s" {
 		t.Fatalf("leader election env not applied: %+v", cfg)
+	}
+}
+
+func TestLoadConfigReadsEnterpriseEnvAndFlags(t *testing.T) {
+	setSwitchEnv(t, map[string]string{
+		"QUMULO_COSI_ENABLE_GRANT_ROTATION":    "true",
+		"QUMULO_COSI_GRANT_ROTATION_STATE_DIR": "/var/lib/cosi/rotation",
+		"QUMULO_COSI_GRANT_SECRET_FILE_DIR":    "/var/lib/cosi/grants",
+		"QUMULO_COSI_ENABLE_GUARDRAILS":        "true",
+		"QUMULO_COSI_GUARDRAIL_PROFILE":        "hipaa",
+		"QUMULO_COSI_ENABLE_AUDIT":             "true",
+		"QUMULO_COSI_AUDIT_FILE":               "/var/log/cosi/audit.jsonl",
+		"QUMULO_COSI_AUDIT_SIGNING_KEY_FILE":   "/etc/cosi/audit.key",
+		"QUMULO_COSI_ENABLE_TRACING":           "true",
+		"QUMULO_COSI_TRACE_EXPORTER":           "memory",
+	})
+	cfg, _, err := loadConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.EnableGrantRotation || cfg.GrantRotationStateDir != "/var/lib/cosi/rotation" ||
+		cfg.GrantSecretFileDir != "/var/lib/cosi/grants" || !cfg.EnableGuardrails ||
+		cfg.GuardrailProfile != "hipaa" || !cfg.EnableAudit ||
+		cfg.AuditFile != "/var/log/cosi/audit.jsonl" || cfg.AuditSigningKeyFile != "/etc/cosi/audit.key" ||
+		!cfg.EnableTracing || cfg.TraceExporter != "memory" {
+		t.Fatalf("enterprise env not applied: %+v", cfg)
+	}
+	setSwitchEnv(t, nil)
+	cfg, _, err = loadConfig([]string{
+		"--enable-guardrails",
+		"--guardrail-profile", "standard",
+		"--enable-tracing",
+		"--trace-exporter", "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.EnableGuardrails || cfg.GuardrailProfile != "standard" || !cfg.EnableTracing || cfg.TraceExporter != "none" {
+		t.Fatalf("enterprise flags not applied: %+v", cfg)
+	}
+	setSwitchEnv(t, nil)
+	if _, _, err := loadConfig([]string{"--enable-tracing", "--trace-exporter", "jaeger"}); !errors.Is(err, config.ErrInvalidDriverConfig) {
+		t.Fatalf("invalid trace exporter flag must fail: %v", err)
 	}
 }
 

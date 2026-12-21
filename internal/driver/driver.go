@@ -60,6 +60,10 @@ type Driver struct {
 	// legacyBindings holds the richer verified bindings (including the
 	// verified root path) produced by the migration helper in migration.go.
 	legacyBindings map[string]LegacyBucketBinding
+
+	// enterprise holds optional Wave B-F components initialized by
+	// InitEnterprise; nil when every opt-in feature is off.
+	enterprise *enterpriseRuntime
 }
 
 func New(cfg config.Driver, secrets config.SecretReader, log *slog.Logger, metrics *Metrics) *Driver {
@@ -69,7 +73,7 @@ func New(cfg config.Driver, secrets config.SecretReader, log *slog.Logger, metri
 	if metrics == nil {
 		metrics = NewMetrics()
 	}
-	return &Driver{
+	d := &Driver{
 		cfg:     cfg,
 		log:     log,
 		cache:   qumulo.NewCache(16),
@@ -77,6 +81,12 @@ func New(cfg config.Driver, secrets config.SecretReader, log *slog.Logger, metri
 		metrics: metrics,
 		pending: newPendingCreates(),
 	}
+	// Construct opt-in components eagerly so direct library callers (as well
+	// as main, which calls InitEnterprise to surface errors at startup) get
+	// the same runtime wiring. An initialization error is retried and
+	// reported by the explicit InitEnterprise call.
+	_ = d.InitEnterprise()
+	return d
 }
 
 func (d *Driver) DriverGetInfo(_ context.Context, _ *cosi.DriverGetInfoRequest) (*cosi.DriverGetInfoResponse, error) {
@@ -212,7 +222,12 @@ func (d *Driver) resolveCreateBucketTarget(class config.Class, requestName strin
 	return derived, naming.RootPath(class.BasePath, derived), nil
 }
 
-func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateBucketRequest) (*cosi.DriverCreateBucketResponse, error) {
+func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateBucketRequest) (resp *cosi.DriverCreateBucketResponse, err error) {
+	defer func() {
+		if aerr := d.finishMutationAudit(ctx, "create_bucket", req.GetName(), err); aerr != nil && err == nil {
+			err = status.Errorf(codes.Internal, "audit append failed: %v", aerr)
+		}
+	}()
 	ctx, leadershipCancel := d.bindLeadershipContext(ctx)
 	defer leadershipCancel()
 	if req.GetName() == "" {
@@ -241,6 +256,9 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 	// for a derived name, and refuses a bucket whose marker does not match.
 	name, wantPath, err := d.resolveCreateBucketTarget(class, req.GetName())
 	if err != nil {
+		return nil, err
+	}
+	if err := d.evaluateProvisionGuardrail(ctx, conn, class, "create_bucket", req.GetName(), wantPath); err != nil {
 		return nil, err
 	}
 	if err := conn.RequirePolicyWriter(); err != nil {
@@ -342,7 +360,7 @@ func (d *Driver) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateB
 		d.rollbackCreate(ctx, conn, spec, key, attrs.ID, created.CreationTime)
 		return nil, toStatus(fmt.Errorf("record bucket registration: %w", err))
 	}
-	resp, err := d.finishCreate(ctx, conn, class, spec, key, created, attrs, true)
+	resp, err = d.finishCreate(ctx, conn, class, spec, key, created, attrs, true)
 	if err == nil {
 		d.log.Info("created bucket", "bucket", name, "path", wantPath, "endpoint", class.Endpoint)
 	}
@@ -672,7 +690,12 @@ func s3BucketInfo(class config.Class) *cosi.Protocol {
 	}
 }
 
-func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteBucketRequest) (*cosi.DriverDeleteBucketResponse, error) {
+func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteBucketRequest) (resp *cosi.DriverDeleteBucketResponse, err error) {
+	defer func() {
+		if aerr := d.finishMutationAudit(ctx, "delete_bucket", req.GetBucketId(), err); aerr != nil && err == nil {
+			err = status.Errorf(codes.Internal, "audit append failed: %v", aerr)
+		}
+	}()
 	ctx, leadershipCancel := d.bindLeadershipContext(ctx)
 	defer leadershipCancel()
 	if req.GetBucketId() == "" {
@@ -693,6 +716,9 @@ func (d *Driver) DriverDeleteBucket(ctx context.Context, req *cosi.DriverDeleteB
 	}
 	conn, class, err := d.connect(ctx, class)
 	if err != nil {
+		return nil, err
+	}
+	if err := d.evaluateDeletionGuardrail(ctx, req.GetBucketId(), id.RootPath); err != nil {
 		return nil, err
 	}
 
@@ -894,7 +920,12 @@ func validatePurgeRoot(root string) error {
 	return nil
 }
 
-func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGrantBucketAccessRequest) (*cosi.DriverGrantBucketAccessResponse, error) {
+func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGrantBucketAccessRequest) (resp *cosi.DriverGrantBucketAccessResponse, err error) {
+	defer func() {
+		if aerr := d.finishMutationAudit(ctx, "grant_bucket_access", req.GetBucketId(), err); aerr != nil && err == nil {
+			err = status.Errorf(codes.Internal, "audit append failed: %v", aerr)
+		}
+	}()
 	ctx, leadershipCancel := d.bindLeadershipContext(ctx)
 	defer leadershipCancel()
 	if req.GetBucketId() == "" || req.GetName() == "" {
@@ -953,6 +984,9 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 		}
 	}
 
+	if err := d.evaluateProvisionGuardrail(ctx, conn, class, "grant_bucket_access", req.GetBucketId(), root); err != nil {
+		return nil, err
+	}
 	username := naming.Username(req.GetBucketId(), req.GetName())
 	unlock, err := objectLocks.Lock(ctx, accessLockKey(conn, username))
 	if err != nil {
@@ -964,9 +998,16 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 	if err != nil {
 		return nil, toStatus(err)
 	}
-	record, err := d.openGrant(ctx, conn, local, req.GetBucketId())
-	if err != nil {
-		return nil, toStatus(err)
+	var record *grantRecord
+	if d.grantRotationEnabled() {
+		if err := d.preflightRotatedGrant(ctx, conn, local, id.BucketName); err != nil {
+			return nil, toStatus(err)
+		}
+	} else {
+		record, err = d.openGrant(ctx, conn, local, req.GetBucketId())
+		if err != nil {
+			return nil, toStatus(err)
+		}
 	}
 	err = d.upsertGrant(ctx, conn, local, id, class)
 	if err != nil {
@@ -978,7 +1019,17 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 		return nil, toStatus(fmt.Errorf("grant filesystem access on %s: %w", root, err))
 	}
 
-	key, err := record.issueAccessKey(ctx, conn, local)
+	var key *qumulo.AccessKey
+	if d.grantRotationEnabled() {
+		key, err = d.issueRotatedGrantKey(ctx, conn, local, id.BucketName)
+		if err == nil {
+			cctx, cancel := accessKeyCleanupContext(ctx)
+			err = d.storeRotatedGrantCredential(cctx, conn, local, req.GetBucketId(), key)
+			cancel()
+		}
+	} else {
+		key, err = d.issueAccessKey(ctx, conn, local, record)
+	}
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -1039,7 +1090,12 @@ func verifiedBucketRoot(ctx context.Context, conn *qumulo.Connection, id naming.
 	return b.Path, nil
 }
 
-func (d *Driver) DriverRevokeBucketAccess(ctx context.Context, req *cosi.DriverRevokeBucketAccessRequest) (*cosi.DriverRevokeBucketAccessResponse, error) {
+func (d *Driver) DriverRevokeBucketAccess(ctx context.Context, req *cosi.DriverRevokeBucketAccessRequest) (resp *cosi.DriverRevokeBucketAccessResponse, err error) {
+	defer func() {
+		if aerr := d.finishMutationAudit(ctx, "revoke_bucket_access", req.GetBucketId(), err); aerr != nil && err == nil {
+			err = status.Errorf(codes.Internal, "audit append failed: %v", aerr)
+		}
+	}()
 	ctx, leadershipCancel := d.bindLeadershipContext(ctx)
 	defer leadershipCancel()
 	if req.GetBucketId() == "" || req.GetAccountId() == "" {
@@ -1069,6 +1125,9 @@ func (d *Driver) DriverRevokeBucketAccess(ctx context.Context, req *cosi.DriverR
 	}
 	conn, _, err := d.connect(ctx, class)
 	if err != nil {
+		return nil, err
+	}
+	if err := d.evaluateDeletionGuardrail(ctx, req.GetBucketId(), bid.RootPath); err != nil {
 		return nil, err
 	}
 	unlock, err := objectLocks.Lock(ctx, accessLockKey(conn, aid.Username))
@@ -1176,7 +1235,7 @@ func (d *Driver) DriverRevokeBucketAccess(ctx context.Context, req *cosi.DriverR
 			return nil, toStatus(err)
 		}
 	}
-	if err := d.clearGrant(ctx, conn, aid.Username, authID); err != nil {
+	if err := d.clearGrant(ctx, conn, aid.Username, authID, bid.BucketName); err != nil {
 		return nil, toStatus(err)
 	}
 	d.log.Info("revoked bucket access", "bucket", bid.BucketName, "user", aid.Username)
@@ -1203,7 +1262,7 @@ func (d *Driver) revokeLegacy(ctx context.Context, conn *qumulo.Connection, buck
 			if err != nil {
 				return nil, toStatus(err)
 			}
-			saved, err := conn.ReadGrantRecord(ctx, record.file, record.aead)
+			saved, err := d.readSavedGrantRecord(ctx, conn, record)
 			if err != nil {
 				return nil, toStatus(err)
 			}
@@ -1262,7 +1321,7 @@ func (d *Driver) revokeLegacy(ctx context.Context, conn *qumulo.Connection, buck
 		}
 	}
 	if user != nil {
-		if err := d.clearGrant(ctx, conn, aid.Username, user.ID); err != nil {
+		if err := d.clearGrant(ctx, conn, aid.Username, user.ID, bid.BucketName); err != nil {
 			return nil, toStatus(err)
 		}
 	}
