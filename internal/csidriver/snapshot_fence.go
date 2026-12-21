@@ -51,12 +51,21 @@ import (
 //     FinalizeReservation, then release the fence. On failure before
 //     finalization, ReleaseReservation frees the name. The fence MUST be
 //     acquired before reserving: BeginVolumeDeletion arbitrates on the
-//     fence record with CAS, and checks reservations as a second line of
-//     defense.
+//     fence record with CAS, checks reservations as a second line of
+//     defense, and re-checks ListVolumeSnapshots under the deleting
+//     fence as a third. Taking over an expired unfinalized reservation
+//     first reconciles Core (ListVolumeSnapshots on the original source
+//     directory): a timed-out POST that did commit is finalized and
+//     returned (same source) or conflicts (different source) instead of
+//     being silently overwritten.
 //   - DeleteVolume: CheckVolumeDeletionAllowed unconditionally (not
 //     gated on SnapshotsEnabled), then BeginVolumeDeletion (re-checking
 //     afterwards is safe: the check ignores the caller's own deletion
-//     fence), deletion, and ReleaseVolumeDeletion on every exit path.
+//     fence), deletion, RenewVolumeDeletion while an asynchronous
+//     tree-delete is still running, and CompleteVolumeDeletion with
+//     treeDeleteTerminal=true only once Core confirms a terminal state.
+//     A non-terminal complete keeps the deletion claim non-reclaimable
+//     (even past its lease) until the terminal complete releases it.
 //   - DeleteSnapshot: once Core deletion is confirmed gone,
 //     ReleaseReservation frees the name for reuse.
 //
@@ -94,6 +103,10 @@ var (
 	// ErrVolumeHasSnapshots reports driver-managed snapshots on a
 	// volume that is about to be deleted.
 	ErrVolumeHasSnapshots = errors.New("volume has driver-created snapshots")
+	// ErrVolumeDeletionNotTerminal reports an attempted release of a
+	// deletion fence whose asynchronous tree-delete has not reached a
+	// terminal Core state. The deletion claim is retained.
+	ErrVolumeDeletionNotTerminal = errors.New("volume deletion is not terminal")
 
 	// ErrFenceAlreadyExists is returned by SnapshotFenceStore
 	// CreateExclusive when the key already exists.
@@ -359,12 +372,18 @@ type volumeFenceRecord struct {
 	Holders            map[string]volumeFenceHolder `json:"holders,omitempty"`
 	DeletingOwnerID    string                       `json:"deleting_owner_id,omitempty"`
 	DeletingLeaseUntil time.Time                    `json:"deleting_lease_until,omitempty"`
-	UpdatedAt          time.Time                    `json:"updated_at"`
+	// DeletingTreeDeleteActive is set by a non-terminal
+	// CompleteVolumeDeletion: an asynchronous tree-delete is still
+	// running in Core, so the deletion claim stays non-reclaimable
+	// even after DeletingLeaseUntil passes, until a terminal complete
+	// releases it.
+	DeletingTreeDeleteActive bool      `json:"deleting_tree_delete_active,omitempty"`
+	UpdatedAt                time.Time `json:"updated_at"`
 }
 
-// prune drops expired holders and an expired deletion claim. It reports
-// whether anything changed.
-func (r *volumeFenceRecord) prune(now time.Time) bool {
+// pruneHolders drops expired snapshot holders. It reports whether
+// anything changed.
+func (r *volumeFenceRecord) pruneHolders(now time.Time) bool {
 	changed := false
 	for owner, h := range r.Holders {
 		if !h.LeaseUntil.After(now) {
@@ -372,7 +391,16 @@ func (r *volumeFenceRecord) prune(now time.Time) bool {
 			changed = true
 		}
 	}
-	if r.DeletingOwnerID != "" && !r.DeletingLeaseUntil.After(now) {
+	return changed
+}
+
+// prune drops expired holders and an expired deletion claim. A claim
+// whose tree-delete is still active (non-terminal) is retained even
+// past its lease: it cannot be reclaimed until the delete is terminal.
+// It reports whether anything changed.
+func (r *volumeFenceRecord) prune(now time.Time) bool {
+	changed := r.pruneHolders(now)
+	if r.DeletingOwnerID != "" && !r.DeletingTreeDeleteActive && !r.DeletingLeaseUntil.After(now) {
 		r.DeletingOwnerID = ""
 		r.DeletingLeaseUntil = time.Time{}
 		changed = true
@@ -382,7 +410,7 @@ func (r *volumeFenceRecord) prune(now time.Time) bool {
 
 // effectiveState derives the fence state at now without mutating r.
 func (r *volumeFenceRecord) effectiveState(now time.Time) SnapshotFenceState {
-	if r.DeletingOwnerID != "" && r.DeletingLeaseUntil.After(now) {
+	if r.DeletingOwnerID != "" && (r.DeletingTreeDeleteActive || r.DeletingLeaseUntil.After(now)) {
 		return FenceStateDeleting
 	}
 	for _, h := range r.Holders {
@@ -546,6 +574,61 @@ func fenceLostRace(err error) bool {
 	return errors.Is(err, ErrFenceAlreadyExists) || errors.Is(err, ErrFenceCASConflict)
 }
 
+// reservationSnapshotSuffix returns the Core name suffix recorded on an
+// existing reservation, deriving it from the CSI name if absent.
+func reservationSnapshotSuffix(existing SnapshotReservation, snapshotName string) string {
+	if existing.SnapshotSuffix != "" {
+		return existing.SnapshotSuffix
+	}
+	name := existing.SnapshotName
+	if name == "" {
+		name = snapshotName
+	}
+	return snapshotNameSuffix(name)
+}
+
+// findCoreSnapshotBySuffix reconciles Core for one directory: it returns
+// the driver snapshot whose name suffix matches, or nil when Core holds
+// none. A listing error is returned as-is; callers must fail closed
+// rather than assume the timed-out POST never committed.
+func (m *SnapshotFenceManager) findCoreSnapshotBySuffix(ctx context.Context, dirID, suffix string) (*qumulo.Snapshot, error) {
+	if strings.TrimSpace(suffix) == "" {
+		return nil, nil
+	}
+	snaps, err := m.store.ListVolumeSnapshots(ctx, dirID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range snaps {
+		if snaps[i].NameSuffix() == suffix {
+			matched := snaps[i]
+			return &matched, nil
+		}
+	}
+	return nil, nil
+}
+
+// finalizeReservationFromCore records a reconciled Core snapshot ID on
+// the existing (unfinalized) reservation via CAS, preserving the
+// original owner and source. It reports the finalized reservation on
+// success; a lost CAS race reports raceLost so the caller retries its
+// read-modify-write loop and observes the finalized outcome.
+func (m *SnapshotFenceManager) finalizeReservationFromCore(ctx context.Context, key string, existing SnapshotReservation, raw []byte, matched *qumulo.Snapshot) (finalized SnapshotReservation, raceLost bool, err error) {
+	finalized = existing
+	finalized.SnapshotID = matched.IDString()
+	replacement, encErr := encodeReservation(finalized)
+	if encErr != nil {
+		return SnapshotReservation{}, false, encErr
+	}
+	if casErr := m.store.UpdateIfMatch(ctx, key, raw, replacement); casErr == nil {
+		return finalized, false, nil
+	} else if fenceLostRace(casErr) {
+		return SnapshotReservation{}, true, nil
+	} else {
+		return SnapshotReservation{}, false, casErr
+	}
+}
+
 // ReserveSnapshotName durably claims snapshotName for sourceDirID before
 // any Core snapshot is created. Exactly one caller wins the claim.
 //
@@ -563,10 +646,19 @@ func fenceLostRace(err error) bool {
 //   - Same source, in flight under another owner's active lease:
 //     ErrSnapshotInProgress. Retry later; never create a duplicate.
 //   - Different source: ErrSnapshotNameConflict, unless the existing
-//     claim is an expired unfinalized (or released) one, which is
-//     reclaimed by CAS takeover under the caller's source.
-//   - Same source, expired unfinalized: CAS takeover; the previous
-//     owner loses the ability to finalize (ErrFenceOwnershipLost).
+//     claim is an expired unfinalized (or released) one with no Core
+//     snapshot behind it, which is reclaimed by CAS takeover under the
+//     caller's source. Before any takeover of an expired claim, Core
+//     is reconciled on the original source directory: if the original
+//     timed-out POST did create a snapshot with this name's suffix, the
+//     reservation is finalized with that ID and this caller is rejected
+//     with ErrSnapshotNameConflict instead of overwriting the claim.
+//   - Same source, expired unfinalized: Core is reconciled the same
+//     way. A committed snapshot is finalized and returned as the one
+//     true outcome; only when Core provably holds nothing is the claim
+//     taken over by CAS takeover (the previous owner then loses the
+//     ability to finalize, ErrFenceOwnershipLost). A Core listing
+//     error fails closed: no takeover without proof of absence.
 func (m *SnapshotFenceManager) ReserveSnapshotName(ctx context.Context, snapshotName, sourceDirID, ownerID string) (SnapshotReservation, error) {
 	if strings.TrimSpace(snapshotName) == "" || strings.TrimSpace(sourceDirID) == "" || strings.TrimSpace(ownerID) == "" {
 		return SnapshotReservation{}, fmt.Errorf("%w: snapshot name, source volume directory ID, and owner ID are required", ErrFenceInvalidArgument)
@@ -623,6 +715,34 @@ func (m *SnapshotFenceManager) ReserveSnapshotName(ctx context.Context, snapshot
 			}
 		case existing.SourceVolumeDirID != sourceDirID:
 			if existing.SnapshotID == "" && existing.leaseExpired(now) {
+				// Reconcile Core on the ORIGINAL source before any
+				// cross-source takeover: the expired owner's timed-out
+				// POST may have committed a snapshot with this suffix.
+				matched, recErr := m.findCoreSnapshotBySuffix(ctx, existing.SourceVolumeDirID, reservationSnapshotSuffix(existing, snapshotName))
+				if recErr != nil {
+					return SnapshotReservation{}, fmt.Errorf("cannot reconcile Core before taking over expired snapshot %q reservation: %w", snapshotName, recErr)
+				}
+				if matched != nil {
+					// The snapshot exists: finalize the original claim
+					// with its true ID and reject this conflicting
+					// source instead of overwriting the reservation.
+					if _, raceLost, finErr := m.finalizeReservationFromCore(ctx, key, existing, raw, matched); finErr != nil {
+						return SnapshotReservation{}, finErr
+					} else if raceLost {
+						continue
+					}
+					return SnapshotReservation{}, fmt.Errorf("%w: snapshot %q is claimed for directory %q and Core snapshot %s already exists for it", ErrSnapshotNameConflict, snapshotName, existing.SourceVolumeDirID, matched.IDString())
+				}
+				// Defense in depth: a Core snapshot with this suffix
+				// on the caller's own directory also means the name
+				// is taken in Core; never overwrite the claim.
+				callerMatched, callerErr := m.findCoreSnapshotBySuffix(ctx, sourceDirID, reservationSnapshotSuffix(existing, snapshotName))
+				if callerErr != nil {
+					return SnapshotReservation{}, fmt.Errorf("cannot reconcile Core before taking over expired snapshot %q reservation: %w", snapshotName, callerErr)
+				}
+				if callerMatched != nil {
+					return SnapshotReservation{}, fmt.Errorf("%w: snapshot %q suffix already exists in Core as snapshot %s on directory %q", ErrSnapshotNameConflict, snapshotName, callerMatched.IDString(), sourceDirID)
+				}
 				desired.CreatedAt = now
 				desired.LeaseUntil = now.Add(m.ttl())
 				replacement, encErr := encodeReservation(desired)
@@ -644,6 +764,25 @@ func (m *SnapshotFenceManager) ReserveSnapshotName(ctx context.Context, snapshot
 		case existing.OwnerID == ownerID:
 			return existing, nil
 		case existing.leaseExpired(now):
+			// Reconcile Core before takeover: the expired owner's
+			// timed-out POST may have committed a snapshot with this
+			// suffix even though it never finalized the reservation.
+			matched, recErr := m.findCoreSnapshotBySuffix(ctx, existing.SourceVolumeDirID, reservationSnapshotSuffix(existing, snapshotName))
+			if recErr != nil {
+				return SnapshotReservation{}, fmt.Errorf("cannot reconcile Core before taking over expired snapshot %q reservation: %w", snapshotName, recErr)
+			}
+			if matched != nil {
+				finalized, raceLost, finErr := m.finalizeReservationFromCore(ctx, key, existing, raw, matched)
+				if finErr != nil {
+					return SnapshotReservation{}, finErr
+				}
+				if raceLost {
+					continue
+				}
+				// Hand back the one true finalized outcome; the caller
+				// must not create a second Core snapshot.
+				return finalized, nil
+			}
 			desired.CreatedAt = now
 			desired.LeaseUntil = now.Add(m.ttl())
 			replacement, encErr := encodeReservation(desired)
@@ -878,11 +1017,84 @@ func (m *SnapshotFenceManager) ReleaseSnapshotFence(ctx context.Context, dirID, 
 	return fmt.Errorf("%w: snapshot fence release for directory %q is contended; retry", ErrFenceCASConflict, dirID)
 }
 
+// clearDeletingFenceLocked clears ownerID's deletion claim if the
+// stored record still names it. The caller must hold m.mu (BeginVolumeDeletion
+// releases its fence inline, because calling ReleaseVolumeDeletion
+// would re-acquire m.mu). Best-effort callers may ignore the error: the
+// CAS loop proves no other replica changed the claim in between.
+func (m *SnapshotFenceManager) clearDeletingFenceLocked(ctx context.Context, dirID, ownerID string) error {
+	for attempt := 0; attempt < snapshotFenceCASAttempts; attempt++ {
+		now := m.nowTime()
+		rec, raw, found, err := m.readFence(ctx, dirID)
+		if err != nil {
+			return err
+		}
+		if !found || rec.DeletingOwnerID != ownerID {
+			return nil
+		}
+		if rec.DeletingTreeDeleteActive {
+			// A claim whose tree-delete is still active is retained
+			// until terminal completion (CompleteVolumeDeletion),
+			// even when an under-fence recheck fails.
+			return nil
+		}
+		rec.DeletingOwnerID = ""
+		rec.DeletingLeaseUntil = time.Time{}
+		rec.DeletingTreeDeleteActive = false
+		rec.prune(now)
+		rec.refreshState(now)
+		if err := m.writeFence(ctx, dirID, raw, found, rec); err == nil {
+			return nil
+		} else if fenceLostRace(err) {
+			continue
+		} else {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: deletion fence release for directory %q is contended; retry", ErrFenceCASConflict, dirID)
+}
+
+// verifyNoSnapshotsUnderDeletionFenceLocked performs the final
+// ListVolumeSnapshots (and in-flight reservation) check while the
+// deleting fence is already persisted, so a snapshot created in the gap
+// between the pre-fence checks and the fence transition is caught.
+// On any snapshot, unfinalized reservation, or listing error it
+// releases the caller's deletion fence and fails closed (a claim
+// whose tree-delete is still active is retained until terminal
+// completion instead). The caller must hold m.mu and the fence must
+// already be stored as deleting for ownerID.
+func (m *SnapshotFenceManager) verifyNoSnapshotsUnderDeletionFenceLocked(ctx context.Context, dirID, ownerID string) error {
+	snaps, err := m.store.ListVolumeSnapshots(ctx, dirID)
+	if err != nil {
+		_ = m.clearDeletingFenceLocked(ctx, dirID, ownerID)
+		return fmt.Errorf("cannot prove volume directory %q has no driver snapshots under its deletion fence: %w", dirID, err)
+	}
+	if len(snaps) > 0 {
+		_ = m.clearDeletingFenceLocked(ctx, dirID, ownerID)
+		return fmt.Errorf("%w: volume directory %q has %d driver-created snapshot(s)", ErrVolumeHasSnapshots, dirID, len(snaps))
+	}
+	inFlight, err := m.hasInFlightReservation(ctx, dirID)
+	if err != nil {
+		_ = m.clearDeletingFenceLocked(ctx, dirID, ownerID)
+		return fmt.Errorf("cannot prove volume directory %q has no in-flight snapshot reservations under its deletion fence: %w", dirID, err)
+	}
+	if inFlight {
+		_ = m.clearDeletingFenceLocked(ctx, dirID, ownerID)
+		return fmt.Errorf("%w: volume directory %q has an unfinalized snapshot reservation", ErrVolumeSnapshotInProgress, dirID)
+	}
+	return nil
+}
+
 // BeginVolumeDeletion atomically sets the deleting fence on dirID. It
 // succeeds only when no unexpired snapshot holds and no unfinalized
 // reservations exist for the directory; otherwise it fails closed with
-// ErrVolumeSnapshotInProgress. It is idempotent for the same owner and
-// reclaims an expired deletion claim from another owner.
+// ErrVolumeSnapshotInProgress. After transitioning to FenceStateDeleting
+// it re-checks ListVolumeSnapshots under the fence: a snapshot that
+// appeared in the gap releases the fence and fails with
+// ErrVolumeHasSnapshots. It is idempotent for the same owner and
+// reclaims an expired deletion claim from another owner — unless the
+// claim's tree-delete is still active (see CompleteVolumeDeletion),
+// in which case it stays non-reclaimable until terminal.
 func (m *SnapshotFenceManager) BeginVolumeDeletion(ctx context.Context, dirID, ownerID string) error {
 	if strings.TrimSpace(dirID) == "" || strings.TrimSpace(ownerID) == "" {
 		return fmt.Errorf("%w: source volume directory ID and owner ID are required", ErrFenceInvalidArgument)
@@ -901,7 +1113,9 @@ func (m *SnapshotFenceManager) BeginVolumeDeletion(ctx context.Context, dirID, o
 		rec.prune(now)
 		if rec.effectiveState(now) == FenceStateDeleting {
 			if rec.DeletingOwnerID == ownerID {
-				return nil
+				// Idempotent retry under the already-held fence:
+				// still re-prove no snapshot appeared under it.
+				return m.verifyNoSnapshotsUnderDeletionFenceLocked(ctx, dirID, ownerID)
 			}
 			return fmt.Errorf("%w: volume directory %q is already being deleted", ErrVolumeSnapshotInProgress, dirID)
 		}
@@ -917,9 +1131,14 @@ func (m *SnapshotFenceManager) BeginVolumeDeletion(ctx context.Context, dirID, o
 		}
 		rec.DeletingOwnerID = ownerID
 		rec.DeletingLeaseUntil = now.Add(m.ttl())
+		rec.DeletingTreeDeleteActive = false
 		rec.refreshState(now)
 		if err := m.writeFence(ctx, dirID, raw, found, rec); err == nil {
-			return nil
+			// Final check under the exclusive deleting fence: a
+			// snapshot created in the gap since the holder/reservation
+			// checks above is caught here, and the fence is released
+			// (inside the verify helper) on failure.
+			return m.verifyNoSnapshotsUnderDeletionFenceLocked(ctx, dirID, ownerID)
 		} else if fenceLostRace(err) {
 			continue
 		} else {
@@ -931,7 +1150,10 @@ func (m *SnapshotFenceManager) BeginVolumeDeletion(ctx context.Context, dirID, o
 
 // ReleaseVolumeDeletion clears the deleting fence on dirID. It is
 // idempotent when no deletion fence is set; releasing another owner's
-// active deletion fence fails with ErrFenceOwnershipLost.
+// active deletion fence fails with ErrFenceOwnershipLost. It refuses
+// (ErrVolumeDeletionNotTerminal) while the claim's tree-delete is
+// still active: CompleteVolumeDeletion with treeDeleteTerminal=true
+// is the only release path that ends a non-terminal deletion claim.
 func (m *SnapshotFenceManager) ReleaseVolumeDeletion(ctx context.Context, dirID, ownerID string) error {
 	if strings.TrimSpace(dirID) == "" || strings.TrimSpace(ownerID) == "" {
 		return fmt.Errorf("%w: source volume directory ID and owner ID are required", ErrFenceInvalidArgument)
@@ -953,8 +1175,12 @@ func (m *SnapshotFenceManager) ReleaseVolumeDeletion(ctx context.Context, dirID,
 		if rec.DeletingOwnerID != ownerID {
 			return fmt.Errorf("%w: volume directory %q deletion is owned by another attempt", ErrFenceOwnershipLost, dirID)
 		}
+		if rec.DeletingTreeDeleteActive {
+			return fmt.Errorf("%w: volume directory %q tree deletion is still active; complete it terminally before releasing the deletion fence", ErrVolumeDeletionNotTerminal, dirID)
+		}
 		rec.DeletingOwnerID = ""
 		rec.DeletingLeaseUntil = time.Time{}
+		rec.DeletingTreeDeleteActive = false
 		rec.prune(now)
 		rec.refreshState(now)
 		if err := m.writeFence(ctx, dirID, raw, found, rec); err == nil {
@@ -966,6 +1192,114 @@ func (m *SnapshotFenceManager) ReleaseVolumeDeletion(ctx context.Context, dirID,
 		}
 	}
 	return fmt.Errorf("%w: deletion fence release for directory %q is contended; retry", ErrFenceCASConflict, dirID)
+}
+
+// RenewVolumeDeletion extends the caller's deletion claim on dirID by
+// the manager lease TTL. Only the current deleting owner may renew:
+// another owner fails with ErrFenceOwnershipLost, and a fence record
+// that does not exist fails with ErrFenceNotFound. The stored claim is
+// checked by CAS without pruning it first, so renewing an
+// expired-but-untaken claim by its recorded owner is safe (the CAS
+// proves no takeover intervened), as is renewing a claim whose
+// tree-delete is still active. A zombie owner whose claim was taken
+// over always loses the CAS/owner check and learns ownership is gone.
+func (m *SnapshotFenceManager) RenewVolumeDeletion(ctx context.Context, dirID, ownerID string) error {
+	if strings.TrimSpace(dirID) == "" || strings.TrimSpace(ownerID) == "" {
+		return fmt.Errorf("%w: source volume directory ID and owner ID are required", ErrFenceInvalidArgument)
+	}
+	if err := m.checkStore(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for attempt := 0; attempt < snapshotFenceCASAttempts; attempt++ {
+		now := m.nowTime()
+		rec, raw, found, err := m.readFence(ctx, dirID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: volume directory %q has no deletion fence to renew", ErrFenceNotFound, dirID)
+		}
+		if rec.DeletingOwnerID == "" || rec.DeletingOwnerID != ownerID {
+			return fmt.Errorf("%w: volume directory %q deletion is not owned by %q", ErrFenceOwnershipLost, dirID, ownerID)
+		}
+		// Drop only expired snapshot holders; deliberately do not
+		// prune the deleting claim (see the doc comment).
+		rec.pruneHolders(now)
+		rec.DeletingLeaseUntil = now.Add(m.ttl())
+		rec.refreshState(now)
+		if err := m.writeFence(ctx, dirID, raw, found, rec); err == nil {
+			return nil
+		} else if fenceLostRace(err) {
+			continue
+		} else {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: deletion fence renewal for directory %q is contended; retry", ErrFenceCASConflict, dirID)
+}
+
+// CompleteVolumeDeletion records the outcome of the caller's
+// asynchronous tree-delete and, only at a terminal Core state,
+// releases the deletion claim.
+//
+//   - treeDeleteTerminal=false: the delete is still running. The
+//     claim is kept and marked tree-delete-active, so it stays
+//     non-reclaimable (AcquireSnapshotFence and another owner's
+//     BeginVolumeDeletion keep failing closed) even after its lease
+//     passes, until a terminal complete. ReleaseVolumeDeletion
+//     likewise refuses while active. The lease is extended as a fresh
+//     window for progress reporting.
+//   - treeDeleteTerminal=true: the delete reached a terminal state in
+//     Core (gone, or permanently failed and abandoned by the caller);
+//     the deletion fence is released.
+//
+// Completing with no deletion claim set is an idempotent no-op, and
+// completing another owner's claim fails with ErrFenceOwnershipLost
+// without changing the fence.
+func (m *SnapshotFenceManager) CompleteVolumeDeletion(ctx context.Context, dirID, ownerID string, treeDeleteTerminal bool) error {
+	if strings.TrimSpace(dirID) == "" || strings.TrimSpace(ownerID) == "" {
+		return fmt.Errorf("%w: source volume directory ID and owner ID are required", ErrFenceInvalidArgument)
+	}
+	if err := m.checkStore(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for attempt := 0; attempt < snapshotFenceCASAttempts; attempt++ {
+		now := m.nowTime()
+		rec, raw, found, err := m.readFence(ctx, dirID)
+		if err != nil {
+			return err
+		}
+		if !found || rec.DeletingOwnerID == "" {
+			return nil
+		}
+		if rec.DeletingOwnerID != ownerID {
+			return fmt.Errorf("%w: volume directory %q deletion is owned by another attempt", ErrFenceOwnershipLost, dirID)
+		}
+		rec.pruneHolders(now)
+		if !treeDeleteTerminal {
+			// Refuse to release: persist the claim as active until
+			// the tree-delete reaches a terminal Core state.
+			rec.DeletingTreeDeleteActive = true
+			rec.DeletingLeaseUntil = now.Add(m.ttl())
+		} else {
+			rec.DeletingOwnerID = ""
+			rec.DeletingLeaseUntil = time.Time{}
+			rec.DeletingTreeDeleteActive = false
+		}
+		rec.refreshState(now)
+		if err := m.writeFence(ctx, dirID, raw, found, rec); err == nil {
+			return nil
+		} else if fenceLostRace(err) {
+			continue
+		} else {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: deletion completion for directory %q is contended; retry", ErrFenceCASConflict, dirID)
 }
 
 // CheckVolumeDeletionAllowed proves a volume directory has no
@@ -1037,7 +1371,8 @@ func (m *SnapshotFenceManager) CheckVolumeDeletionAllowed(ctx context.Context, d
 //	ErrSnapshotNameConflict, ErrFenceAlreadyExists    -> AlreadyExists
 //	ErrFenceNotFound                                  -> NotFound
 //	ErrSourceVolumeDeleting, ErrVolumeHasSnapshots    -> FailedPrecondition
-//	ErrFenceOwnershipLost, ErrFenceCASConflict        -> Aborted (retry)
+//	ErrFenceOwnershipLost, ErrFenceCASConflict,
+//	ErrVolumeDeletionNotTerminal                      -> Aborted (retry)
 //	ErrFenceInvalidArgument                           -> InvalidArgument
 //
 // Unknown errors keep an existing gRPC status or become Internal.
@@ -1047,7 +1382,8 @@ func FenceErrorToGRPC(err error) error {
 	}
 	switch {
 	case errors.Is(err, ErrSnapshotInProgress), errors.Is(err, ErrVolumeSnapshotInProgress),
-		errors.Is(err, ErrFenceOwnershipLost), errors.Is(err, ErrFenceCASConflict):
+		errors.Is(err, ErrFenceOwnershipLost), errors.Is(err, ErrFenceCASConflict),
+		errors.Is(err, ErrVolumeDeletionNotTerminal):
 		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, ErrSnapshotNameConflict), errors.Is(err, ErrFenceAlreadyExists):
 		return status.Error(codes.AlreadyExists, err.Error())

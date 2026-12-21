@@ -455,27 +455,26 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	if attrs.ID != h.DirectoryID {
 		return nil, status.Error(codes.FailedPrecondition, "volume path now refers to a different filesystem object; refusing data deletion")
 	}
-	// With snapshots disabled the driver never calls snapshot APIs, so
-	// ordinary deletion does not depend on snapshot privileges. (Snapshots
-	// taken while the feature was enabled must be deleted first; see
-	// docs/csi.md.)
-	if d.cfg.SnapshotsEnabled {
-		if err := d.refuseIfSnapshotsExist(ctx, backend, h.DirectoryID); err != nil {
-			return nil, err
-		}
+	// Unconditional, disable-resilient guard: snapshots taken while the
+	// feature was enabled survive a toggle of SnapshotsEnabled off, so
+	// deletion is refused whenever driver-managed snapshots exist on the
+	// volume regardless of the flag. An empty listing proceeds cleanly;
+	// only a non-empty driver-snapshot list or a listing error (which is
+	// not proof of absence) blocks deletion.
+	if err := d.refuseIfSnapshotsExist(ctx, backend, h.DirectoryID); err != nil {
+		return nil, err
 	}
 	if err := backend.PrepareVolumeDeletion(ctx, h); err != nil {
 		return nil, toGRPCError(err)
 	}
-	if d.cfg.SnapshotsEnabled {
-		// Recheck under the durable deletion claim: a CreateSnapshot that
-		// validated the volume before the claim may have committed since.
-		// The claim is kept; the PV is being deleted and CreateSnapshot
-		// refuses claimed volumes, so the retry proceeds once the
-		// VolumeSnapshots are gone.
-		if err := d.refuseIfSnapshotsExist(ctx, backend, h.DirectoryID); err != nil {
-			return nil, err
-		}
+	// Recheck under the durable deletion claim: a CreateSnapshot that
+	// validated the volume before the claim may have committed since.
+	// The claim is kept; the PV is being deleted and CreateSnapshot
+	// refuses claimed volumes, so the retry proceeds once the
+	// VolumeSnapshots are gone. Like the first check, this runs even
+	// when snapshots are disabled.
+	if err := d.refuseIfSnapshotsExist(ctx, backend, h.DirectoryID); err != nil {
+		return nil, err
 	}
 	if err := backend.TreeDelete(ctx, attrs.ID); err != nil {
 		return nil, toGRPCError(err)

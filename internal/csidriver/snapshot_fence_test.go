@@ -688,6 +688,7 @@ func TestFenceErrorToGRPCMapping(t *testing.T) {
 		{ErrFenceNotFound, codes.NotFound},
 		{ErrFenceInvalidArgument, codes.InvalidArgument},
 		{ErrFenceOwnershipLost, codes.Aborted},
+		{ErrVolumeDeletionNotTerminal, codes.Aborted},
 		{errors.New("boom"), codes.Internal},
 	}
 	for _, tc := range cases {
@@ -702,5 +703,241 @@ func TestFenceErrorToGRPCMapping(t *testing.T) {
 	g := status.Error(codes.Unavailable, "downstream")
 	if err := FenceErrorToGRPC(g); status.Code(err) != codes.Unavailable {
 		t.Fatalf("passthrough code = %s, want Unavailable", status.Code(err))
+	}
+}
+
+// snapshotAppearingFenceStore seeds a Core snapshot the instant the
+// deleting fence is first persisted, simulating a snapshot created in
+// the gap between BeginVolumeDeletion's pre-fence checks and its fence
+// transition.
+type snapshotAppearingFenceStore struct {
+	*MemoryFenceStore
+	dirID  string
+	snap   qumulo.Snapshot
+	seeded bool
+}
+
+func (s *snapshotAppearingFenceStore) seedAfterFenceWrite(key string, err error) {
+	if err != nil || s.seeded || key != volumeFenceKey(s.dirID) {
+		return
+	}
+	s.seeded = true
+	s.AddVolumeSnapshot(s.snap)
+}
+
+func (s *snapshotAppearingFenceStore) CreateExclusive(ctx context.Context, key string, value []byte) error {
+	err := s.MemoryFenceStore.CreateExclusive(ctx, key, value)
+	s.seedAfterFenceWrite(key, err)
+	return err
+}
+
+func (s *snapshotAppearingFenceStore) UpdateIfMatch(ctx context.Context, key string, expected, replacement []byte) error {
+	err := s.MemoryFenceStore.UpdateIfMatch(ctx, key, expected, replacement)
+	s.seedAfterFenceWrite(key, err)
+	return err
+}
+
+// TestBeginVolumeDeletionCatchesSnapshotAppearingUnderFence proves the
+// final ListVolumeSnapshots check runs under the deleting fence: a
+// snapshot created right before BeginVolumeDeletion, or appearing in
+// the gap as the fence transitions, is caught, the fence is released,
+// and deletion can proceed once the snapshot is gone.
+func TestBeginVolumeDeletionCatchesSnapshotAppearingUnderFence(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("seeded before begin", func(t *testing.T) {
+		store := NewMemoryFenceStore()
+		mgr := newFenceTestManager(store)
+		store.AddVolumeSnapshot(qumulo.Snapshot{
+			ID: 31, Name: "31-" + snapshotNameSuffix("snap-gap"), SourceFileID: "file-1",
+		})
+		fenceMustErrIs(t, mgr.BeginVolumeDeletion(ctx, "file-1", "deleter"), ErrVolumeHasSnapshots)
+		// The deletion fence was released, not leaked.
+		fenceMustNoErr(t, mgr.AcquireSnapshotFence(ctx, "file-1", "creator"))
+		fenceMustNoErr(t, mgr.ReleaseSnapshotFence(ctx, "file-1", "creator"))
+		if !store.RemoveVolumeSnapshot("file-1", "31") {
+			t.Fatal("expected to remove seeded driver snapshot 31")
+		}
+		fenceMustNoErr(t, mgr.BeginVolumeDeletion(ctx, "file-1", "deleter"))
+		fenceMustNoErr(t, mgr.ReleaseVolumeDeletion(ctx, "file-1", "deleter"))
+	})
+
+	t.Run("appears in gap at fence transition", func(t *testing.T) {
+		inner := NewMemoryFenceStore()
+		store := &snapshotAppearingFenceStore{
+			MemoryFenceStore: inner,
+			dirID:            "file-1",
+			snap: qumulo.Snapshot{
+				ID: 32, Name: "32-" + snapshotNameSuffix("snap-gap-2"), SourceFileID: "file-1",
+			},
+		}
+		mgr := newFenceTestManager(store)
+		fenceMustErrIs(t, mgr.BeginVolumeDeletion(ctx, "file-1", "deleter"), ErrVolumeHasSnapshots)
+		if !store.seeded {
+			t.Fatal("gap snapshot was never seeded; test did not exercise the gap")
+		}
+		fenceMustNoErr(t, mgr.AcquireSnapshotFence(ctx, "file-1", "creator"))
+		fenceMustNoErr(t, mgr.ReleaseSnapshotFence(ctx, "file-1", "creator"))
+		if !inner.RemoveVolumeSnapshot("file-1", "32") {
+			t.Fatal("expected to remove seeded driver snapshot 32")
+		}
+		fenceMustNoErr(t, mgr.BeginVolumeDeletion(ctx, "file-1", "deleter"))
+		fenceMustNoErr(t, mgr.ReleaseVolumeDeletion(ctx, "file-1", "deleter"))
+	})
+}
+
+func TestBeginVolumeDeletionFailsClosedOnSnapshotListError(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewSnapshotFenceManager(failingListStore{MemoryFenceStore: NewMemoryFenceStore()})
+	err := mgr.BeginVolumeDeletion(ctx, "file-1", "deleter")
+	if err == nil {
+		t.Fatal("listing error under the deletion fence must fail closed, got nil")
+	}
+	if errors.Is(err, ErrVolumeHasSnapshots) {
+		t.Fatalf("listing error misreported as snapshots present: %v", err)
+	}
+	// The fence was released on failure, so a snapshot fence can be taken.
+	fenceMustNoErr(t, mgr.AcquireSnapshotFence(ctx, "file-1", "creator"))
+	fenceMustNoErr(t, mgr.ReleaseSnapshotFence(ctx, "file-1", "creator"))
+}
+
+// TestExpiredReservationTakeoverReconcilesCoreSnapshot proves an
+// expired unfinalized reservation is reconciled against Core before
+// takeover: a timed-out POST that did commit is finalized and returned
+// to a same-source caller, and rejected (without overwriting the
+// claim) for a different source volume.
+func TestExpiredReservationTakeoverReconcilesCoreSnapshot(t *testing.T) {
+	ctx := context.Background()
+	clock := newFenceFakeClock()
+	store := NewMemoryFenceStore()
+	mgr := NewSnapshotFenceManagerWithOptions(store, SnapshotFenceManagerOptions{
+		LeaseTTL: time.Minute,
+		Now:      clock.now,
+	})
+
+	// Same source: owner-a's POST timed out client-side but committed
+	// in Core (snapshot 99) without finalizing the reservation.
+	if _, err := mgr.ReserveSnapshotName(ctx, "snap-reconcile", "file-1", "owner-a"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := mgr.ReserveSnapshotName(ctx, "snap-reconcile", "file-1", "owner-b")
+	fenceMustErrIs(t, err, ErrSnapshotInProgress) // active lease: no takeover yet
+	store.AddVolumeSnapshot(qumulo.Snapshot{
+		ID: 99, Name: "99-" + snapshotNameSuffix("snap-reconcile"), SourceFileID: "file-1",
+	})
+	clock.advance(2 * time.Minute)
+	reconciled, err := mgr.ReserveSnapshotName(ctx, "snap-reconcile", "file-1", "owner-b")
+	fenceMustNoErr(t, err)
+	if reconciled.SnapshotID != "99" || reconciled.OwnerID != "owner-a" || reconciled.SourceVolumeDirID != "file-1" {
+		t.Fatalf("reconciled reservation = %+v, want finalized snapshot 99 of owner-a on file-1", reconciled)
+	}
+	// The original owner finalizing with the true ID is idempotent; a
+	// different ID conflicts with the reconciled outcome.
+	fenceMustNoErr(t, mgr.FinalizeReservation(ctx, "snap-reconcile", "owner-a", "99"))
+	fenceMustErrIs(t, mgr.FinalizeReservation(ctx, "snap-reconcile", "owner-b", "100"), ErrSnapshotNameConflict)
+
+	// Different source: the committed snapshot (100) belongs to file-1,
+	// so a file-2 caller is rejected and the claim is not overwritten.
+	if _, err := mgr.ReserveSnapshotName(ctx, "snap-reconcile-x", "file-1", "owner-a"); err != nil {
+		t.Fatal(err)
+	}
+	store.AddVolumeSnapshot(qumulo.Snapshot{
+		ID: 100, Name: "100-" + snapshotNameSuffix("snap-reconcile-x"), SourceFileID: "file-1",
+	})
+	clock.advance(2 * time.Minute)
+	_, err = mgr.ReserveSnapshotName(ctx, "snap-reconcile-x", "file-2", "owner-b")
+	fenceMustErrIs(t, err, ErrSnapshotNameConflict)
+	got, found, err := mgr.GetReservation(ctx, "snap-reconcile-x")
+	fenceMustNoErr(t, err)
+	if !found || got.SourceVolumeDirID != "file-1" || got.OwnerID != "owner-a" || got.SnapshotID != "100" {
+		t.Fatalf("stored reservation after cross-source reconcile = %+v found=%v, want finalized file-1/owner-a/100", got, found)
+	}
+	// A same-source caller now receives the finalized outcome.
+	again, err := mgr.ReserveSnapshotName(ctx, "snap-reconcile-x", "file-1", "owner-c")
+	fenceMustNoErr(t, err)
+	if again.SnapshotID != "100" {
+		t.Fatalf("same-source reserve after reconcile returned snapshot %q, want exactly %q", again.SnapshotID, "100")
+	}
+}
+
+func TestExpiredReservationTakeoverFailsClosedOnListError(t *testing.T) {
+	ctx := context.Background()
+	clock := newFenceFakeClock()
+	mgr := NewSnapshotFenceManagerWithOptions(failingListStore{MemoryFenceStore: NewMemoryFenceStore()}, SnapshotFenceManagerOptions{
+		LeaseTTL: time.Minute,
+		Now:      clock.now,
+	})
+	if _, err := mgr.ReserveSnapshotName(ctx, "snap-closed", "file-1", "owner-a"); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(2 * time.Minute)
+	if _, err := mgr.ReserveSnapshotName(ctx, "snap-closed", "file-1", "owner-b"); err == nil {
+		t.Fatal("takeover without a Core reconciliation proof must fail closed, got nil")
+	}
+	// The claim was neither taken over nor finalized.
+	got, found, err := mgr.GetReservation(ctx, "snap-closed")
+	fenceMustNoErr(t, err)
+	if !found || got.OwnerID != "owner-a" || got.SnapshotID != "" {
+		t.Fatalf("reservation after failed reconcile = %+v found=%v, want untouched owner-a claim", got, found)
+	}
+}
+
+// TestRenewAndCompleteVolumeDeletionClaimPersistence proves the
+// deletion claim can be renewed by its owner, survives lease expiry
+// while its asynchronous tree-delete is non-terminal, and is released
+// only by a terminal complete.
+func TestRenewAndCompleteVolumeDeletionClaimPersistence(t *testing.T) {
+	ctx := context.Background()
+	clock := newFenceFakeClock()
+	mgr := NewSnapshotFenceManagerWithOptions(NewMemoryFenceStore(), SnapshotFenceManagerOptions{
+		LeaseTTL: time.Minute,
+		Now:      clock.now,
+	})
+
+	fenceMustNoErr(t, mgr.BeginVolumeDeletion(ctx, "file-1", "deleter"))
+	// Only the owning deleter may renew or complete.
+	fenceMustErrIs(t, mgr.RenewVolumeDeletion(ctx, "file-1", "other"), ErrFenceOwnershipLost)
+	fenceMustErrIs(t, mgr.CompleteVolumeDeletion(ctx, "file-1", "other", true), ErrFenceOwnershipLost)
+
+	// Renewal extends the claim past its original lease.
+	clock.advance(30 * time.Second)
+	fenceMustNoErr(t, mgr.RenewVolumeDeletion(ctx, "file-1", "deleter"))
+	clock.advance(45 * time.Second) // past the original lease, within the renewed one
+	fenceMustErrIs(t, mgr.AcquireSnapshotFence(ctx, "file-1", "creator"), ErrSourceVolumeDeleting)
+	fenceMustErrIs(t, mgr.BeginVolumeDeletion(ctx, "file-1", "deleter-2"), ErrVolumeSnapshotInProgress)
+	fenceMustNoErr(t, mgr.BeginVolumeDeletion(ctx, "file-1", "deleter")) // idempotent same owner
+
+	// A non-terminal complete refuses release and keeps the claim
+	// non-reclaimable even after the lease lapses.
+	fenceMustNoErr(t, mgr.CompleteVolumeDeletion(ctx, "file-1", "deleter", false))
+	clock.advance(24 * time.Hour)
+	rec, _, found, err := mgr.readFence(ctx, "file-1")
+	fenceMustNoErr(t, err)
+	if !found || rec.effectiveState(clock.now()) != FenceStateDeleting {
+		t.Fatalf("state after lease expiry with active tree-delete = %v found=%v, want deleting", rec.effectiveState(clock.now()), found)
+	}
+	fenceMustErrIs(t, mgr.AcquireSnapshotFence(ctx, "file-1", "creator"), ErrSourceVolumeDeleting)
+	fenceMustErrIs(t, mgr.BeginVolumeDeletion(ctx, "file-1", "deleter-2"), ErrVolumeSnapshotInProgress)
+	fenceMustErrIs(t, mgr.ReleaseVolumeDeletion(ctx, "file-1", "deleter"), ErrVolumeDeletionNotTerminal)
+	// The owner can still renew the persisted claim.
+	fenceMustNoErr(t, mgr.RenewVolumeDeletion(ctx, "file-1", "deleter"))
+	fenceMustErrIs(t, mgr.CompleteVolumeDeletion(ctx, "file-1", "other", true), ErrFenceOwnershipLost)
+	fenceMustErrIs(t, mgr.AcquireSnapshotFence(ctx, "file-1", "creator"), ErrSourceVolumeDeleting)
+
+	// Only the terminal complete releases the claim.
+	fenceMustNoErr(t, mgr.CompleteVolumeDeletion(ctx, "file-1", "deleter", true))
+	fenceMustNoErr(t, mgr.AcquireSnapshotFence(ctx, "file-1", "creator"))
+	fenceMustNoErr(t, mgr.ReleaseSnapshotFence(ctx, "file-1", "creator"))
+	// Terminal completion and release stay idempotent afterwards.
+	fenceMustNoErr(t, mgr.CompleteVolumeDeletion(ctx, "file-1", "deleter", true))
+	fenceMustNoErr(t, mgr.ReleaseVolumeDeletion(ctx, "file-1", "deleter"))
+	fenceMustErrIs(t, mgr.RenewVolumeDeletion(ctx, "file-1", "deleter"), ErrFenceOwnershipLost)
+
+	// Argument validation mirrors the other fence entry points.
+	if err := mgr.RenewVolumeDeletion(ctx, "", "deleter"); !errors.Is(err, ErrFenceInvalidArgument) {
+		t.Fatalf("renew with empty dir: %v", err)
+	}
+	if err := mgr.CompleteVolumeDeletion(ctx, "file-1", "", true); !errors.Is(err, ErrFenceInvalidArgument) {
+		t.Fatalf("complete with empty owner: %v", err)
 	}
 }
