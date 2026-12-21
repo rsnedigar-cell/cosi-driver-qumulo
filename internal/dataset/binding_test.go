@@ -413,6 +413,35 @@ func (b *fakeBackend) DeleteDirectory(ctx context.Context, fileID string) error 
 	return ErrNotFound
 }
 
+func (b *fakeBackend) VerifyNoDatasetResources(_ context.Context, datasetID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.enter("VerifyNoDatasetResources"); err != nil {
+		return err
+	}
+	for _, d := range b.dirs {
+		if ownershipMarkerNamesDataset(d.OwnershipToken, datasetID) {
+			return fmt.Errorf("directory %s still carries dataset %s marker", d.Path, datasetID)
+		}
+	}
+	for _, s := range b.buckets {
+		if ownershipMarkerNamesDataset(s.OwnershipToken, datasetID) {
+			return fmt.Errorf("bucket %s still carries dataset %s marker", s.BucketName, datasetID)
+		}
+	}
+	for _, s := range b.nfsExports {
+		if ownershipMarkerNamesDataset(s.OwnershipToken, datasetID) {
+			return fmt.Errorf("NFS export %s still carries dataset %s marker", s.ExportPath, datasetID)
+		}
+	}
+	for _, s := range b.smbShares {
+		if ownershipMarkerNamesDataset(s.OwnershipToken, datasetID) {
+			return fmt.Errorf("SMB share %s still carries dataset %s marker", s.ShareName, datasetID)
+		}
+	}
+	return nil
+}
+
 func (b *fakeBackend) StampOwnership(ctx context.Context, kind, target, marker, generation string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()

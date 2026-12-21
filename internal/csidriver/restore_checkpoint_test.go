@@ -384,6 +384,20 @@ func (f *checkpointTestFS) RemoveFile(ctx context.Context, fileID string) error 
 	return nil
 }
 
+func (f *checkpointTestFS) SweepTempFiles(ctx context.Context, parentID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for id, file := range f.destFiles {
+		if file.staged && file.parent == parentID {
+			delete(f.destFiles, id)
+		}
+	}
+	return nil
+}
+
 func (f *checkpointTestFS) ReadRange(ctx context.Context, snapshotID, fileID string, offset, length int64) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -640,7 +654,7 @@ func TestCheckpointedRestoreParallelTree(t *testing.T) {
 
 	fs.setParallelProbe(4)
 
-	store := NewMemoryCheckpointStore()
+	store := NewTestMemoryCheckpointStore()
 	cfg := CheckpointedRestoreConfig{MaxWorkers: 4, SampleChunkBytes: 1024}
 	engine := NewCheckpointedRestoreEngine(store, fs, cfg)
 	req := CheckpointedRestoreRequest{
@@ -742,7 +756,7 @@ func TestCheckpointedRestoreResumeAfterCrash(t *testing.T) {
 	fs.setFailCopy("src-f4", errCrash)
 
 	ctx := context.Background()
-	store := NewMemoryCheckpointStore()
+	store := NewTestMemoryCheckpointStore()
 	req := CheckpointedRestoreRequest{
 		RestoreID: "restore-crash", SnapshotID: "snap-1",
 		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
@@ -839,7 +853,7 @@ func TestCheckpointedRestoreResumeMissingDestinationFailsClosed(t *testing.T) {
 	fs.addFile("src-root", "src-f1", "f1.bin", data, false)
 	errCrash := errors.New("crash")
 	fs.setFailCopy("src-f1", errCrash)
-	store := NewMemoryCheckpointStore()
+	store := NewTestMemoryCheckpointStore()
 	// Pre-populate a checkpoint claiming the file completed, but destination
 	// has no such file.
 	cp := &RestoreCheckpoint{
@@ -872,7 +886,7 @@ func TestCheckpointedRestoreSampledVerification(t *testing.T) {
 		fs := newCheckpointTestFS()
 		data := checkpointTestBytes(size, 11)
 		fs.addFile("src-root", "src-big", "big.bin", data, false)
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 2, SampleChunkBytes: sample,
 		})
@@ -919,7 +933,7 @@ func TestCheckpointedRestoreSampledVerification(t *testing.T) {
 			fs := newCheckpointTestFS()
 			fs.addFile("src-root", "src-big", "big.bin", checkpointTestBytes(size, 13), false)
 			fs.setCorruptCopy("src-big", checkpointTestFlip(tc.offset))
-			store := NewMemoryCheckpointStore()
+			store := NewTestMemoryCheckpointStore()
 			engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 				MaxWorkers: 1, SampleChunkBytes: sample, VerifyMode: VerifyModeSampled,
 			})
@@ -941,7 +955,7 @@ func TestCheckpointedRestoreChecksumVerification(t *testing.T) {
 		data2 := checkpointTestBytes(4096, 22)
 		fs.addFile("src-root", "src-c1", "c1.bin", data1, true)
 		fs.addFile("src-root", "src-c2", "c2.bin", data2, true)
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 2, SampleChunkBytes: 2048, VerifyMode: VerifyModeChecksum,
 		})
@@ -968,7 +982,7 @@ func TestCheckpointedRestoreChecksumVerification(t *testing.T) {
 		const size = 256 << 10
 		fs.addFile("src-root", "src-bad", "bad.bin", checkpointTestBytes(size, 23), true)
 		fs.setCorruptCopy("src-bad", checkpointTestFlip(size/3))
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 1, SampleChunkBytes: 4096, VerifyMode: VerifyModeChecksum,
 		})
@@ -988,7 +1002,7 @@ func TestCheckpointedRestoreChecksumVerification(t *testing.T) {
 		fs := newCheckpointTestFS()
 		const size = 64 << 10
 		fs.addFile("src-root", "src-nodigest", "nodigest.bin", checkpointTestBytes(size, 24), false)
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 1, SampleChunkBytes: 4096, VerifyMode: VerifyModeChecksum,
 		})
@@ -1016,7 +1030,7 @@ func TestCheckpointedRestoreFullVerification(t *testing.T) {
 		fs := newCheckpointTestFS()
 		fs.addFile("src-root", "src-f", "full.bin", checkpointTestBytes(size, 31), false)
 		fs.setCorruptCopy("src-f", checkpointTestFlip(corruptOffset))
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 1, SampleChunkBytes: sample, VerifyMode: VerifyModeSampled,
 		})
@@ -1032,7 +1046,7 @@ func TestCheckpointedRestoreFullVerification(t *testing.T) {
 		fs := newCheckpointTestFS()
 		fs.addFile("src-root", "src-f", "full.bin", checkpointTestBytes(size, 31), false)
 		fs.setCorruptCopy("src-f", checkpointTestFlip(corruptOffset))
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 1, SampleChunkBytes: sample, VerifyMode: VerifyModeFull,
 		})
@@ -1050,7 +1064,7 @@ func TestCheckpointedRestoreFullVerification(t *testing.T) {
 		const smallSize = 180 << 10
 		data := checkpointTestBytes(smallSize, 32)
 		fs.addFile("src-root", "src-f", "full.bin", data, false)
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 1, SampleChunkBytes: 32 << 10, VerifyMode: VerifyModeFull,
 		})
@@ -1071,7 +1085,7 @@ func TestCheckpointedRestoreFullVerification(t *testing.T) {
 
 func TestCheckpointedRestoreCheckpointCAS(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryCheckpointStore()
+	store := NewTestMemoryCheckpointStore()
 	cp := &RestoreCheckpoint{
 		RestoreID: "restore-cas", SnapshotID: "snap-1",
 		SourceDirID: "src-root", DestDirID: "dst-root", VerifyMode: VerifyModeSampled,
@@ -1190,7 +1204,7 @@ func TestCheckpointedRestoreConflictFailsClosed(t *testing.T) {
 	fs := newCheckpointTestFS()
 	fs.addFile("src-root", "src-1", "one.bin", checkpointTestBytes(512, 41), false)
 	fs.addFile("src-root", "src-2", "two.bin", checkpointTestBytes(700, 42), false)
-	store := &checkpointConflictStore{MemoryCheckpointStore: NewMemoryCheckpointStore(), failOn: 2}
+	store := &checkpointConflictStore{MemoryCheckpointStore: NewTestMemoryCheckpointStore(), failOn: 2}
 	engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 		MaxWorkers: 1, SampleChunkBytes: 128, CheckpointEveryN: 1,
 	})
@@ -1223,7 +1237,7 @@ func TestCheckpointedRestoreGateAbort(t *testing.T) {
 			}
 			return nil
 		}
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 1, SampleChunkBytes: 128, CheckpointEveryN: 1, Gate: gate,
 		})
@@ -1245,7 +1259,7 @@ func TestCheckpointedRestoreGateAbort(t *testing.T) {
 		fs.addDir("src-root", "src-dir", "dir", "0755")
 		fs.addFile("src-dir", "src-f", "f.bin", checkpointTestBytes(64, 54), false)
 		gateErr := errors.New("fence closed")
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 2, Gate: func() error { return gateErr },
 		})
@@ -1269,7 +1283,7 @@ func TestCheckpointedRestoreUnsupportedAndMismatchFailClosed(t *testing.T) {
 	t.Run("symlink unsupported", func(t *testing.T) {
 		fs := newCheckpointTestFS()
 		fs.addFileEntry("src-root", "src-link", "link", "FS_FILE_TYPE_SYMLINK")
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{})
 		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
 			RestoreID: "restore-symlink", SnapshotID: "snap-1",
@@ -1283,7 +1297,7 @@ func TestCheckpointedRestoreUnsupportedAndMismatchFailClosed(t *testing.T) {
 	t.Run("special file unsupported", func(t *testing.T) {
 		fs := newCheckpointTestFS()
 		fs.addFileEntry("src-root", "src-fifo", "fifo", "FS_FILE_TYPE_FIFO")
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{})
 		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
 			RestoreID: "restore-fifo", SnapshotID: "snap-1",
@@ -1298,7 +1312,7 @@ func TestCheckpointedRestoreUnsupportedAndMismatchFailClosed(t *testing.T) {
 		fs := newCheckpointTestFS()
 		fs.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(1024, 61), false)
 		fs.failAllACL = true
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{MaxWorkers: 1})
 		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
 			RestoreID: "restore-acl", SnapshotID: "snap-1",
@@ -1313,7 +1327,7 @@ func TestCheckpointedRestoreUnsupportedAndMismatchFailClosed(t *testing.T) {
 		fs := newCheckpointTestFS()
 		fs.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(1024, 62), false)
 		fs.destModeOverride = "0600"
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{MaxWorkers: 1})
 		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
 			RestoreID: "restore-meta", SnapshotID: "snap-1",
@@ -1327,7 +1341,7 @@ func TestCheckpointedRestoreUnsupportedAndMismatchFailClosed(t *testing.T) {
 	t.Run("capacity limit fails closed", func(t *testing.T) {
 		fs := newCheckpointTestFS()
 		fs.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(2048, 63), false)
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{MaxWorkers: 1})
 		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
 			RestoreID: "restore-cap", SnapshotID: "snap-1",
@@ -1347,7 +1361,7 @@ func TestCheckpointedRestoreContextCancellation(t *testing.T) {
 	t.Run("already cancelled", func(t *testing.T) {
 		fs := newCheckpointTestFS()
 		fs.addFile("src-root", "src-1", "one.bin", checkpointTestBytes(64, 71), false)
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{MaxWorkers: 2})
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -1372,7 +1386,7 @@ func TestCheckpointedRestoreContextCancellation(t *testing.T) {
 			fs.setBlockCopy(id, nil)
 		}
 		started := fs.startCopyNotifications(8)
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 4, SampleChunkBytes: 128,
 		})
@@ -1423,6 +1437,70 @@ func TestCheckpointedRestoreContextCancellation(t *testing.T) {
 	})
 }
 
+type cancelingCopyFS struct {
+	*checkpointTestFS
+	cancel context.CancelFunc
+}
+
+func (f *cancelingCopyFS) CopyFile(ctx context.Context, snapshotID string, srcFile CheckpointedEntry, destParentID string) (string, int64, string, error) {
+	id, n, digest, err := f.checkpointTestFS.CopyFile(ctx, snapshotID, srcFile, destParentID)
+	if err == nil && f.cancel != nil {
+		f.cancel()
+	}
+	return id, n, digest, err
+}
+
+func TestCheckpointedRestoreCanceledCleanupUsesDetachedContext(t *testing.T) {
+	fs := newCheckpointTestFS()
+	fs.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(256, 121), false)
+	restoreCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wrapped := &cancelingCopyFS{checkpointTestFS: fs, cancel: cancel}
+	store := NewTestMemoryCheckpointStore()
+	engine := NewCheckpointedRestoreEngine(store, wrapped, CheckpointedRestoreConfig{MaxWorkers: 1})
+	_, err := engine.Restore(restoreCtx, CheckpointedRestoreRequest{
+		RestoreID: "restore-canceled-cleanup", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore err=%v, want context.Canceled", err)
+	}
+	if got := fs.stagedFileCount(); got != 0 {
+		t.Fatalf("%d temporary files leaked after canceled restore", got)
+	}
+}
+
+type failingCommitFS struct {
+	*checkpointTestFS
+}
+
+func (f *failingCommitFS) CommitFile(ctx context.Context, tempFileID, destParentID, name string) (string, error) {
+	return "", errors.New("commit failed")
+}
+
+func TestCheckpointedRestoreSweepsLeftoverTempFilesOnResume(t *testing.T) {
+	base := newCheckpointTestFS()
+	entry := base.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(256, 122), false)
+	// Simulate a staged temporary file left behind by a crashed attempt.
+	if _, _, _, err := base.CopyFile(context.Background(), "snap-1", entry, "dst-root"); err != nil {
+		t.Fatalf("seed staged temp: %v", err)
+	}
+	if base.stagedFileCount() != 1 {
+		t.Fatalf("seed staged count = %d, want 1", base.stagedFileCount())
+	}
+	store := NewTestMemoryCheckpointStore()
+	engine := NewCheckpointedRestoreEngine(store, base, CheckpointedRestoreConfig{MaxWorkers: 1})
+	if _, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+		RestoreID: "restore-sweep", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+	}); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if got := base.stagedFileCount(); got != 0 {
+		t.Fatalf("%d leftover temporary files were not swept on resume", got)
+	}
+}
+
 func TestCheckpointedRestoreResumeAfterUncheckpointedCommit(t *testing.T) {
 	fs := newCheckpointTestFS()
 	data1 := checkpointTestBytes(4096, 101)
@@ -1433,7 +1511,7 @@ func TestCheckpointedRestoreResumeAfterUncheckpointedCommit(t *testing.T) {
 	errCrash := errors.New("simulated crash before checkpoint")
 	fs.setFailCopy("src-f2", errCrash)
 	ctx := context.Background()
-	store := NewMemoryCheckpointStore()
+	store := NewTestMemoryCheckpointStore()
 	req := CheckpointedRestoreRequest{
 		RestoreID: "restore-uncheckpointed", SnapshotID: "snap-1",
 		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
@@ -1489,7 +1567,7 @@ func TestCheckpointedRestoreResumeAfterUncheckpointedCommit(t *testing.T) {
 
 func TestCheckpointedRestoreCheckpointGenerationCAS(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryCheckpointStore()
+	store := NewTestMemoryCheckpointStore()
 
 	t.Run("initial creation requires revision zero and store generation", func(t *testing.T) {
 		badRev := &RestoreCheckpoint{
@@ -1595,7 +1673,7 @@ func TestCheckpointedRestoreResumeVerifiesBoundDestination(t *testing.T) {
 		t.Helper()
 		fs := newCheckpointTestFS()
 		fs.addFile("src-root", "src-f", "f.bin", data, withDigest)
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 1, SampleChunkBytes: 256, VerifyMode: mode, CheckpointEveryN: 1,
 		})
@@ -1736,7 +1814,7 @@ func TestCheckpointedRestoreChecksumRejectsMalformedDigests(t *testing.T) {
 			fs.mu.Lock()
 			fs.entries["src-root"][0].SHA256 = tc.digest
 			fs.mu.Unlock()
-			store := NewMemoryCheckpointStore()
+			store := NewTestMemoryCheckpointStore()
 			engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 				MaxWorkers: 1, SampleChunkBytes: 128, VerifyMode: VerifyModeChecksum,
 			})
@@ -1770,7 +1848,7 @@ func TestCheckpointedRestoreChecksumRejectsMalformedDigests(t *testing.T) {
 			fs.entries["src-root"][0].SHA256 = valid
 			fs.mu.Unlock()
 			fs.setCopyDigestOverride("src-f", tc.digest)
-			store := NewMemoryCheckpointStore()
+			store := NewTestMemoryCheckpointStore()
 			engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 				MaxWorkers: 1, SampleChunkBytes: 128, VerifyMode: VerifyModeChecksum,
 			})
@@ -1827,7 +1905,7 @@ func TestCheckpointedRestoreGateHaltsWritesAndCommits(t *testing.T) {
 			}
 			return nil
 		}
-		baseStore := NewMemoryCheckpointStore()
+		baseStore := NewTestMemoryCheckpointStore()
 		store := &checkpointSaveHookStore{MemoryCheckpointStore: baseStore}
 		store.hook = func(*RestoreCheckpoint) {
 			mu.Lock()
@@ -1872,7 +1950,7 @@ func TestCheckpointedRestoreGateHaltsWritesAndCommits(t *testing.T) {
 			}
 			return nil
 		}
-		store := NewMemoryCheckpointStore()
+		store := NewTestMemoryCheckpointStore()
 		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
 			MaxWorkers: 1, SampleChunkBytes: 128, CheckpointEveryN: 1, Gate: gate,
 		})

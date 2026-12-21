@@ -69,9 +69,16 @@ var (
 )
 
 const (
-	sharedSubdirMarkerName        = ".qumulo-csi-shared-subdir.json"
-	sharedSubdirPendingMarkerName = sharedSubdirMarkerName + ".pending"
-	sharedSubdirMarkerVersion     = 1
+	// Ownership records live in a controller-owned metadata directory under
+	// the shared base, never inside a workload PV tree (where a workload
+	// could delete or forge the marker).
+	sharedSubdirMetadataDirName = ".qumulo-csi-shared-metadata"
+	sharedSubdirMarkerSuffix    = ".json"
+	// sharedSubdirMarkerName is kept as the logical marker filename stem for
+	// validation/error compatibility; actual markers are stored at
+	// <basePath>/.qumulo-csi-shared-metadata/<directoryID>.json.
+	sharedSubdirMarkerName    = sharedSubdirMetadataDirName + sharedSubdirMarkerSuffix
+	sharedSubdirMarkerVersion = 1
 	// Marker lifecycle states. A marker with no state is a legacy
 	// pre-two-phase marker and is treated as published.
 	sharedMarkerStatePending   = "pending"
@@ -133,6 +140,9 @@ type SharedExportBackend interface {
 	GetQuota(ctx context.Context, fileID string) (*qumulo.Quota, error)
 	EnsureQuotaAtLeast(ctx context.Context, fileID string, limit int64) (int64, error)
 	DeleteQuota(ctx context.Context, fileID string) error
+	// SetDirectoryMode applies the configured POSIX mode to a provisioned
+	// subdirectory after mkdir.
+	SetDirectoryMode(ctx context.Context, fsPath, mode string) error
 }
 
 // SharedSubdirConfig carries the cluster-level defaults for shared-
@@ -352,6 +362,10 @@ func (b *qumuloConnectionSharedBackend) CreateDirectory(ctx context.Context, par
 	return b.conn.CreateDirectory(ctx, parent, name)
 }
 
+func (b *qumuloConnectionSharedBackend) SetDirectoryMode(ctx context.Context, fsPath, mode string) error {
+	return b.conn.PatchFileMode(ctx, fsPath, mode)
+}
+
 func (b *qumuloConnectionSharedBackend) FileAttributes(ctx context.Context, fsPath string) (*qumulo.FileAttributes, error) {
 	return b.conn.FileAttributes(ctx, fsPath)
 }
@@ -529,11 +543,27 @@ func validateSharedBasePath(value string) (string, error) {
 		return "", fmt.Errorf("%w: %v", errSharedSubdirInvalid, err)
 	}
 	for _, component := range strings.Split(clean, "/") {
-		if strings.HasPrefix(component, ".csi-restore-") || strings.HasPrefix(component, ".csi-snapshot-") || component == sharedSubdirMarkerName {
+		if strings.HasPrefix(component, ".csi-restore-") || strings.HasPrefix(component, ".csi-snapshot-") ||
+			component == sharedSubdirMetadataDirName || component == sharedDeletionRecordDirName {
 			return "", fmt.Errorf("%w: shared basePath %q overlaps private CSI state", errSharedSubdirInvalid, value)
 		}
 	}
 	return clean, nil
+}
+
+func (m *SharedSubdirManager) sharedDirectoryMode() string {
+	return firstNonEmpty(m.cfg.DirectoryMode, "0777")
+}
+
+func sharedSubdirMetadataDir(basePath string) string {
+	return path.Join(basePath, sharedSubdirMetadataDirName)
+}
+
+func sharedSubdirMarkerPath(basePath, directoryID string) (string, error) {
+	if !validFileIDToken(directoryID) {
+		return "", fmt.Errorf("%w: directory ID %q is invalid for a marker path", errSharedSubdirInvalid, directoryID)
+	}
+	return path.Join(sharedSubdirMetadataDir(basePath), directoryID+sharedSubdirMarkerSuffix), nil
 }
 
 // validateSharedSubdirName accepts exactly one safe path component: it can
@@ -1091,8 +1121,12 @@ func verifySharedMarker(marker sharedSubdirMarker, want sharedMarkerExpectation)
 	return nil
 }
 
-func (m *SharedSubdirManager) readSharedMarker(ctx context.Context, fullPath string) (sharedSubdirMarker, error) {
-	return m.readSharedMarkerAt(ctx, path.Join(fullPath, sharedSubdirMarkerName))
+func (m *SharedSubdirManager) readSharedMarker(ctx context.Context, basePath, directoryID string) (sharedSubdirMarker, error) {
+	markerPath, err := sharedSubdirMarkerPath(basePath, directoryID)
+	if err != nil {
+		return sharedSubdirMarker{}, err
+	}
+	return m.readSharedMarkerAt(ctx, markerPath)
 }
 
 func (m *SharedSubdirManager) readSharedMarkerAt(ctx context.Context, markerPath string) (sharedSubdirMarker, error) {
@@ -1144,10 +1178,19 @@ func (m *SharedSubdirManager) readSharedMarkerAt(ctx context.Context, markerPath
 // such an error: they must run rollbackUnpublishedSubdir, which re-proves
 // the directory is still unpublished before deleting and aborts when a
 // publication has in fact landed.
-func (m *SharedSubdirManager) publishSharedMarker(ctx context.Context, fullPath string, marker sharedSubdirMarker) error {
+func (m *SharedSubdirManager) publishSharedMarker(ctx context.Context, basePath string, marker sharedSubdirMarker) error {
 	token, err := newSharedOwnerToken()
 	if err != nil {
 		return err
+	}
+	canonicalPath, err := sharedSubdirMarkerPath(basePath, marker.DirectoryID)
+	if err != nil {
+		return err
+	}
+	pendingPath := canonicalPath + ".pending"
+	metadataDir := sharedSubdirMetadataDir(basePath)
+	if _, err := m.backend.EnsureDirectory(ctx, metadataDir, "0700"); err != nil {
+		return fmt.Errorf("ensure shared subdirectory metadata directory %q: %w", metadataDir, err)
 	}
 	expectation := func(state string) sharedMarkerExpectation {
 		return sharedMarkerExpectation{
@@ -1167,11 +1210,10 @@ func (m *SharedSubdirManager) publishSharedMarker(ctx context.Context, fullPath 
 	pending := marker
 	pending.State = sharedMarkerStatePending
 	pending.OwnerToken = token
-	pendingAttrs, err := m.createAndWriteSharedMarker(ctx, fullPath, sharedSubdirPendingMarkerName, pending)
+	pendingAttrs, err := m.createAndWriteSharedMarker(ctx, pendingPath, pending)
 	if err != nil {
 		return err
 	}
-	pendingPath := path.Join(fullPath, sharedSubdirPendingMarkerName)
 	gotPending, err := m.readSharedMarkerAt(ctx, pendingPath)
 	if err != nil {
 		return err
@@ -1189,30 +1231,30 @@ func (m *SharedSubdirManager) publishSharedMarker(ctx context.Context, fullPath 
 	if err != nil {
 		return fmt.Errorf("encode shared subdirectory marker: %w", err)
 	}
-	canonicalAttrs, err := m.backend.CreateFile(ctx, fullPath, sharedSubdirMarkerName)
+	canonicalAttrs, err := m.backend.CreateFile(ctx, metadataDir, path.Base(canonicalPath))
 	if err != nil {
 		if sharedAlreadyExists(err) {
 			// Another attempt (or a committed-but-unacknowledged earlier
 			// publish) already claimed the canonical name. Publication is
 			// done iff the canonical marker verifies as ours; otherwise
 			// fail — rollback will observe the canonical marker and abort.
-			got, readErr := m.readSharedMarker(ctx, fullPath)
+			got, readErr := m.readSharedMarker(ctx, basePath, marker.DirectoryID)
 			if readErr == nil && verifySharedMarker(got, expectation(sharedMarkerStatePublished)) == nil {
 				return nil
 			}
 		}
-		return fmt.Errorf("publish shared subdirectory marker in %q: %w", fullPath, err)
+		return fmt.Errorf("publish shared subdirectory marker in %q: %w", basePath, err)
 	}
 	if canonicalAttrs == nil || canonicalAttrs.ID == "" {
-		return fmt.Errorf("publishing shared subdirectory marker in %q returned no identity", fullPath)
+		return fmt.Errorf("publishing shared subdirectory marker in %q returned no identity", basePath)
 	}
 	if err := m.backend.WriteFileData(ctx, canonicalAttrs.ID, raw); err != nil {
 		// Ambiguous: Core may have committed the write. The caller must
 		// rollback through rollbackUnpublishedSubdir, which aborts when
 		// the canonical marker is present.
-		return fmt.Errorf("write published shared subdirectory marker in %q: %w", fullPath, err)
+		return fmt.Errorf("write published shared subdirectory marker in %q: %w", basePath, err)
 	}
-	got, err := m.readSharedMarker(ctx, fullPath)
+	got, err := m.readSharedMarker(ctx, basePath, marker.DirectoryID)
 	if err != nil {
 		return err
 	}
@@ -1229,11 +1271,12 @@ func (m *SharedSubdirManager) publishSharedMarker(ctx context.Context, fullPath 
 	return nil
 }
 
-func (m *SharedSubdirManager) createAndWriteSharedMarker(ctx context.Context, parent, name string, marker sharedSubdirMarker) (*qumulo.FileAttributes, error) {
+func (m *SharedSubdirManager) createAndWriteSharedMarker(ctx context.Context, markerPath string, marker sharedSubdirMarker) (*qumulo.FileAttributes, error) {
 	raw, err := json.Marshal(marker)
 	if err != nil {
 		return nil, fmt.Errorf("encode shared subdirectory marker: %w", err)
 	}
+	parent, name := path.Dir(markerPath), path.Base(markerPath)
 	attrs, err := m.backend.CreateFile(ctx, parent, name)
 	if err != nil {
 		return nil, fmt.Errorf("create shared subdirectory marker %q in %q: %w", name, parent, err)
@@ -1390,7 +1433,7 @@ func (m *SharedSubdirManager) ProvisionSubdir(ctx context.Context, req Provision
 	// Existing subdirectory: adopt only through a matching marker.
 	attrs, err := m.backend.FileAttributes(ctx, fullPath)
 	if err == nil && attrs != nil {
-		return m.settleExistingSubdir(ctx, shared, server, volumeName, subdirName, fullPath, capacity)
+		return m.settleExistingSubdir(ctx, shared, server, volumeName, subdirName, basePath, fullPath, capacity)
 	}
 	if err != nil && !sharedNotFound(err) {
 		return SharedSubdirVolume{}, err
@@ -1402,7 +1445,7 @@ func (m *SharedSubdirManager) ProvisionSubdir(ctx context.Context, req Provision
 			// A concurrent provisioner (or a lost create response) won the
 			// mkdir. Reconcile through the marker exactly like a retry;
 			// settle polls briefly for the winner's marker to land.
-			return m.settleExistingSubdir(ctx, shared, server, volumeName, subdirName, fullPath, capacity)
+			return m.settleExistingSubdir(ctx, shared, server, volumeName, subdirName, basePath, fullPath, capacity)
 		}
 		return SharedSubdirVolume{}, fmt.Errorf("create shared subdirectory %q: %w", fullPath, createErr)
 	}
@@ -1413,6 +1456,10 @@ func (m *SharedSubdirManager) ProvisionSubdir(ctx context.Context, req Provision
 		return SharedSubdirVolume{}, fmt.Errorf("%w: created path %q is not a directory", errVolumeIdentityChanged, fullPath)
 	}
 
+	if err := m.backend.SetDirectoryMode(ctx, fullPath, m.sharedDirectoryMode()); err != nil {
+		m.rollbackUnpublishedSubdir(ctx, basePath, fullPath, created.ID)
+		return SharedSubdirVolume{}, fmt.Errorf("set shared subdirectory mode on %q: %w", fullPath, err)
+	}
 	marker := sharedSubdirMarker{
 		Version:        sharedSubdirMarkerVersion,
 		VolumeName:     volumeName,
@@ -1424,14 +1471,14 @@ func (m *SharedSubdirManager) ProvisionSubdir(ctx context.Context, req Provision
 		SharedExportID: shared.ID,
 		QuotaBytes:     capacity,
 	}
-	if err := m.publishSharedMarker(ctx, fullPath, marker); err != nil {
+	if err := m.publishSharedMarker(ctx, basePath, marker); err != nil {
 		// The publish outcome may be ambiguous: a committed write whose
 		// response was lost looks exactly like a failure. Roll back only
 		// after re-proving the directory is still unpublished — a
 		// concurrent retry may already have adopted a directory whose
 		// publication landed, and live PV data must never be tree-deleted
 		// from under it. (See rollbackUnpublishedSubdir.)
-		m.rollbackUnpublishedSubdir(ctx, fullPath, created.ID)
+		m.rollbackUnpublishedSubdir(ctx, basePath, fullPath, created.ID)
 		return SharedSubdirVolume{}, err
 	}
 	quota, err := m.ensureSharedQuota(ctx, created.ID, capacity)
@@ -1453,7 +1500,7 @@ func (m *SharedSubdirManager) ProvisionSubdir(ctx context.Context, req Provision
 // the directory) also aborts; a wedged unpublished directory is recoverable
 // by an operator, deleted live PV data is not. Only a clean "still
 // unpublished" verdict tree-deletes, by immutable ID, never by path.
-func (m *SharedSubdirManager) rollbackUnpublishedSubdir(ctx context.Context, fullPath, directoryID string) {
+func (m *SharedSubdirManager) rollbackUnpublishedSubdir(ctx context.Context, basePath, fullPath, directoryID string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
@@ -1467,7 +1514,11 @@ func (m *SharedSubdirManager) rollbackUnpublishedSubdir(ctx context.Context, ful
 	if attrs == nil || attrs.ID != directoryID {
 		return
 	}
-	if _, err := m.backend.FileAttributes(cleanupCtx, path.Join(fullPath, sharedSubdirMarkerName)); err == nil {
+	markerPath, markerPathErr := sharedSubdirMarkerPath(basePath, directoryID)
+	if markerPathErr != nil {
+		return
+	}
+	if _, err := m.backend.FileAttributes(cleanupCtx, markerPath); err == nil {
 		return // published (or publication in flight): abort rollback
 	} else if !sharedNotFound(err) {
 		return // unreadable: fail closed
@@ -1489,7 +1540,7 @@ func (m *SharedSubdirManager) rollbackUnpublishedSubdir(ctx context.Context, ful
 // a changed directory identity, or a vanished directory fails immediately,
 // and a directory that stays unpublished past the poll window is refused
 // as unowned rather than guessed at.
-func (m *SharedSubdirManager) settleExistingSubdir(ctx context.Context, shared SharedExport, server, volumeName, subdirName, fullPath string, capacity int64) (SharedSubdirVolume, error) {
+func (m *SharedSubdirManager) settleExistingSubdir(ctx context.Context, shared SharedExport, server, volumeName, subdirName, basePath, fullPath string, capacity int64) (SharedSubdirVolume, error) {
 	for attempt := 0; ; attempt++ {
 		attrs, err := m.backend.FileAttributes(ctx, fullPath)
 		if err != nil {
@@ -1501,7 +1552,7 @@ func (m *SharedSubdirManager) settleExistingSubdir(ctx context.Context, shared S
 		if attrs.Type != "" && attrs.Type != qumulo.FileTypeDirectory {
 			return SharedSubdirVolume{}, fmt.Errorf("%w: existing path %q is not a directory", errVolumeIdentityChanged, fullPath)
 		}
-		marker, err := m.readSharedMarker(ctx, fullPath)
+		marker, err := m.readSharedMarker(ctx, basePath, attrs.ID)
 		if err != nil {
 			// Missing or not-yet-verifiable canonical marker: a racing
 			// provisioner may be mid-publish (pending marker written,
@@ -1531,6 +1582,9 @@ func (m *SharedSubdirManager) settleExistingSubdir(ctx context.Context, shared S
 			proto:          shared.Protocol,
 		}); err != nil {
 			return SharedSubdirVolume{}, err
+		}
+		if err := m.backend.SetDirectoryMode(ctx, fullPath, m.sharedDirectoryMode()); err != nil {
+			return SharedSubdirVolume{}, fmt.Errorf("set shared subdirectory mode on %q: %w", fullPath, err)
 		}
 		quota, err := m.ensureSharedQuota(ctx, attrs.ID, capacity)
 		if err != nil {
@@ -1586,7 +1640,7 @@ func (m *SharedSubdirManager) verifyOwnedSubdir(ctx context.Context, want shared
 	if attrs.ID != want.directoryID {
 		return nil, fmt.Errorf("%w: directory identity changed: path %q is %q, expected %q", errVolumeIdentityChanged, want.fullPath, attrs.ID, want.directoryID)
 	}
-	marker, err := m.readSharedMarker(ctx, want.fullPath)
+	marker, err := m.readSharedMarker(ctx, want.basePath, attrs.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1707,7 +1761,7 @@ func (m *SharedSubdirManager) DeleteSubdir(ctx context.Context, vol SharedSubdir
 	if attrs.Type != "" && attrs.Type != qumulo.FileTypeDirectory {
 		return fmt.Errorf("%w: refusing to delete %q: not a directory", errVolumeIdentityChanged, fullPath)
 	}
-	marker, err := m.readSharedMarker(ctx, fullPath)
+	marker, err := m.readSharedMarker(ctx, basePath, vol.DirectoryID)
 	if err != nil {
 		return err
 	}

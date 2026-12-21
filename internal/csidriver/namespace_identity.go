@@ -706,7 +706,7 @@ func NewNamespaceIdentityResolver(cfg NamespaceIdentityConfig) (*NamespaceIdenti
 	}
 	registry := normalized.Registry
 	if registry == nil {
-		registry = NewMemoryIdentityRegistry()
+		return nil, fmt.Errorf("%w: a durable shared identity registry is required; a nil registry is not silently replaced with process-local memory", ErrIdentityRegistryUnavailable)
 	}
 	r := &NamespaceIdentityResolver{
 		cfg:              normalized,
@@ -1276,10 +1276,7 @@ func (r *NamespaceIdentityResolver) resolveIdentityDetailed(ctx context.Context,
 		return nil, err
 	}
 	if namespaceUID == "" {
-		if err := validateNamespaceUID(r.namespaceUIDForName(namespace)); err != nil {
-			return nil, err
-		}
-		namespaceUID = r.namespaceUIDForName(namespace)
+		return nil, fmt.Errorf("%w: namespace %q has no Kubernetes UID", ErrNamespaceUIDRequired, namespace)
 	}
 	if err := validateNamespaceUID(namespaceUID); err != nil {
 		return nil, err
@@ -1741,10 +1738,25 @@ func findAvailableID(domain, cluster, namespaceUID string, base, maximum, minAll
 		return 0, fmt.Errorf("%w: %s range %d..%d for namespace %q", ErrIdentityRangeExhausted, domain, base, maximum, namespaceUID)
 	}
 	size := uint64(maximum) - uint64(base) + 1
+	// Deterministic per-namespace permutation of the range: the home slot
+	// comes from the identity hash and the secondary stride is coprime to the
+	// range size so probing visits every slot without the adjacent-ID bias of
+	// linear probing. Chosen allocations are persisted in the transactional
+	// registry, so a retry or restart reuses the committed ID.
 	sum := sha256.Sum256([]byte(domain + "\x00" + cluster + "\x00" + namespaceUID))
 	offset := binary.BigEndian.Uint64(sum[:8]) % size
+	stride := uint64(1)
+	if size > 1 {
+		stride = 1 + (offset % (size - 1))
+		for gcdUint64(stride, size) != 1 {
+			stride++
+			if stride >= size {
+				stride = 1
+			}
+		}
+	}
 	for probe := uint64(0); probe < size; probe++ {
-		candidate := uint32(uint64(base) + (offset+probe)%size)
+		candidate := uint32(uint64(base) + (offset+probe*stride)%size)
 		if validateReservedID(domain, candidate, minAllowed) != nil {
 			continue
 		}
@@ -1756,12 +1768,29 @@ func findAvailableID(domain, cluster, namespaceUID string, base, maximum, minAll
 	return 0, fmt.Errorf("%w: %s range %d..%d for namespace %q", ErrIdentityRangeExhausted, domain, base, maximum, namespaceUID)
 }
 
+func gcdUint64(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
 func findAvailableAuthID(cluster, namespaceUID string, used map[uint64]struct{}) (string, error) {
 	size := DefaultNamespaceAuthIDMax - DefaultNamespaceAuthIDBase + 1
 	sum := sha256.Sum256([]byte("authid\x00" + cluster + "\x00" + namespaceUID))
 	offset := binary.BigEndian.Uint64(sum[:8]) % size
+	stride := uint64(1)
+	if size > 1 {
+		stride = 1 + (offset % (size - 1))
+		for gcdUint64(stride, size) != 1 {
+			stride++
+			if stride >= size {
+				stride = 1
+			}
+		}
+	}
 	for probe := uint64(0); probe < size; probe++ {
-		candidate := DefaultNamespaceAuthIDBase + (offset+probe)%size
+		candidate := DefaultNamespaceAuthIDBase + (offset+probe*stride)%size
 		if candidate == 0 || candidate == math.MaxUint64 {
 			continue
 		}

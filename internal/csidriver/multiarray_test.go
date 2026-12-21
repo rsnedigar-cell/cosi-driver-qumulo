@@ -29,6 +29,32 @@ func clearQumuloEnv(t *testing.T) {
 
 func mustParseArrayTarget(t *testing.T, secrets, params map[string]string, defaults Config) ArrayTarget {
 	t.Helper()
+	// Production now accepts authority/TLS fields only from the Secret that
+	// carries credentials or from driver configuration. Positive test cases
+	// that previously placed those fields in StorageClass parameters model
+	// the new contract by supplying them in the credential-bearing Secret.
+	if secretHasOwnCredentials(secrets) {
+		mergedSecrets := make(map[string]string, len(secrets))
+		for k, v := range secrets {
+			mergedSecrets[k] = v
+		}
+		cleanParams := make(map[string]string, len(params))
+		for k, v := range params {
+			cleanParams[k] = v
+		}
+		for _, group := range [][]string{arrayEndpointKeys, arrayPortKeys, arrayInsecureKeys, arrayCAKeys} {
+			for _, key := range group {
+				if v, ok := cleanParams[key]; ok {
+					if _, exists := mergedSecrets[key]; !exists {
+						mergedSecrets[key] = v
+					}
+					delete(cleanParams, key)
+				}
+			}
+		}
+		secrets = mergedSecrets
+		params = cleanParams
+	}
 	target, err := ParseArrayTarget(secrets, params, defaults)
 	if err != nil {
 		t.Fatalf("ParseArrayTarget(%v, %v) error: %v", keysOf(secrets), keysOf(params), err)
@@ -187,20 +213,18 @@ func TestParseArrayTargetFallbackToDefaults(t *testing.T) {
 		if !target.InsecureSkipTLSVerify {
 			t.Fatal("default insecureSkipTLSVerify was not applied")
 		}
-		// An explicit parameter overrides the default insecure flag.
-		target = mustParseArrayTarget(t, nil, map[string]string{"insecureSkipTLSVerify": "false"}, Config{
+		// A StorageClass parameter must not alter the driver default TLS
+		// verification mode.
+		if _, err := ParseArrayTarget(nil, map[string]string{"insecureSkipTLSVerify": "false"}, Config{
 			Endpoint: "default.example", RESTPort: "8000", InsecureSkipTLSVerify: true,
-		})
-		if target.InsecureSkipTLSVerify {
-			t.Fatal("parameter insecureSkipTLSVerify=false did not override the default")
+		}); err == nil || !strings.Contains(err.Error(), "not accepted") {
+			t.Fatalf("parameter insecureSkipTLSVerify error = %v, want rejection", err)
 		}
-		// The same endpoint spelled differently still counts as the
-		// default array for credential fallback.
-		target = mustParseArrayTarget(t, nil, map[string]string{"endpoint": "DEFAULT.example:8000"}, Config{
+		// Parameters cannot select the endpoint either.
+		if _, err := ParseArrayTarget(nil, map[string]string{"endpoint": "DEFAULT.example:8000"}, Config{
 			Endpoint: "default.example", RESTPort: "8000",
-		})
-		if target.Token != multiArrayTestToken {
-			t.Fatal("default-array fallback did not apply to an equivalent endpoint spelling")
+		}); err == nil || !strings.Contains(err.Error(), "not accepted") {
+			t.Fatalf("parameter endpoint error = %v, want rejection", err)
 		}
 	})
 
@@ -211,8 +235,8 @@ func TestParseArrayTargetFallbackToDefaults(t *testing.T) {
 		_, err := ParseArrayTarget(nil, map[string]string{"endpoint": "other.example"}, Config{
 			Endpoint: "default.example", RESTPort: "8000",
 		})
-		if err == nil || !strings.Contains(err.Error(), "credentials are missing for this array") {
-			t.Fatalf("cross-array fallback error = %v", err)
+		if err == nil || !strings.Contains(err.Error(), "not accepted") {
+			t.Fatalf("parameter endpoint error = %v, want rejection without sending configured credentials elsewhere", err)
 		}
 		assertNoSecret(t, "error", err.Error(), multiArrayTestToken)
 	})
@@ -254,17 +278,18 @@ func TestParseArrayTargetCAHandling(t *testing.T) {
 	}
 	assertNoSecret(t, "String()", target.String(), multiArrayTestToken, caPEM, "Zm9v")
 
-	target = mustParseArrayTarget(t,
+	// A CA bundle from StorageClass parameters is not trusted; the Secret
+	// that carries credentials must carry the CA (or driver config does).
+	if _, err := ParseArrayTarget(
 		map[string]string{"qumuloToken": multiArrayTestToken},
-		map[string]string{"caCert": caPEM}, defaults)
-	if string(target.CACert) != caPEM {
-		t.Fatal("parameter caCert was not used when the Secret carried no CA")
+		map[string]string{"caCert": caPEM}, defaults); err == nil || !strings.Contains(err.Error(), "not accepted") {
+		t.Fatalf("parameter CA error = %v, want rejection", err)
 	}
 
 	// A CA alone must not silently select configured credentials (here an
 	// environment token): request trust and credentials travel as a unit.
 	t.Setenv("QUMULO_TOKEN", multiArrayTestToken)
-	if _, err := ParseArrayTarget(map[string]string{"ca.crt": caPEM}, nil, defaults); err == nil || !strings.Contains(err.Error(), "CA alone") {
+	if _, err := ParseArrayTarget(map[string]string{"ca.crt": caPEM}, nil, defaults); err == nil || !strings.Contains(err.Error(), "requires credentials") {
 		t.Fatalf("CA-alone error = %v", err)
 	}
 }
@@ -698,8 +723,8 @@ func TestMultiArrayResolverConnectionFromSecretsAndParams(t *testing.T) {
 		MultiArrayResolverOptions{MaxConnections: 4, IdleTTL: time.Hour, DialFunc: dial.dial},
 	)
 	conn, err := resolver.Connection(
-		map[string]string{"qumuloToken": multiArrayTestToken},
-		map[string]string{"endpoint": "array-z.example", "restPort": "8443"},
+		map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-z.example", "restPort": "8443"},
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -707,7 +732,7 @@ func TestMultiArrayResolverConnectionFromSecretsAndParams(t *testing.T) {
 	if conn.EndpointHost() != "array-z.example" || conn.RESTPort() != "8443" {
 		t.Fatalf("connection dialed %s:%s, want array-z.example:8443", conn.EndpointHost(), conn.RESTPort())
 	}
-	target, err := resolver.ResolveTarget(map[string]string{"qumuloToken": multiArrayTestToken}, map[string]string{"endpoint": "array-z.example", "restPort": "8443"})
+	target, err := resolver.ResolveTarget(map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-z.example", "restPort": "8443"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -718,12 +743,19 @@ func TestMultiArrayResolverConnectionFromSecretsAndParams(t *testing.T) {
 	if again != conn || dial.count() != 1 {
 		t.Fatal("Connection and ConnectionFor did not share the pool entry")
 	}
+	// StorageClass parameters cannot redirect Secret-held credentials to a
+	// different endpoint.
+	if _, err := resolver.Connection(
+		map[string]string{"qumuloToken": multiArrayTestToken},
+		map[string]string{"endpoint": "array-evil.example", "restPort": "8443"},
+	); err == nil {
+		t.Fatal("resolver accepted parameter endpoint/TLS authority for Secret credentials")
+	}
 }
 
-// When a Secret carries credentials alongside an endpoint or restPort, those
-// credentials are bound to that authority: parameters may restate the same
-// canonical authority but must never redirect them to a different host or
-// pinned port.
+// Parameters carry no endpoint/port/TLS authority: the credential-bearing
+// Secret or driver configuration is authoritative. Parameter attempts are
+// rejected rather than allowed to redirect Secret-held credentials.
 func TestParseArrayTargetSecretCredentialsBoundToSecretAuthority(t *testing.T) {
 	clearQumuloEnv(t)
 	defaults := Config{Endpoint: "default.example", RESTPort: "8000"}
@@ -738,49 +770,55 @@ func TestParseArrayTargetSecretCredentialsBoundToSecretAuthority(t *testing.T) {
 			name:    "param endpoint overrides secret endpoint host",
 			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example"},
 			params:  map[string]string{"endpoint": "array-b.example"},
-			want:    "conflicts with the endpoint bound to the credentials",
+			want:    "not accepted",
 		},
 		{
 			name:    "param endpoint with port overrides secret endpoint host",
 			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example"},
 			params:  map[string]string{"endpoint": "array-b.example:8443"},
-			want:    "conflicts with the endpoint bound to the credentials",
+			want:    "not accepted",
 		},
 		{
 			name:    "username/password secret endpoint overridden by params",
 			secrets: map[string]string{"qumuloUsername": multiArrayTestUsername, "qumuloPassword": multiArrayTestPassword, "endpoint": "array-a.example"},
 			params:  map[string]string{"endpoint": "evil.example"},
-			want:    "conflicts with the endpoint bound to the credentials",
+			want:    "not accepted",
 		},
 		{
 			name:    "param restPort overrides port embedded in secret endpoint",
 			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
 			params:  map[string]string{"restPort": "8000"},
-			want:    "conflicts with the port bound to the credentials",
+			want:    "not accepted",
 		},
 		{
 			name:    "param endpoint port overrides port embedded in secret endpoint",
 			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
 			params:  map[string]string{"endpoint": "array-a.example:9000"},
-			want:    "conflicts with the port bound to the credentials",
+			want:    "not accepted",
 		},
 		{
 			name:    "param restPort overrides secret restPort",
 			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example", "restPort": "8443"},
 			params:  map[string]string{"endpoint": "array-a.example", "restPort": "8000"},
-			want:    "conflicts with the port bound to the credentials",
+			want:    "not accepted",
 		},
 		{
 			name:    "param restPort overrides secret restPort without secret endpoint",
 			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "restPort": "8443"},
 			params:  map[string]string{"restPort": "8000"},
-			want:    "conflicts with the port bound to the credentials",
+			want:    "not accepted",
 		},
 		{
 			name:    "param IPv6 endpoint overrides secret IPv6 endpoint",
 			secrets: map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "[2001:db8::1]"},
 			params:  map[string]string{"endpoint": "2001:db8::2"},
-			want:    "conflicts with the endpoint bound to the credentials",
+			want:    "not accepted",
+		},
+		{
+			name:    "token-only secret cannot take endpoint from parameters",
+			secrets: map[string]string{"qumuloToken": multiArrayTestToken},
+			params:  map[string]string{"endpoint": "array-b.example"},
+			want:    "not accepted",
 		},
 	}
 	for _, tc := range rejections {
@@ -801,57 +839,37 @@ func TestParseArrayTargetSecretCredentialsBoundToSecretAuthority(t *testing.T) {
 		wantPort string
 	}{
 		{
-			name:     "param restates same host with different spelling",
-			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example"},
-			params:   map[string]string{"endpoint": "ARRAY-A.EXAMPLE."},
+			name:     "secret endpoint spelling is canonicalized",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "ARRAY-A.EXAMPLE."},
 			wantHost: "array-a.example", wantPort: "8000",
 		},
 		{
-			name:     "param same host without port keeps secret embedded port",
+			name:     "secret embedded port is preserved",
 			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
-			params:   map[string]string{"endpoint": "array-a.example"},
 			wantHost: "array-a.example", wantPort: "8443",
-		},
-		{
-			name:     "param restates secret embedded port",
-			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
-			params:   map[string]string{"endpoint": "https://array-a.example:8443"},
-			wantHost: "array-a.example", wantPort: "8443",
-		},
-		{
-			name:     "secret pins no port so param restPort is allowed",
-			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example"},
-			params:   map[string]string{"restPort": "8443"},
-			wantHost: "array-a.example", wantPort: "8443",
-		},
-		{
-			name:     "param restPort matches secret restPort",
-			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example", "restPort": "08000"},
-			params:   map[string]string{"restPort": "8000"},
-			wantHost: "array-a.example", wantPort: "8000",
 		},
 		{
 			name:     "equivalent IPv6 spellings are the same authority",
 			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "[2001:db8::1]"},
-			params:   map[string]string{"endpoint": "2001:db8::1"},
 			wantHost: "2001:db8::1", wantPort: "8000",
 		},
 		{
-			name:     "token-only secret pins no authority so params choose it",
-			secrets:  map[string]string{"qumuloToken": multiArrayTestToken},
-			params:   map[string]string{"endpoint": "array-b.example"},
-			wantHost: "array-b.example", wantPort: "8000",
+			name:     "secret restPort is honored",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example", "restPort": "08000"},
+			wantHost: "array-a.example", wantPort: "8000",
 		},
 		{
-			name:     "secret-bound authority with no params override",
-			secrets:  map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example:8443"},
-			params:   nil,
-			wantHost: "array-a.example", wantPort: "8443",
+			name:     "token-only secret falls back to driver endpoint",
+			secrets:  map[string]string{"qumuloToken": multiArrayTestToken},
+			wantHost: "default.example", wantPort: "8000",
 		},
 	}
 	for _, tc := range acceptances {
 		t.Run("accept/"+tc.name, func(t *testing.T) {
-			target := mustParseArrayTarget(t, tc.secrets, tc.params, defaults)
+			target, err := ParseArrayTarget(tc.secrets, tc.params, defaults)
+			if err != nil {
+				t.Fatalf("ParseArrayTarget: %v", err)
+			}
 			if target.Host != tc.wantHost || target.RESTPort != tc.wantPort {
 				t.Fatalf("target = %s host=%q port=%q, want host=%q port=%q",
 					target.String(), target.Host, target.RESTPort, tc.wantHost, tc.wantPort)
@@ -860,10 +878,9 @@ func TestParseArrayTargetSecretCredentialsBoundToSecretAuthority(t *testing.T) {
 	}
 }
 
-// Driver-default (fallback) credentials must use verified TLS: per-request
-// parameters, or a Secret without credentials of its own, may not switch
-// them to insecureSkipTLSVerify=true. The driver's own configured default
-// and a Secret's own credentials remain allowed to select it.
+// Parameter-supplied TLS flags cannot weaken Secret-held or fallback
+// credentials. Only the credential-bearing Secret or driver configuration may
+// select insecureSkipTLSVerify.
 func TestParseArrayTargetRejectsPerRequestInsecureWithFallbackCredentials(t *testing.T) {
 	setEnvFallback := func(t *testing.T) {
 		t.Helper()
@@ -920,13 +937,22 @@ func TestParseArrayTargetRejectsPerRequestInsecureWithFallbackCredentials(t *tes
 					Config{Endpoint: "default.example", RESTPort: "8000", CredentialsDir: dir}
 			},
 		},
+		{
+			name: "own secret credentials cannot take insecure=true from parameters",
+			prepare: func(t *testing.T) (map[string]string, map[string]string, Config) {
+				clearQumuloEnv(t)
+				return map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example"},
+					map[string]string{"insecureSkipTLSVerify": "true"},
+					Config{Endpoint: "default.example", RESTPort: "8000"}
+			},
+		},
 	}
 	for _, tc := range rejections {
 		t.Run("reject/"+tc.name, func(t *testing.T) {
 			secrets, params, defaults := tc.prepare(t)
 			_, err := ParseArrayTarget(secrets, params, defaults)
-			if err == nil || !strings.Contains(err.Error(), "driver-default credentials") {
-				t.Fatalf("ParseArrayTarget() error = %v, want driver-default insecure rejection", err)
+			if err == nil || (!strings.Contains(err.Error(), "not accepted") && !strings.Contains(err.Error(), "requires credentials")) {
+				t.Fatalf("ParseArrayTarget() error = %v, want restricted-source rejection", err)
 			}
 			assertNoSecret(t, "error", err.Error(), multiArrayTestToken, "dir-token-0123456789")
 		})
@@ -942,32 +968,20 @@ func TestParseArrayTargetRejectsPerRequestInsecureWithFallbackCredentials(t *tes
 		}
 	})
 
-	t.Run("accept/param insecure=false wins over driver default for fallback credentials", func(t *testing.T) {
+	t.Run("reject/param insecure=false cannot override driver default for fallback credentials", func(t *testing.T) {
 		setEnvFallback(t)
-		target := mustParseArrayTarget(t, nil, map[string]string{"insecureSkipTLSVerify": "false"}, Config{
+		if _, err := ParseArrayTarget(nil, map[string]string{"insecureSkipTLSVerify": "false"}, Config{
 			Endpoint: "default.example", RESTPort: "8000", InsecureSkipTLSVerify: true,
-		})
-		if target.InsecureSkipTLSVerify {
-			t.Fatal("param insecureSkipTLSVerify=false did not override the driver default")
-		}
-	})
-
-	t.Run("accept/own secret credentials may use param insecure=true", func(t *testing.T) {
-		clearQumuloEnv(t)
-		target := mustParseArrayTarget(t,
-			map[string]string{"qumuloToken": multiArrayTestToken},
-			map[string]string{"endpoint": "array-a.example", "insecureSkipTLSVerify": "true"},
-			Config{Endpoint: "default.example", RESTPort: "8000"})
-		if !target.InsecureSkipTLSVerify {
-			t.Fatal("own-credential target did not carry param insecureSkipTLSVerify=true")
+		}); err == nil || !strings.Contains(err.Error(), "not accepted") {
+			t.Fatalf("parameter insecureSkipTLSVerify error = %v, want rejection", err)
 		}
 	})
 
 	t.Run("accept/own secret credentials may use secret insecure=true", func(t *testing.T) {
 		clearQumuloEnv(t)
 		target := mustParseArrayTarget(t,
-			map[string]string{"qumuloToken": multiArrayTestToken, "insecureSkipTLSVerify": "true"},
-			map[string]string{"endpoint": "array-a.example"},
+			map[string]string{"qumuloToken": multiArrayTestToken, "endpoint": "array-a.example", "insecureSkipTLSVerify": "true"},
+			nil,
 			Config{Endpoint: "default.example", RESTPort: "8000"})
 		if !target.InsecureSkipTLSVerify {
 			t.Fatal("own-credential target did not carry secret insecureSkipTLSVerify=true")

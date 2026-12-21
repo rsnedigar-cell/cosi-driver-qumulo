@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2485,5 +2486,96 @@ func TestRotationManagerDeliveryConfirmationAndAuthorizedReconciler(t *testing.T
 	}
 	if !fake.has(rotated.Primary.AccessKeyID) {
 		t.Fatal("reconciler revoked active primary")
+	}
+}
+
+func TestFileSecretBackendCASAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "secret-backend")
+	backend, err := NewFileSecretBackend(dir)
+	if err != nil {
+		t.Fatalf("NewFileSecretBackend: %v", err)
+	}
+	key := "qumulo-cosi/grants/test-key"
+	rev1, err := backend.PutSecret(ctx, key, []byte("one"), 0)
+	if err != nil || rev1 == 0 {
+		t.Fatalf("PutSecret create = rev %d err=%v", rev1, err)
+	}
+	data, gotRev, err := backend.GetSecret(ctx, key)
+	if err != nil || string(data) != "one" || gotRev != rev1 {
+		t.Fatalf("GetSecret = %q rev %d err=%v", data, gotRev, err)
+	}
+	if _, err := backend.PutSecret(ctx, key, []byte("stale"), 0); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("duplicate create = %v, want ErrRevisionConflict", err)
+	}
+	rev2, err := backend.PutSecret(ctx, key, []byte("two"), rev1)
+	if err != nil || rev2 <= rev1 {
+		t.Fatalf("PutSecret update = rev %d err=%v", rev2, err)
+	}
+	if _, err := backend.PutSecret(ctx, key, []byte("stale"), rev1); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale update = %v, want ErrRevisionConflict", err)
+	}
+	restarted, err := NewFileSecretBackend(dir)
+	if err != nil {
+		t.Fatalf("restart NewFileSecretBackend: %v", err)
+	}
+	data, gotRev, err = restarted.GetSecret(ctx, key)
+	if err != nil || string(data) != "two" || gotRev != rev2 {
+		t.Fatalf("restart GetSecret = %q rev %d err=%v", data, gotRev, err)
+	}
+	if err := restarted.DeleteSecret(ctx, key, rev1); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale delete = %v, want ErrRevisionConflict", err)
+	}
+	if err := restarted.DeleteSecret(ctx, key, rev2); err != nil {
+		t.Fatalf("DeleteSecret: %v", err)
+	}
+	if _, _, err := backend.GetSecret(ctx, key); !errors.Is(err, ErrSecretNotFound) {
+		t.Fatalf("GetSecret after delete = %v, want ErrSecretNotFound", err)
+	}
+}
+
+func TestRevokeAllMissingRecordSweepsSuppliedOwnerKeys(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeRotationKeys()
+	mgr := NewRotationManager(store, fake, "cluster-a", time.Hour)
+	owner := qumulo.Identity{AuthID: "auth-orphan", Name: "orphan"}
+	owned, err := fake.CreateAccessKey(ctx, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := fake.CreateAccessKey(ctx, qumulo.Identity{AuthID: "auth-other", Name: "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.RevokeAll(ctx, "grant-missing", owner); err != nil {
+		t.Fatalf("RevokeAll missing record with owner: %v", err)
+	}
+	if fake.has(owned.AccessKeyID) {
+		t.Fatalf("owner key %s survived missing-record RevokeAll", owned.AccessKeyID)
+	}
+	if !fake.has(other.AccessKeyID) {
+		t.Fatalf("unrelated owner key %s was revoked", other.AccessKeyID)
+	}
+	if _, _, err := store.LoadGrantRecord(ctx, "grant-missing"); !errors.Is(err, ErrGrantRecordNotFound) {
+		t.Fatalf("missing-record revocation left tombstone: %v", err)
+	}
+}
+
+func TestStickyBitValidationUsesRawStatMode(t *testing.T) {
+	st := syscall.Stat_t{
+		Mode:  syscall.S_IFDIR | 0o1777,
+		Nlink: 2,
+		Uid:   uint32(os.Geteuid()),
+	}
+	if err := validateTrustedDirStat(st, nil); err != nil {
+		t.Fatalf("sticky world-writable directory rejected: %v", err)
+	}
+	st.Mode = syscall.S_IFDIR | 0o0777
+	if err := validateTrustedDirStat(st, nil); !errors.Is(err, ErrGrantPermissions) {
+		t.Fatalf("non-sticky world-writable directory error = %v, want ErrGrantPermissions", err)
 	}
 }

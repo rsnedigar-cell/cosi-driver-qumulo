@@ -446,6 +446,50 @@ func (m *mockFileClient) putRaw(p string, data []byte) {
 	m.files[p] = &mockFile{id: id, path: p, name: path.Base(p), data: append([]byte(nil), data...), version: 1}
 }
 
+func TestFileStoreFencedUpdatesRejectStaleOwner(t *testing.T) {
+	ctx := context.Background()
+	client := newMockFileClient()
+	store := NewFileStore(client, "/cosi/journal")
+	now := time.Date(2026, 7, 8, 9, 10, 11, 0, time.UTC)
+	store.now = func() time.Time { return now }
+	rec := testRecord("fenced-1", StatePending)
+	rec.LeaseUntil = now.Add(-time.Second)
+	if err := store.PutIntent(ctx, rec); err != nil {
+		t.Fatalf("PutIntent: %v", err)
+	}
+	claimed, err := store.ClaimIntent(ctx, "fenced-1", StatePending, 0, "owner-1", now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ClaimIntent: %v", err)
+	}
+	renewed, err := store.RenewLease(ctx, "fenced-1", StatePending, claimed.Attempt, "owner-1", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("RenewLease: %v", err)
+	}
+	if renewed.Attempt != claimed.Attempt || !renewed.LeaseUntil.Equal(now.Add(time.Minute)) {
+		t.Fatalf("renewed record = %+v", renewed)
+	}
+	if _, err := store.RenewLease(ctx, "fenced-1", StatePending, claimed.Attempt, "other-owner", now.Add(time.Minute)); !errors.Is(err, ErrStateConflict) {
+		t.Fatalf("stale RenewLease error = %v, want ErrStateConflict", err)
+	}
+	if _, err := store.RenewLease(ctx, "fenced-1", StatePending, claimed.Attempt-1, "owner-1", now.Add(time.Minute)); !errors.Is(err, ErrStateConflict) {
+		t.Fatalf("stale-attempt RenewLease error = %v, want ErrStateConflict", err)
+	}
+	updated, err := store.UpdateStateFenced(ctx, "fenced-1", StatePending, StateCommitted, "done", claimed.Attempt, "owner-1", time.Time{})
+	if err != nil {
+		t.Fatalf("UpdateStateFenced: %v", err)
+	}
+	if updated.State != StateCommitted || updated.Attempt != claimed.Attempt+1 {
+		t.Fatalf("updated record = %+v", updated)
+	}
+	if _, err := store.UpdateStateFenced(ctx, "fenced-1", StatePending, StateFailed, "late", claimed.Attempt, "owner-1", time.Time{}); !errors.Is(err, ErrStateConflict) {
+		t.Fatalf("stale UpdateStateFenced error = %v, want ErrStateConflict", err)
+	}
+	all, err := store.ListAll(ctx)
+	if err != nil || len(all) != 1 || all[0].State != StateCommitted {
+		t.Fatalf("ListAll = %+v err=%v", all, err)
+	}
+}
+
 func TestFileStoreRoundTripWithMock(t *testing.T) {
 	ctx := context.Background()
 	client := newMockFileClient()

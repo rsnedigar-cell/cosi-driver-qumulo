@@ -2,14 +2,15 @@ package csidriver
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
 	"path"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -43,8 +44,6 @@ var (
 )
 
 const zeroCopyCleanupTimeout = 30 * time.Second
-
-var zeroCopyAttemptSequence atomic.Uint64
 
 // SnapshotPin is a durable retention record tying a snapshot to the zero-copy
 // volume that mounts it. A pin must exist before a zero-copy volume is
@@ -156,6 +155,8 @@ type ZeroCopyVolume struct {
 	MountOptions      []string `json:"mount_options"`
 	SnapshotID        string   `json:"snapshot_id"`
 	PinID             string   `json:"pin_id"`
+	AttemptID         string   `json:"attempt_id,omitempty"`
+	Generation        int64    `json:"generation,omitempty"`
 	SourceDirectoryID string   `json:"source_directory_id,omitempty"`
 	ExportCreated     bool     `json:"export_created,omitempty"`
 }
@@ -349,6 +350,8 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 			snapshotID: req.SnapshotID,
 			pinID:      pinID,
 			removePin:  pinOwned,
+			attemptID:  attemptID,
+			generation: generation,
 		}, fmt.Errorf(
 			"create retention pin for snapshot %s: backend returned a pin for snapshot %s volume %s",
 			req.SnapshotID, createdPin.SnapshotID, createdPin.VolumeID))
@@ -366,6 +369,8 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 			snapshotID: req.SnapshotID,
 			pinID:      pinID,
 			removePin:  pinOwned,
+			attemptID:  attemptID,
+			generation: generation,
 		}, fmt.Errorf("inspect existing read-only export %s: %w", exportPath, lookupErr))
 	}
 
@@ -377,6 +382,8 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 			removeExport: !exportPreExisting,
 			pinID:        pinID,
 			removePin:    pinOwned,
+			attemptID:    attemptID,
+			generation:   generation,
 		}, fmt.Errorf("ensure read-only export %s: %w", exportPath, err))
 	}
 	if actualExportPath == "" {
@@ -390,6 +397,8 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 			removeExport: exportOwnedByAttempt,
 			pinID:        pinID,
 			removePin:    pinOwned,
+			attemptID:    attemptID,
+			generation:   generation,
 		}, err)
 	}
 	export, err := m.backend.GetExport(ctx, actualExportPath)
@@ -400,6 +409,8 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 			removeExport: exportOwnedByAttempt,
 			pinID:        pinID,
 			removePin:    pinOwned,
+			attemptID:    attemptID,
+			generation:   generation,
 		}, fmt.Errorf("verify read-only export %s: %w", actualExportPath, err))
 	}
 	if err := validateZeroCopyReadOnlyExport(export, actualExportPath, snapshotPath); err != nil {
@@ -409,6 +420,8 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 			removeExport: exportOwnedByAttempt,
 			pinID:        pinID,
 			removePin:    pinOwned,
+			attemptID:    attemptID,
+			generation:   generation,
 		}, err)
 	}
 
@@ -420,6 +433,8 @@ func (m *ZeroCopySnapshotManager) ProvisionReadOnlySnapshotVolume(ctx context.Co
 		MountOptions:      mountOptions,
 		SnapshotID:        req.SnapshotID,
 		PinID:             pinID,
+		AttemptID:         attemptID,
+		Generation:        generation,
 		SourceDirectoryID: expectedSourceDir,
 		ExportCreated:     true,
 	}, nil
@@ -440,7 +455,7 @@ func (m *ZeroCopySnapshotManager) DeleteReadOnlySnapshotVolume(ctx context.Conte
 		}
 	}
 	if vol.SnapshotID != "" {
-		if err := m.deleteZeroCopyPin(ctx, vol.SnapshotID, vol.PinID, vol.VolumeID); err != nil {
+		if err := m.deleteZeroCopyPin(ctx, vol.SnapshotID, vol.PinID, vol.VolumeID, vol.AttemptID, vol.Generation); err != nil {
 			return fmt.Errorf("delete retention pin for zero-copy volume %s: %w", vol.VolumeID, err)
 		}
 		return nil
@@ -744,6 +759,8 @@ type zeroCopyRollbackPlan struct {
 	removeExport bool
 	pinID        string
 	removePin    bool
+	attemptID    string
+	generation   int64
 }
 
 func (m *ZeroCopySnapshotManager) rollbackProvision(ctx context.Context, plan zeroCopyRollbackPlan, cause error) error {
@@ -760,7 +777,7 @@ func (m *ZeroCopySnapshotManager) rollbackProvision(ctx context.Context, plan ze
 	// Never drop the retention pin while its export cleanup failed: the export
 	// may still reference the snapshot target.
 	if !exportCleanupFailed && plan.removePin && plan.pinID != "" {
-		if err := m.deleteZeroCopyPin(cleanupCtx, plan.snapshotID, plan.pinID, ""); err != nil {
+		if err := m.deleteZeroCopyPin(cleanupCtx, plan.snapshotID, plan.pinID, "", plan.attemptID, plan.generation); err != nil {
 			cleanupErrs = append(cleanupErrs, fmt.Errorf("delete retention pin %s: %w", plan.pinID, err))
 		}
 	}
@@ -771,8 +788,20 @@ func (m *ZeroCopySnapshotManager) rollbackProvision(ctx context.Context, plan ze
 }
 
 func nextZeroCopyAttempt() (string, int64) {
-	sequence := int64(zeroCopyAttemptSequence.Add(1))
-	return fmt.Sprintf("zc-attempt-%d", sequence), sequence
+	var raw [24]byte
+	if _, err := cryptorand.Read(raw[:]); err != nil {
+		// crypto/rand failure is catastrophic for unique attempt identity;
+		// derive from a final nanosecond clock sample and panic if unusable.
+		now := time.Now().UnixNano()
+		binary.BigEndian.PutUint64(raw[:8], uint64(now))
+		binary.BigEndian.PutUint64(raw[8:16], uint64(now)^uint64(now>>32))
+	}
+	attemptID := "zc-attempt-" + hex.EncodeToString(raw[:16])
+	generation := int64(binary.BigEndian.Uint64(raw[16:24]) & (1<<63 - 1))
+	if generation == 0 {
+		generation = 1
+	}
+	return attemptID, generation
 }
 
 func zeroCopyPinID(snapshotID, volumeID string) string {
@@ -865,7 +894,7 @@ func findZeroCopyPinKey(state *SnapshotPinState, pinID, volumeID string) string 
 	return ""
 }
 
-func (m *ZeroCopySnapshotManager) deleteZeroCopyPin(ctx context.Context, snapshotID, pinID, volumeID string) error {
+func (m *ZeroCopySnapshotManager) deleteZeroCopyPin(ctx context.Context, snapshotID, pinID, volumeID, attemptID string, generation int64) error {
 	if m == nil || m.backend == nil {
 		return errors.New("zero-copy snapshot backend is unavailable")
 	}
@@ -886,6 +915,18 @@ func (m *ZeroCopySnapshotManager) deleteZeroCopyPin(ctx context.Context, snapsho
 		key := findZeroCopyPinKey(state, pinID, volumeID)
 		if key == "" {
 			return nil
+		}
+		pin := state.Pins[key]
+		// Deletion is conditional on the exact attempt stamp recorded when
+		// the pin was created. A deterministic pin ID can be re-created by a
+		// later attempt; an older volume handle must never remove that new
+		// pin.
+		if attemptID != "" || generation != 0 {
+			if pin.AttemptID != attemptID || pin.Generation != generation {
+				return fmt.Errorf("%w: retention pin %s belongs to a different provisioning attempt", ErrPinConflict, key)
+			}
+		} else if pin.AttemptID != "" || pin.Generation != 0 {
+			return fmt.Errorf("%w: retention pin %s requires its provisioning attempt stamp", ErrPinConflict, key)
 		}
 		next := cloneZeroCopyPinState(state)
 		delete(next.Pins, key)

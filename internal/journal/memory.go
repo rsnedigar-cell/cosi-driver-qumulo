@@ -223,6 +223,83 @@ func (s *MemoryStore) ListPending(ctx context.Context) ([]IntentRecord, error) {
 	return out, nil
 }
 
+// ListAll returns deep copies of every record sorted by ID.
+func (s *MemoryStore) ListAll(ctx context.Context) ([]IntentRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]IntentRecord, 0, len(s.records))
+	for _, rec := range s.records {
+		out = append(out, cloneIntentRecord(rec))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (s *MemoryStore) UpdateStateFenced(ctx context.Context, id string, expectedState, nextState OperationState, lastErr string, expectedAttempt int, ownerID string, nextAttemptAt time.Time) (IntentRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateIntentID(id); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateOperationState(expectedState); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateOperationState(nextState); err != nil {
+		return IntentRecord{}, err
+	}
+	if strings.TrimSpace(ownerID) == "" {
+		return IntentRecord{}, errors.New("journal: fenced update owner id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[id]
+	if !ok {
+		return IntentRecord{}, ErrIntentNotFound
+	}
+	if rec.State != expectedState || rec.Attempt != expectedAttempt || rec.OwnerID != ownerID {
+		return IntentRecord{}, ErrStateConflict
+	}
+	rec.State = nextState
+	rec.LastError = lastErr
+	rec.Attempt++
+	rec.UpdatedAt = s.clock()
+	rec.NextAttemptAt = nextAttemptAt
+	s.records[id] = cloneIntentRecord(rec)
+	return cloneIntentRecord(rec), nil
+}
+
+func (s *MemoryStore) RenewLease(ctx context.Context, id string, expectedState OperationState, expectedAttempt int, ownerID string, leaseUntil time.Time) (IntentRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateIntentID(id); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateOperationState(expectedState); err != nil {
+		return IntentRecord{}, err
+	}
+	if strings.TrimSpace(ownerID) == "" {
+		return IntentRecord{}, errors.New("journal: lease renewal owner id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[id]
+	if !ok {
+		return IntentRecord{}, ErrIntentNotFound
+	}
+	if rec.State != expectedState || rec.Attempt != expectedAttempt || rec.OwnerID != ownerID {
+		return IntentRecord{}, ErrStateConflict
+	}
+	rec.LeaseUntil = leaseUntil
+	rec.UpdatedAt = s.clock()
+	s.records[id] = cloneIntentRecord(rec)
+	return cloneIntentRecord(rec), nil
+}
+
 // DeleteIntent removes a record. Missing IDs return ErrIntentNotFound.
 func (s *MemoryStore) DeleteIntent(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {

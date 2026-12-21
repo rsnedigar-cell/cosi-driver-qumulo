@@ -186,6 +186,13 @@ type DatasetBackend interface {
 	DeleteDirectory(ctx context.Context, fileID string) error
 }
 
+// DatasetResourceVerifier is an optional backend capability that can prove no
+// bucket, export, share, quota or directory still carries datasetID's
+// ownership marker after its durable binding record is gone.
+type DatasetResourceVerifier interface {
+	VerifyNoDatasetResources(ctx context.Context, datasetID string) error
+}
+
 // OwnershipBackend is an optional backend capability for stamping and
 // enforcing immutable dataset ownership metadata.
 type OwnershipBackend interface {
@@ -1105,7 +1112,16 @@ func (b *Binder) getSMBShare(ctx context.Context, name string) (*SMBShareState, 
 
 func ownershipMarkerFor(namespace, datasetID string) string {
 	sum := sha256.Sum256([]byte("qumulo-dataset-ownership-v1\x00" + namespace + "\x00" + datasetID))
-	return "dsm-" + hex.EncodeToString(sum[:16])
+	// Embed the hex-encoded dataset ID prefix so a missing binding record can
+	// still be verified against live resources without guessing its namespace.
+	return "dsm-" + hex.EncodeToString([]byte(datasetID)) + "-" + hex.EncodeToString(sum[:16])
+}
+
+func ownershipMarkerNamesDataset(marker, datasetID string) bool {
+	if datasetID == "" || marker == "" {
+		return false
+	}
+	return strings.HasPrefix(marker, "dsm-"+hex.EncodeToString([]byte(datasetID))+"-")
 }
 
 func newOwnershipGeneration() (string, error) {
@@ -2526,7 +2542,17 @@ func (b *Binder) UnbindDataset(ctx context.Context, datasetID string, opts Unbin
 	rec, err := b.store.Get(ctx, datasetID)
 	if err != nil {
 		if errors.Is(err, ErrBindingNotFound) {
-			return nil
+			// An absent binding record is not proof that its resources are
+			// gone. Only a backend that can verify no resources carry this
+			// dataset's marker may report a clean success.
+			if verifier, ok := b.backend.(DatasetResourceVerifier); ok {
+				if verifyErr := verifier.VerifyNoDatasetResources(ctx, datasetID); verifyErr == nil {
+					return nil
+				} else {
+					return fmt.Errorf("%w: dataset %s has no durable binding record: %v", ErrBindingNotFound, datasetID, verifyErr)
+				}
+			}
+			return fmt.Errorf("%w: dataset %s has no durable binding record and the backend cannot verify its resources are gone", ErrBindingNotFound, datasetID)
 		}
 		return err
 	}

@@ -41,6 +41,10 @@ var ErrAuditVerification = errors.New("audit verification failed")
 // expected stream head no longer matches the durable head.
 var ErrAuditHeadConflict = errors.New("audit stream head conflict")
 
+// ErrAuditEventConflict is returned when an EventID is reused with different
+// event content instead of replaying the same committed event.
+var ErrAuditEventConflict = errors.New("audit event id reused with different content")
+
 // AuditSignatureVerifier checks cryptographic signatures over canonical event
 // hashes. keyID and algorithm are supplied explicitly so domain separation
 // matches the signer and the event metadata.
@@ -335,6 +339,70 @@ func auditEventStreamID(event AuditEvent) string {
 		return ""
 	}
 	return event.Metadata[AuditMetadataStreamID]
+}
+
+func auditEventsSameContent(a, b AuditEvent) bool {
+	if a.EventID != b.EventID ||
+		!a.Timestamp.Equal(b.Timestamp) ||
+		a.Actor != b.Actor ||
+		a.Namespace != b.Namespace ||
+		a.Action != b.Action ||
+		a.Resource != b.Resource ||
+		a.Protocol != b.Protocol ||
+		a.Outcome != b.Outcome ||
+		a.Reason != b.Reason {
+		return false
+	}
+	if len(a.Metadata) != len(b.Metadata) {
+		return false
+	}
+	for k, v := range a.Metadata {
+		if b.Metadata[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func auditEventMatchesRequest(request, stored AuditEvent) bool {
+	if request.EventID != "" && request.EventID != stored.EventID {
+		return false
+	}
+	if !request.Timestamp.IsZero() && !request.Timestamp.Equal(stored.Timestamp) {
+		return false
+	}
+	if request.Actor != stored.Actor ||
+		request.Namespace != stored.Namespace ||
+		request.Action != stored.Action ||
+		request.Resource != stored.Resource ||
+		request.Protocol != stored.Protocol ||
+		request.Outcome != stored.Outcome ||
+		request.Reason != stored.Reason {
+		return false
+	}
+	requestMeta := make(map[string]string, len(request.Metadata))
+	for k, v := range request.Metadata {
+		if k == AuditMetadataStreamID || k == AuditMetadataOperationID {
+			continue
+		}
+		requestMeta[k] = v
+	}
+	storedMeta := make(map[string]string, len(stored.Metadata))
+	for k, v := range stored.Metadata {
+		if k == AuditMetadataStreamID || k == AuditMetadataOperationID {
+			continue
+		}
+		storedMeta[k] = v
+	}
+	if len(requestMeta) != len(storedMeta) {
+		return false
+	}
+	for k, v := range requestMeta {
+		if storedMeta[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 func auditEventOperationID(event AuditEvent) string {
@@ -673,6 +741,9 @@ func (l *AuditLogger) SignAndEmit(ctx context.Context, event AuditEvent) (AuditE
 	if existing, found, err := l.lookupCommittedLocked(ctx, opID); err != nil {
 		return AuditEvent{}, err
 	} else if found {
+		if !auditEventMatchesRequest(event, existing) {
+			return AuditEvent{}, fmt.Errorf("%w: operation id %q", ErrAuditEventConflict, opID)
+		}
 		return cloneAuditEvent(existing), nil
 	}
 
@@ -864,7 +935,9 @@ func (s *MemoryAuditSink) Emit(ctx context.Context, event AuditEvent) error {
 	}
 	if opID != "" {
 		if existing, ok := st.byOp[opID]; ok {
-			_ = existing
+			if !auditEventsSameContent(existing, event) {
+				return fmt.Errorf("%w: operation id %q", ErrAuditEventConflict, opID)
+			}
 			return nil
 		}
 	}
@@ -919,6 +992,9 @@ func (s *MemoryAuditSink) CommitAuditEvent(ctx context.Context, expectedHead Aud
 	}
 	if opID != "" {
 		if existing, ok := st.byOp[opID]; ok {
+			if !auditEventsSameContent(existing, event) {
+				return AuditEvent{}, st.head, fmt.Errorf("%w: operation id %q", ErrAuditEventConflict, opID)
+			}
 			return cloneAuditEvent(existing), st.head, nil
 		}
 	}

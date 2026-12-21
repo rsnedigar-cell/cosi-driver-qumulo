@@ -229,10 +229,10 @@ func validateTrustedDirStat(st syscall.Stat_t, exactMode *os.FileMode) error {
 	}
 	otherWrite := perm&0o002 != 0
 	groupWrite := perm&0o020 != 0
-	if otherWrite && os.FileMode(st.Mode)&os.ModeSticky == 0 {
+	if otherWrite && !hasStickyBit(st) {
 		return fmt.Errorf("%w: grant directory parent is writable by other", ErrGrantPermissions)
 	}
-	if groupWrite && os.FileMode(st.Mode)&os.ModeSticky == 0 && st.Uid != uint32(os.Geteuid()) {
+	if groupWrite && !hasStickyBit(st) && st.Uid != uint32(os.Geteuid()) {
 		return fmt.Errorf("%w: grant directory parent is writable by an untrusted group", ErrGrantPermissions)
 	}
 	return nil
@@ -3156,7 +3156,7 @@ func (m *RotationManager) ReconcileGrant(ctx context.Context, grantID string, no
 				return nil, err
 			}
 		}
-		if err := m.RevokeAll(ctx, grantID); err != nil {
+		if err := m.RevokeAll(ctx, grantID, rec.Owner); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -3277,12 +3277,30 @@ func (m *RotationManager) ReapExpiredSecondary(ctx context.Context, grantID stri
 // currently absent, fencing concurrent initializers), retires every
 // owner-scoped key and recorded pending key, and deletes the tombstone only
 // after all revocations and in-flight mint intents are settled.
-func (m *RotationManager) RevokeAll(ctx context.Context, grantID string) error {
+func (m *RotationManager) RevokeAll(ctx context.Context, grantID string, owners ...any) error {
 	if err := m.validate(); err != nil {
 		return err
 	}
 	if err := validateGrantRecordIdentifiers(m.ClusterID, grantID); err != nil {
 		return err
+	}
+	var suppliedOwner qumulo.Identity
+	for _, raw := range owners {
+		switch v := raw.(type) {
+		case nil:
+		case qumulo.Identity:
+			if v.AuthID != "" {
+				suppliedOwner = v
+			}
+		case *qumulo.Identity:
+			if v != nil && v.AuthID != "" {
+				suppliedOwner = *v
+			}
+		case string:
+			if strings.TrimSpace(v) != "" {
+				suppliedOwner = qumulo.Identity{AuthID: strings.TrimSpace(v)}
+			}
+		}
 	}
 
 	var rec *GrantRotationRecord
@@ -3312,8 +3330,27 @@ func (m *RotationManager) RevokeAll(ctx context.Context, grantID string) error {
 				}
 				return saveErr
 			}
-			// No key can exist under a fresh fence: an initializer can only
-			// mint after persisting an intent, and our create won CAS.
+			// Even with no stored record the caller may know the grant owner.
+			// Keep the tombstone until the owner's keys have been swept so a
+			// concurrent initializer is fenced for the whole cleanup.
+			if suppliedOwner.AuthID != "" {
+				keys, listErr := m.listOwnerKeys(ctx, suppliedOwner)
+				if listErr != nil {
+					return fmt.Errorf("list owner keys for missing grant revocation: %w", listErr)
+				}
+				var revokeErrs []error
+				for _, key := range keys {
+					if key.AccessKeyID == "" {
+						continue
+					}
+					if err := m.deleteKeyIdempotent(ctx, key.AccessKeyID); err != nil {
+						revokeErrs = append(revokeErrs, fmt.Errorf("revoke access key %s: %w", key.AccessKeyID, err))
+					}
+				}
+				if len(revokeErrs) > 0 {
+					return errors.Join(revokeErrs...)
+				}
+			}
 			if err := m.Store.DeleteGrantRecord(ctx, grantID, createdRev); err != nil {
 				return fmt.Errorf("delete revocation tombstone: %w", err)
 			}
@@ -3367,6 +3404,9 @@ func (m *RotationManager) RevokeAll(ctx context.Context, grantID string) error {
 	owner := rec.Owner
 	if owner.AuthID == "" && rec.PendingMint != nil {
 		owner = rec.PendingMint.Owner
+	}
+	if owner.AuthID == "" && suppliedOwner.AuthID != "" {
+		owner = suppliedOwner
 	}
 	if owner.AuthID != "" {
 		keys, listErr := m.listOwnerKeys(ctx, owner)
@@ -3503,8 +3543,15 @@ func (m *RotationManager) RevokeAll(ctx context.Context, grantID string) error {
 		}
 		// Re-list owner keys immediately before deleting the tombstone so a
 		// key minted after the first pass is still retired.
-		if loaded.Owner.AuthID != "" {
-			keys, listErr := m.listOwnerKeys(ctx, loaded.Owner)
+		finalOwner := loaded.Owner
+		if finalOwner.AuthID == "" && rec.Owner.AuthID != "" {
+			finalOwner = rec.Owner
+		}
+		if finalOwner.AuthID == "" && suppliedOwner.AuthID != "" {
+			finalOwner = suppliedOwner
+		}
+		if finalOwner.AuthID != "" {
+			keys, listErr := m.listOwnerKeys(ctx, finalOwner)
 			if listErr != nil {
 				return listErr
 			}

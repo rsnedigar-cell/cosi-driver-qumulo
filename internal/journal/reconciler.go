@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,19 @@ type ReconcilerConfig struct {
 	// LeaseDuration bounds an in-flight claim taken before side effects. Zero
 	// derives a duration from PollInterval.
 	LeaseDuration time.Duration
+	// MaxAttempts caps how many reconciliation attempts an intent may take
+	// before it is transitioned to the terminal Failed state. Zero uses 10.
+	MaxAttempts int
+	// BackoffBase is the initial retry delay for a failed reconciliation and
+	// for Start error retries. Zero uses one second.
+	BackoffBase time.Duration
+	// MaxBackoff caps exponential retry delays. Zero uses five minutes.
+	MaxBackoff time.Duration
+	// TerminalRetention bounds how long committed/rolled-back/failed records
+	// are retained before the reconciler garbage-collects them. Zero uses 24h.
+	TerminalRetention time.Duration
+	// Logger receives transient Start errors; nil uses slog.Default().
+	Logger *slog.Logger
 	// Handlers optionally registers per-operation handlers at construction.
 	Handlers map[OperationKind]ReconcileHandler
 }
@@ -48,7 +62,12 @@ type OrphanReconciler struct {
 	LeaseDuration    time.Duration
 	// Handlers maps an OperationKind to its reconcile handler. RegisterHandler
 	// is the preferred way to populate this map.
-	Handlers map[OperationKind]ReconcileHandler
+	Handlers          map[OperationKind]ReconcileHandler
+	MaxAttempts       int
+	BackoffBase       time.Duration
+	MaxBackoff        time.Duration
+	TerminalRetention time.Duration
+	Logger            *slog.Logger
 
 	handlersMu   sync.RWMutex
 	statsMu      sync.Mutex
@@ -65,8 +84,12 @@ type OrphanReconciler struct {
 var reconcilerOwnerSeq atomic.Uint64
 
 const (
-	defaultPollInterval   = time.Second
-	defaultMaxConcurrency = 4
+	defaultPollInterval      = time.Second
+	defaultMaxConcurrency    = 4
+	defaultMaxAttempts       = 10
+	defaultBackoffBase       = time.Second
+	defaultMaxBackoff        = 5 * time.Minute
+	defaultTerminalRetention = 24 * time.Hour
 )
 
 // NewOrphanReconciler builds a reconciler for store. Additional arguments may
@@ -86,6 +109,11 @@ func NewOrphanReconciler(store Store, args ...any) *OrphanReconciler {
 			r.LeaseGracePeriod = v.LeaseGracePeriod
 			r.MaxConcurrency = v.MaxConcurrency
 			r.LeaseDuration = v.LeaseDuration
+			r.MaxAttempts = v.MaxAttempts
+			r.BackoffBase = v.BackoffBase
+			r.MaxBackoff = v.MaxBackoff
+			r.TerminalRetention = v.TerminalRetention
+			r.Logger = v.Logger
 			if len(v.Handlers) > 0 {
 				r.Handlers = cloneHandlers(v.Handlers)
 			}
@@ -95,6 +123,11 @@ func NewOrphanReconciler(store Store, args ...any) *OrphanReconciler {
 				r.LeaseGracePeriod = v.LeaseGracePeriod
 				r.MaxConcurrency = v.MaxConcurrency
 				r.LeaseDuration = v.LeaseDuration
+				r.MaxAttempts = v.MaxAttempts
+				r.BackoffBase = v.BackoffBase
+				r.MaxBackoff = v.MaxBackoff
+				r.TerminalRetention = v.TerminalRetention
+				r.Logger = v.Logger
 				if len(v.Handlers) > 0 {
 					r.Handlers = cloneHandlers(v.Handlers)
 				}
@@ -182,6 +215,115 @@ func (r *OrphanReconciler) claimLeaseDuration() time.Duration {
 	return d
 }
 
+func (r *OrphanReconciler) maxAttempts() int {
+	if r.MaxAttempts > 0 {
+		return r.MaxAttempts
+	}
+	return defaultMaxAttempts
+}
+
+func (r *OrphanReconciler) backoffBase() time.Duration {
+	if r.BackoffBase > 0 {
+		return r.BackoffBase
+	}
+	if r.PollInterval > 0 && r.PollInterval < defaultBackoffBase {
+		if r.PollInterval < 10*time.Millisecond {
+			return 10 * time.Millisecond
+		}
+		return r.PollInterval
+	}
+	return defaultBackoffBase
+}
+
+func (r *OrphanReconciler) maxBackoff() time.Duration {
+	if r.MaxBackoff > 0 {
+		return r.MaxBackoff
+	}
+	return defaultMaxBackoff
+}
+
+func (r *OrphanReconciler) terminalRetention() time.Duration {
+	if r.TerminalRetention > 0 {
+		return r.TerminalRetention
+	}
+	return defaultTerminalRetention
+}
+
+func (r *OrphanReconciler) logger() *slog.Logger {
+	if r.Logger != nil {
+		return r.Logger
+	}
+	return slog.Default()
+}
+
+func (r *OrphanReconciler) backoffDelay(attempt int) time.Duration {
+	base := r.backoffBase()
+	limit := r.maxBackoff()
+	if base <= 0 {
+		base = defaultBackoffBase
+	}
+	if limit <= 0 {
+		limit = defaultMaxBackoff
+	}
+	delay := base
+	for i := 1; i < attempt && delay < limit; i++ {
+		if delay > limit/2 {
+			delay = limit
+			break
+		}
+		delay *= 2
+	}
+	if delay > limit {
+		delay = limit
+	}
+	return delay
+}
+
+func (r *OrphanReconciler) markAttemptLimit(ctx context.Context, rec IntentRecord) {
+	lastErr := fmt.Sprintf("journal: attempt limit %d reached", r.maxAttempts())
+	var (
+		updated IntentRecord
+		err     error
+	)
+	if rec.OwnerID != "" {
+		updated, err = r.Store.UpdateStateFenced(ctx, rec.ID, rec.State, StateFailed, lastErr, rec.Attempt, rec.OwnerID, time.Time{})
+	} else {
+		updated, err = r.Store.UpdateState(ctx, rec.ID, rec.State, StateFailed, lastErr)
+	}
+	if err != nil {
+		if errors.Is(err, ErrStateConflict) {
+			r.conflicts.Add(1)
+		}
+		return
+	}
+	if updated.State == StateFailed {
+		r.failed.Add(1)
+	}
+}
+
+func (r *OrphanReconciler) gcTerminalRecords(ctx context.Context, now time.Time) {
+	retention := r.terminalRetention()
+	if retention <= 0 {
+		return
+	}
+	records, err := r.Store.ListAll(ctx)
+	if err != nil {
+		return
+	}
+	cutoff := now.Add(-retention)
+	for _, rec := range records {
+		if isPendingState(rec.State) {
+			continue
+		}
+		if rec.UpdatedAt.IsZero() || rec.UpdatedAt.After(cutoff) {
+			continue
+		}
+		if err := r.Store.DeleteIntent(ctx, rec.ID); err != nil && !errors.Is(err, ErrIntentNotFound) {
+			r.logger().Warn("journal: failed to garbage-collect terminal intent", "id", rec.ID, "err", err)
+		}
+	}
+}
+
 func nextReconcilerOwnerID() string {
 	return fmt.Sprintf("reconciler-%d-%d", os.Getpid(), reconcilerOwnerSeq.Add(1))
 }
@@ -254,7 +396,9 @@ func (r *OrphanReconciler) RunOnce(ctx context.Context) error {
 	r.scanned.Add(int64(len(records)))
 
 	now := r.clock()
+	r.gcTerminalRecords(ctx, now)
 	candidates := make([]IntentRecord, 0, len(records))
+	attemptLimited := make([]IntentRecord, 0)
 	for _, rec := range records {
 		if !isPendingState(rec.State) {
 			continue
@@ -262,10 +406,20 @@ func (r *OrphanReconciler) RunOnce(ctx context.Context) error {
 		if r.leaseActive(rec, now) {
 			continue
 		}
+		if !rec.NextAttemptAt.IsZero() && now.Before(rec.NextAttemptAt) {
+			continue
+		}
+		if rec.Attempt >= r.maxAttempts() {
+			attemptLimited = append(attemptLimited, rec)
+			continue
+		}
 		if r.handlerFor(rec.Kind) == nil {
 			continue
 		}
 		candidates = append(candidates, rec)
+	}
+	for _, rec := range attemptLimited {
+		r.markAttemptLimit(ctx, rec)
 	}
 	if len(candidates) == 0 {
 		return nil
@@ -304,15 +458,14 @@ func (r *OrphanReconciler) processIntent(ctx context.Context, rec IntentRecord) 
 		return
 	}
 
-	// Claim the expired lease via CAS before any side effect can run. A worker
-	// that loses the race must never invoke the handler.
+	leaseDuration := r.claimLeaseDuration()
 	claimed, err := r.Store.ClaimIntent(
 		ctx,
 		rec.ID,
 		rec.State,
 		rec.Attempt,
 		nextReconcilerOwnerID(),
-		r.clock().Add(r.claimLeaseDuration()),
+		r.clock().Add(leaseDuration),
 	)
 	if err != nil {
 		if errors.Is(err, ErrStateConflict) {
@@ -321,29 +474,109 @@ func (r *OrphanReconciler) processIntent(ctx context.Context, rec IntentRecord) 
 		return
 	}
 
-	action, handlerErr := handler(ctx, claimed)
+	// Bound handler execution to the claim lease. A heartbeat renews the lease
+	// while the handler runs; if renewal loses ownership or the lease expires
+	// the handler context is canceled and its outcome is never written back.
+	handlerCtx, cancelHandler := context.WithCancel(ctx)
+	defer cancelHandler()
+	leaseTimer := time.AfterFunc(leaseDuration, cancelHandler)
+	defer leaseTimer.Stop()
+
+	claimedState := claimed.State
+	claimedAttempt := claimed.Attempt
+	claimedOwner := claimed.OwnerID
+	leaseUntil := claimed.LeaseUntil
+
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		interval := leaseDuration / 3
+		if interval < 5*time.Millisecond {
+			interval = 5 * time.Millisecond
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-handlerCtx.Done():
+				return
+			case <-ticker.C:
+			}
+			renewCtx, cancel := context.WithTimeout(handlerCtx, interval+time.Second)
+			nextLease := r.clock().Add(leaseDuration)
+			renewed, renewErr := r.Store.RenewLease(renewCtx, claimed.ID, claimedState, claimedAttempt, claimedOwner, nextLease)
+			cancel()
+			if renewErr != nil {
+				if errors.Is(renewErr, ErrStateConflict) {
+					cancelHandler()
+					return
+				}
+				continue
+			}
+			leaseUntil = renewed.LeaseUntil
+			remaining := leaseDuration
+			if !leaseUntil.IsZero() {
+				if d := leaseUntil.Sub(r.clock()); d > 0 {
+					remaining = d
+				}
+			}
+			leaseTimer.Reset(remaining)
+		}
+	}()
+
+	type handlerResult struct {
+		action ReconcileAction
+		err    error
+	}
+	resultCh := make(chan handlerResult, 1)
+	go func() {
+		action, handlerErr := handler(handlerCtx, claimed)
+		resultCh <- handlerResult{action: action, err: handlerErr}
+	}()
+
+	var result handlerResult
+	leaseLost := false
+	select {
+	case result = <-resultCh:
+	case <-handlerCtx.Done():
+		leaseLost = true
+	}
+	cancelHandler()
+	<-heartbeatDone
+	if leaseLost {
+		if ctx.Err() == nil {
+			// Lease expired or ownership was lost; a stale owner must never
+			// overwrite the new owner's state.
+			r.conflicts.Add(1)
+		}
+		return
+	}
 	if ctx.Err() != nil {
 		return
 	}
 
+	action, handlerErr := result.action, result.err
 	lastErr := ""
 	if handlerErr != nil {
 		lastErr = handlerErr.Error()
 	}
 
-	target := claimed.State
+	target := claimedState
 	update := false
+	var nextAttemptAt time.Time
 	switch {
 	case handlerErr != nil && action != ActionFailed:
 		// Retryable failure: retain the in-flight state but durably record the
-		// latest error via a same-state CAS.
-		target = claimed.State
+		// latest error via a fenced CAS and schedule exponential backoff.
+		target = claimedState
+		nextAttemptAt = r.clock().Add(r.backoffDelay(claimedAttempt))
 		update = true
 	case action == ActionRetry:
 		if handlerErr == nil {
 			return
 		}
-		target = claimed.State
+		target = claimedState
+		nextAttemptAt = r.clock().Add(r.backoffDelay(claimedAttempt))
 		update = true
 	case action == ActionCommitted:
 		target = StateCommitted
@@ -361,7 +594,7 @@ func (r *OrphanReconciler) processIntent(ctx context.Context, rec IntentRecord) 
 		return
 	}
 
-	updated, err := r.Store.UpdateState(ctx, claimed.ID, claimed.State, target, lastErr)
+	updated, err := r.Store.UpdateStateFenced(ctx, claimed.ID, claimedState, target, lastErr, claimedAttempt, claimedOwner, nextAttemptAt)
 	if err != nil {
 		if errors.Is(err, ErrStateConflict) {
 			r.conflicts.Add(1)
@@ -379,16 +612,26 @@ func (r *OrphanReconciler) processIntent(ctx context.Context, rec IntentRecord) 
 }
 
 // Start runs reconciliation immediately and then on PollInterval until ctx is
-// canceled. Cancellation is a clean shutdown and returns nil.
+// canceled. Cancellation is a clean shutdown and returns nil. Transient scan
+// or handler errors are logged and retried with bounded exponential backoff
+// rather than terminating reconciliation for the life of the process.
 func (r *OrphanReconciler) Start(ctx context.Context) error {
+	errorStreak := 0
 	for {
-		if err := r.RunOnce(ctx); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
+		err := r.RunOnce(ctx)
+		if ctx.Err() != nil {
+			return nil
 		}
-		timer := time.NewTimer(r.pollInterval())
+		var delay time.Duration
+		if err != nil {
+			errorStreak++
+			delay = r.backoffDelay(errorStreak)
+			r.logger().Warn("journal: reconciliation pass failed; retrying", "error", err, "retry_in", delay.String(), "error_streak", errorStreak)
+		} else {
+			errorStreak = 0
+			delay = r.pollInterval()
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

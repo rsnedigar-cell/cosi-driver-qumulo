@@ -54,9 +54,12 @@ type FileClient interface {
 	RenameNoClobber(ctx context.Context, oldPath, newPath string) error
 }
 
-// Compile-time confirmation that the production REST client still satisfies
-// the base filesystem operations it has always provided directly.
-var _ baseFileClient = (*qumulo.Connection)(nil)
+// Compile-time confirmation that the production REST client satisfies the
+// base filesystem operations and durable journal FileClient contract.
+var (
+	_ baseFileClient = (*qumulo.Connection)(nil)
+	_ FileClient     = (*qumulo.Connection)(nil)
+)
 
 type filePathDeleter interface {
 	DeleteFile(ctx context.Context, fsPath string) error
@@ -554,6 +557,156 @@ func (s *FileStore) deleteByIDOrPath(ctx context.Context, fileID, fsPath string)
 
 // DeleteIntent removes a persisted record. A missing record returns
 // ErrIntentNotFound.
+func (s *FileStore) UpdateStateFenced(ctx context.Context, id string, expectedState, nextState OperationState, lastErr string, expectedAttempt int, ownerID string, nextAttemptAt time.Time) (IntentRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateIntentID(id); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateOperationState(expectedState); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateOperationState(nextState); err != nil {
+		return IntentRecord{}, err
+	}
+	if strings.TrimSpace(ownerID) == "" {
+		return IntentRecord{}, errors.New("journal: fenced update owner id is required")
+	}
+	if s.client == nil {
+		return IntentRecord{}, errors.New("journal: file client is nil")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stored, err := s.readRecord(ctx, s.recordPath(id), id)
+	if err != nil {
+		return IntentRecord{}, err
+	}
+	if stored.rec.State != expectedState || stored.rec.Attempt != expectedAttempt || stored.rec.OwnerID != ownerID {
+		return IntentRecord{}, ErrStateConflict
+	}
+	rec := stored.rec
+	rec.State = nextState
+	rec.LastError = lastErr
+	rec.Attempt++
+	rec.UpdatedAt = s.clock()
+	rec.NextAttemptAt = nextAttemptAt
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return IntentRecord{}, fmt.Errorf("journal: encode intent %q: %w", id, err)
+	}
+	if err := s.writeIfMatch(ctx, stored.fileID, stored.etag, id, data); err != nil {
+		if isPreconditionFailed(err) || isFileNotFound(err) {
+			return IntentRecord{}, ErrStateConflict
+		}
+		return IntentRecord{}, fmt.Errorf("journal: fenced update intent %q: %w", id, err)
+	}
+	return cloneIntentRecord(rec), nil
+}
+
+func (s *FileStore) RenewLease(ctx context.Context, id string, expectedState OperationState, expectedAttempt int, ownerID string, leaseUntil time.Time) (IntentRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateIntentID(id); err != nil {
+		return IntentRecord{}, err
+	}
+	if err := validateOperationState(expectedState); err != nil {
+		return IntentRecord{}, err
+	}
+	if strings.TrimSpace(ownerID) == "" {
+		return IntentRecord{}, errors.New("journal: lease renewal owner id is required")
+	}
+	if s.client == nil {
+		return IntentRecord{}, errors.New("journal: file client is nil")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stored, err := s.readRecord(ctx, s.recordPath(id), id)
+	if err != nil {
+		return IntentRecord{}, err
+	}
+	if stored.rec.State != expectedState || stored.rec.Attempt != expectedAttempt || stored.rec.OwnerID != ownerID {
+		return IntentRecord{}, ErrStateConflict
+	}
+	rec := stored.rec
+	rec.LeaseUntil = leaseUntil
+	rec.UpdatedAt = s.clock()
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return IntentRecord{}, fmt.Errorf("journal: encode intent %q: %w", id, err)
+	}
+	if err := s.writeIfMatch(ctx, stored.fileID, stored.etag, id, data); err != nil {
+		if isPreconditionFailed(err) || isFileNotFound(err) {
+			return IntentRecord{}, ErrStateConflict
+		}
+		return IntentRecord{}, fmt.Errorf("journal: renew intent %q lease: %w", id, err)
+	}
+	return cloneIntentRecord(rec), nil
+}
+
+// ListAll lists every valid record, including terminal records, sorted by ID.
+func (s *FileStore) ListAll(ctx context.Context) ([]IntentRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.client == nil {
+		return nil, errors.New("journal: file client is nil")
+	}
+	if err := s.ensureDirectory(ctx); err != nil {
+		return nil, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	listing, err := s.client.ListDirectory(ctx, s.directory(), "")
+	if err != nil {
+		if isFileNotFound(err) {
+			return []IntentRecord{}, nil
+		}
+		return nil, fmt.Errorf("journal: list directory %q: %w", s.directory(), err)
+	}
+	if listing == nil {
+		return []IntentRecord{}, nil
+	}
+	out := make([]IntentRecord, 0)
+	for _, entry := range listing.Files {
+		name := entry.Name
+		if name == "" && entry.Path != "" {
+			name = path.Base(entry.Path)
+		}
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		if entry.Type != "" && entry.Type != qumulo.FileTypeFile {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		if err := validateIntentID(id); err != nil {
+			continue
+		}
+		ref := entry.ID
+		if ref == "" {
+			ref = s.recordPath(id)
+		}
+		stored, readErr := s.readRecord(ctx, ref, id)
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		out = append(out, cloneIntentRecord(stored.rec))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
 func (s *FileStore) DeleteIntent(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err

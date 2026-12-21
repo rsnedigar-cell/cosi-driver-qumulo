@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"sync"
 	"testing"
@@ -80,8 +81,6 @@ func TestCircuitBreakerClientErrorsDoNotTrip(t *testing.T) {
 		fmt.Errorf("wrapped: %w", &APIError{StatusCode: http.StatusNotFound, ErrorClass: ErrClassS3BucketNotFound}),
 		context.Canceled,
 		fmt.Errorf("request canceled: %w", context.Canceled),
-		context.DeadlineExceeded,
-		fmt.Errorf("request timed out: %w", context.DeadlineExceeded),
 		ErrQueueFull,
 		fmt.Errorf("admission rejected: %w", ErrQueueFull),
 		ErrAdmissionTimeout,
@@ -315,6 +314,79 @@ func TestCircuitBreakerCanceledContextDoesNotConsumeHalfOpenSlot(t *testing.T) {
 	}
 	if b.State() != BreakerClosed {
 		t.Fatalf("state after real probe = %s, want closed", b.State())
+	}
+}
+
+func TestCircuitBreakerRealClientResponseTimeoutTrips(t *testing.T) {
+	// A TLS server that accepts the connection but never answers before the
+	// client timeout. Go's net/http timeout error matches
+	// context.DeadlineExceeded, which previously bypassed shouldTripBreaker.
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(300 * time.Millisecond):
+		}
+	}))
+	defer server.Close()
+
+	conn, err := NewConnection(DialConfig{
+		Endpoint:    server.URL,
+		Credentials: Credentials{Token: "test-token"},
+		TLS:         TLSConfig{InsecureSkipVerify: true},
+		Timeout:     40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewConnection: %v", err)
+	}
+	b := NewCircuitBreaker(BreakerConfig{FailureThreshold: 1, ResetTimeout: time.Minute})
+	ctx := context.Background()
+	err = b.Execute(ctx, func() error {
+		_, callErr := conn.DoJSON(ctx, http.MethodPost, "/v1/test", nil, nil, map[string]string{"a": "b"}, nil)
+		return callErr
+	})
+	if err == nil {
+		t.Fatal("expected client timeout error")
+	}
+	wrapped := fmt.Errorf("client timeout: %w", err)
+	var netErr net.Error
+	if !errors.As(wrapped, &netErr) || !netErr.Timeout() {
+		t.Fatalf("error %v (%T) is not a net timeout: %v", err, err, errors.As(err, &netErr))
+	}
+	if b.State() != BreakerOpen {
+		t.Fatalf("state after live client timeout = %s, want open", b.State())
+	}
+}
+
+func TestCircuitBreakerCallerDeadlineDoesNotTrip(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(200 * time.Millisecond):
+		}
+	}))
+	defer server.Close()
+
+	conn, err := NewConnection(DialConfig{
+		Endpoint:    server.URL,
+		Credentials: Credentials{Token: "test-token"},
+		TLS:         TLSConfig{InsecureSkipVerify: true},
+		Timeout:     2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewConnection: %v", err)
+	}
+	b := NewCircuitBreaker(BreakerConfig{FailureThreshold: 1, ResetTimeout: time.Minute})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	err = b.Execute(ctx, func() error {
+		_, callErr := conn.DoJSON(ctx, http.MethodPost, "/v1/test", nil, nil, map[string]string{"a": "b"}, nil)
+		return callErr
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want caller deadline exceeded", err)
+	}
+	if b.State() != BreakerClosed {
+		t.Fatalf("state after caller deadline = %s, want closed", b.State())
 	}
 }
 

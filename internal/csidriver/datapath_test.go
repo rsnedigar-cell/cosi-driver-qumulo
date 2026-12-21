@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -147,45 +148,89 @@ func TestFloatingIPSelectorSpreadStickinessAndSnapshot(t *testing.T) {
 		t.Fatalf("Counts = %d,%d,%d", active, healthy, unhealthy)
 	}
 
-	fallback, err := sel.SelectAt(now, "vol-sticky")
+	// A recorded existing mount keeps its address even while unhealthy.
+	if err := sel.RecordSelection("vol-sticky", "", primary); err != nil {
+		t.Fatalf("RecordSelection: %v", err)
+	}
+	sticky, err := sel.SelectAt(now, "vol-sticky")
+	if err != nil || sticky != primary {
+		t.Fatalf("existing mount selection changed after health change: got %q want %q err=%v", sticky, primary, err)
+	}
+	// A new volume avoids the unhealthy address.
+	fresh, err := sel.SelectAt(now, "vol-new-after-health")
 	if err != nil {
-		t.Fatalf("SelectAt after unhealthy: %v", err)
+		t.Fatalf("SelectAt new volume after unhealthy: %v", err)
 	}
-	if fallback == primary {
-		t.Fatalf("expected failover away from unhealthy %s", primary)
+	if fresh == primary {
+		t.Fatalf("new volume selected unhealthy address %s", fresh)
 	}
-	fallback2, err := sel.SelectAt(now, "vol-sticky")
-	if err != nil || fallback2 != fallback {
-		t.Fatalf("failover was not deterministic: %q vs %q, err=%v", fallback, fallback2, err)
+	fresh2, err := sel.SelectAt(now, "vol-new-after-health")
+	if err != nil || fresh2 != fresh {
+		t.Fatalf("new selection was not sticky: %q vs %q, err=%v", fresh, fresh2, err)
 	}
-
-	// Before cooldown expiry the IP remains unavailable; at expiry it recovers.
-	if err := sel.MarkHealthy(primary); err != nil {
-		t.Fatalf("MarkHealthy: %v", err)
+	if !sel.AcceptsExistingMountSource(primary + ":/export") {
+		t.Fatalf("existing mount source on configured IP %s was rejected", primary)
 	}
-	recovered, err := sel.SelectAt(now, "vol-sticky")
-	if err != nil || recovered != primary {
-		t.Fatalf("expected primary %s after MarkHealthy, got %s (err=%v)", primary, recovered, err)
+	if sel.AcceptsExistingMountSource("203.0.113.250:/export") {
+		t.Fatal("existing mount source outside the configured pool was accepted")
 	}
 
-	if err := sel.MarkUnhealthy(primary, now, time.Minute); err != nil {
-		t.Fatalf("MarkUnhealthy: %v", err)
-	}
+	// Before cooldown expiry the IP remains unavailable for new volumes; at
+	// expiry recovered addresses are eligible again.
 	all := sel.Addresses()
 	for _, ip := range all {
 		if err := sel.MarkUnhealthy(ip, now, time.Minute); err != nil {
 			t.Fatalf("MarkUnhealthy(%s): %v", ip, err)
 		}
 	}
-	if _, err := sel.SelectAt(now.Add(30*time.Second), "vol-sticky"); !errors.Is(err, ErrNoHealthyFloatingIP) {
+	if _, err := sel.SelectAt(now.Add(30*time.Second), "vol-all-unhealthy"); !errors.Is(err, ErrNoHealthyFloatingIP) {
 		t.Fatalf("expected ErrNoHealthyFloatingIP, got %v", err)
 	}
-	if _, err := sel.Select("vol-sticky", now.Add(30*time.Second)); !errors.Is(err, ErrNoHealthyFloatingIP) {
+	if _, err := sel.Select("vol-all-unhealthy", now.Add(30*time.Second)); !errors.Is(err, ErrNoHealthyFloatingIP) {
 		t.Fatalf("expected ErrNoHealthyFloatingIP via Select, got %v", err)
 	}
-	recovered, err = sel.SelectAt(now.Add(2*time.Minute), "vol-sticky")
-	if err != nil || recovered != primary {
-		t.Fatalf("expected cooldown recovery to primary %s, got %s (err=%v)", primary, recovered, err)
+	// A recorded existing mount still resolves to its configured address even
+	// while every address is in cooldown.
+	if got, err := sel.SelectAt(now.Add(2*time.Minute), "vol-sticky"); err != nil || got != primary {
+		t.Fatalf("recorded selection after cooldown = %q err=%v, want %s", got, err, primary)
+	}
+	newRecovered, err := sel.SelectAt(now.Add(2*time.Minute), "vol-after-recovery")
+	if err == nil && !sel.AcceptsExistingMountSource(newRecovered) {
+		t.Fatalf("recovered selection %q is not a configured address", newRecovered)
+	}
+}
+
+func TestFloatingIPSelectionPersistsAcrossRestart(t *testing.T) {
+	pool := []string{"192.0.2.10", "192.0.2.11", "198.51.100.10"}
+	path := filepath.Join(t.TempDir(), "selections.json")
+	sel, err := NewFloatingIPSelector(pool, WithFloatingIPSelectionFile(path))
+	if err != nil {
+		t.Fatalf("NewFloatingIPSelector: %v", err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	chosen, err := sel.SelectAt(now, "vol-persist")
+	if err != nil {
+		t.Fatalf("SelectAt: %v", err)
+	}
+	// Simulate a restart with every other address unhealthy and a different
+	// healthy set; the recorded choice must survive.
+	restarted, err := NewFloatingIPSelector(pool, WithFloatingIPSelectionFile(path))
+	if err != nil {
+		t.Fatalf("restart selector: %v", err)
+	}
+	for _, ip := range pool {
+		if ip != chosen {
+			if err := restarted.MarkUnhealthy(ip, now, time.Hour); err != nil {
+				t.Fatalf("MarkUnhealthy: %v", err)
+			}
+		}
+	}
+	if err := restarted.MarkUnhealthy(chosen, now, time.Hour); err != nil {
+		t.Fatalf("MarkUnhealthy chosen: %v", err)
+	}
+	got, err := restarted.SelectAt(now, "vol-persist")
+	if err != nil || got != chosen {
+		t.Fatalf("restarted selection = %q err=%v, want recorded %q", got, err, chosen)
 	}
 }
 
@@ -206,7 +251,7 @@ func strconvItoa(n int) string {
 func TestWorkloadProfilesAndNConnect(t *testing.T) {
 	nowProfiles := map[WorkloadProfile]map[string]string{
 		WorkloadProfileDefault: {
-			"nconnect": "4", "hard": "", "timeo": "600", "retrans": "3", "noatime": "",
+			"nconnect": "4", "hard": "", "timeo": "600", "retrans": "2", "noatime": "",
 		},
 		WorkloadProfileTrainingRead: {
 			"nconnect": "8", "rsize": "1048576", "wsize": "1048576", "ac": "",
@@ -214,7 +259,7 @@ func TestWorkloadProfilesAndNConnect(t *testing.T) {
 		},
 		WorkloadProfileCheckpointWrite: {
 			"nconnect": "8", "rsize": "1048576", "wsize": "1048576", "noatime": "",
-			"hard": "", "timeo": "600", "retrans": "3",
+			"hard": "", "timeo": "600", "retrans": "2",
 		},
 		WorkloadProfileSmallFile: {
 			"nconnect": "4", "lookupcache": "all", "ac": "", "actimeo": "30",
@@ -1002,7 +1047,7 @@ func TestUnmountLadderEscalation(t *testing.T) {
 	})
 
 	forceFailureExecutor := func() *fakeUnmountExecutor {
-		fail := errors.New("still stuck")
+		fail := errors.New("nfs server unreachable")
 		return &fakeUnmountExecutor{
 			mounted: true,
 			normal:  func(context.Context, string) error { return fail },
@@ -1643,7 +1688,7 @@ func TestUnmountLadderStopsWhenMountReplacedBetweenAttempts(t *testing.T) {
 	exec := &fakeUnmountExecutor{mounted: true}
 	exec.normal = func(_ context.Context, target string) error {
 		inspector.set(target, mountRecord{MountID: "888", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
-		return errors.New("normal failed")
+		return errors.New("nfs server unreachable")
 	}
 	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
 		KubeletRoot:       root,
@@ -1674,8 +1719,8 @@ func TestUnmountLadderVerifiesDetachAfterLazy(t *testing.T) {
 	inspector := newStrictMountInspector()
 	inspector.set(target, valid)
 	exec := &fakeUnmountExecutor{mounted: true}
-	exec.normal = func(context.Context, string) error { return errors.New("normal failed") }
-	exec.force = func(context.Context, string) error { return errors.New("force failed") }
+	exec.normal = func(context.Context, string) error { return errors.New("nfs server unreachable") }
+	exec.force = func(context.Context, string) error { return errors.New("nfs server unreachable") }
 	exec.lazy = func(context.Context, string) error { return nil } // mount remains
 	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
 		KubeletRoot:       root,
@@ -1698,8 +1743,8 @@ func TestUnmountLadderVerifiesDetachAfterLazy(t *testing.T) {
 
 	inspector.set(target, valid)
 	exec2 := &fakeUnmountExecutor{mounted: true}
-	exec2.normal = func(context.Context, string) error { return errors.New("normal failed") }
-	exec2.force = func(context.Context, string) error { return errors.New("force failed") }
+	exec2.normal = func(context.Context, string) error { return errors.New("nfs server unreachable") }
+	exec2.force = func(context.Context, string) error { return errors.New("nfs server unreachable") }
 	exec2.lazy = func(_ context.Context, target string) error {
 		inspector.remove(target)
 		return nil
@@ -1814,7 +1859,7 @@ func TestUnmountLadderHungForceReachesLazyAndReturnsByDeadline(t *testing.T) {
 	inspector.set(target, mountRecord{MountID: "777", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
 	releaseForce := make(chan struct{})
 	exec := &fakeUnmountExecutor{mounted: true}
-	exec.normal = func(context.Context, string) error { return errors.New("normal failed") }
+	exec.normal = func(context.Context, string) error { return errors.New("nfs server unreachable") }
 	exec.force = func(context.Context, string) error {
 		<-releaseForce
 		return nil
@@ -1951,5 +1996,112 @@ func TestUnmountLadderSerializesSameTarget(t *testing.T) {
 	}
 	if stats := ladder.Stats(); stats.Normal != 2 || stats.Failed != 0 {
 		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}
+
+func TestWorkloadProfileOptionsSatisfyMountVerifier(t *testing.T) {
+	h := volumeHandle{Protocol: protocolNFS, Server: "q.example", ResourceName: "/exports/a", NFSVersion: "4.1"}
+	for _, profile := range []WorkloadProfile{
+		WorkloadProfileDefault,
+		WorkloadProfileCheckpointWrite,
+	} {
+		options, err := BuildNFSMountOptions(profile)
+		if err != nil {
+			t.Fatalf("BuildNFSMountOptions(%s): %v", profile, err)
+		}
+		// Mountinfo includes read-write and protocol/security options supplied
+		// by the mount helper in addition to the profile baseline.
+		mountOptions := append([]string{"rw", "vers=4.1", "sec=sys"}, options...)
+		record := mountRecord{
+			Root:         "/",
+			Source:       "q.example:/exports/a",
+			FSType:       "nfs4",
+			Options:      append([]string(nil), mountOptions...),
+			MountOptions: mountOptions,
+		}
+		if err := validateExistingMount(h, record, false, nil); err != nil {
+			t.Fatalf("profile %s options rejected by the wired mount verifier: %v (options=%v)", profile, err, options)
+		}
+	}
+}
+
+func TestBindPublishAdoptsExistingStageMountAfterRestart(t *testing.T) {
+	canonical := "/stage/restarted"
+	lookup := func(_ context.Context, target string) (mountRecord, bool, error) {
+		if target == canonical {
+			return mountRecord{
+				MountID: "4242",
+				Root:    "/",
+				Source:  "192.0.2.10:/exports/a",
+				FSType:  "nfs4",
+			}, true, nil
+		}
+		return mountRecord{}, false, nil
+	}
+	mgr := NewStageMountManager(WithStageMountLookup(lookup), WithStageSourceResolver(func(string) (string, error) {
+		return "192.0.2.10:/exports/a", nil
+	}))
+	if err := mgr.BindPublish("vol-restart", canonical, "/publish/pod-a"); err != nil {
+		t.Fatalf("BindPublish could not adopt existing stage mount after restart: %v", err)
+	}
+	if got := mgr.PublishCount("vol-restart", canonical); got != 1 {
+		t.Fatalf("publish count after adoption = %d, want 1", got)
+	}
+	if err := mgr.BindPublish("vol-other", canonical, "/publish/pod-b"); !errors.Is(err, ErrStageOwnershipConflict) {
+		t.Fatalf("existing stage mount adopted by wrong volume: %v", err)
+	}
+}
+
+func TestUnmountLadderDoesNotEscalateOnNonNetworkError(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", "p", "mounts", "vol")
+	inspector := newStrictMountInspector()
+	inspector.set(target, mountRecord{MountID: "777", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+	busy := &fakeUnmountExecutor{mounted: true}
+	busy.normal = func(context.Context, string) error { return errors.Join(errors.New("umount failed"), syscall.EBUSY) }
+	ladder := NewUnmountLadder(busy, UnmountLadderConfig{
+		KubeletRoot:       root,
+		Inspector:         inspector,
+		NormalTimeout:     time.Second,
+		ForceTimeout:      time.Second,
+		LazyTimeout:       time.Second,
+		AllowLazyFallback: true,
+	})
+	res, err := ladder.Unmount(ctx, target)
+	if !errors.Is(err, ErrUnmountFailed) {
+		t.Fatalf("Unmount error = %v, want ErrUnmountFailed", err)
+	}
+	normal, force, lazy := busy.calls()
+	if normal != 1 || force != 0 || lazy != 0 {
+		t.Fatalf("escalated on EBUSY: normal=%d force=%d lazy=%d result=%+v", normal, force, lazy, res)
+	}
+}
+
+func TestUnmountLadderRefusesEscalationWithOtherPublishReferences(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", "p", "mounts", "vol")
+	inspector := newStrictMountInspector()
+	inspector.set(target, mountRecord{MountID: "777", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+	exec := &fakeUnmountExecutor{mounted: true}
+	exec.normal = func(context.Context, string) error {
+		return errors.New("nfs server unreachable")
+	}
+	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
+		KubeletRoot:       root,
+		Inspector:         inspector,
+		NormalTimeout:     time.Second,
+		ForceTimeout:      time.Second,
+		LazyTimeout:       time.Second,
+		AllowLazyFallback: true,
+		PublishReferences: func(string) int { return 1 },
+	})
+	if _, err := ladder.Unmount(ctx, target); !errors.Is(err, ErrUnmountFailed) {
+		t.Fatalf("Unmount error = %v, want ErrUnmountFailed", err)
+	}
+	normal, force, lazy := exec.calls()
+	if normal != 1 || force != 0 || lazy != 0 {
+		t.Fatalf("escalated with other publish references: normal=%d force=%d lazy=%d", normal, force, lazy)
 	}
 }

@@ -1545,3 +1545,49 @@ func TestZeroCopyInstantForkValidatesBeforeCapabilityProbe(t *testing.T) {
 		}
 	})
 }
+
+func TestZeroCopyPinDeletionConditionalOnStoredAttemptStamp(t *testing.T) {
+	ctx := context.Background()
+	backend, manager := newZeroCopyTestFixture(t)
+	vol, err := manager.ProvisionReadOnlySnapshotVolume(ctx, validZeroCopyRequest())
+	if err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	if vol.AttemptID == "" || vol.Generation == 0 {
+		t.Fatalf("provisioned volume missing attempt stamp: %+v", vol)
+	}
+	state := backend.pinState("1")
+	pin, ok := findZeroCopyPin(&state, vol.PinID, vol.VolumeID)
+	if !ok {
+		t.Fatalf("pin %s missing: %+v", vol.PinID, state.Pins)
+	}
+	// Simulate a newer provisioning attempt reusing the same deterministic
+	// pin ID with a different attempt stamp.
+	next := cloneZeroCopyPinState(&state)
+	replaced := pin
+	replaced.AttemptID = "zc-attempt-newer"
+	replaced.Generation = pin.Generation + 1
+	next.Pins[pin.ID] = replaced
+	if _, err := backend.UpdatePinState(ctx, "1", next, state.Revision); err != nil {
+		t.Fatalf("replace pin stamp: %v", err)
+	}
+	// The stale volume handle must not remove the newer attempt's pin.
+	if err := manager.DeleteReadOnlySnapshotVolume(ctx, *vol); !errors.Is(err, ErrPinConflict) {
+		t.Fatalf("stale volume delete error = %v, want ErrPinConflict", err)
+	}
+	state = backend.pinState("1")
+	got, ok := findZeroCopyPin(&state, vol.PinID, vol.VolumeID)
+	if !ok || got.AttemptID != replaced.AttemptID || got.Generation != replaced.Generation {
+		t.Fatalf("newer pin was removed or changed: %+v ok=%v", got, ok)
+	}
+	// Matching the stored stamp deletes only that exact pin.
+	matched := *vol
+	matched.AttemptID = replaced.AttemptID
+	matched.Generation = replaced.Generation
+	if err := manager.DeleteReadOnlySnapshotVolume(ctx, matched); err != nil {
+		t.Fatalf("matching volume delete: %v", err)
+	}
+	if state = backend.pinState("1"); len(state.Pins) != 0 {
+		t.Fatalf("pin remained after stamped delete: %+v", state.Pins)
+	}
+}

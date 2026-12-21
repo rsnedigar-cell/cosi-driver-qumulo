@@ -343,6 +343,13 @@ func redactStringValue(s string) string {
 
 func redactValue(v any) any {
 	switch x := v.(type) {
+	case nil:
+		return nil
+	case bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64:
+		return v
 	case string:
 		return redactStringValue(x)
 	case []byte:
@@ -361,8 +368,18 @@ func redactValue(v any) any {
 			out[i] = redactStringValue(x[i])
 		}
 		return out
+	case error:
+		return redactStringValue(x.Error())
+	case fmt.Stringer:
+		return redactStringValue(x.String())
 	default:
-		return v
+		// Unknown non-numeric, non-boolean attribute types are never passed
+		// through raw. Prefer JSON so structured sensitive fields keep their
+		// key names for redaction, then fall back to fmt.Sprint.
+		if raw, err := json.Marshal(x); err == nil && len(raw) > 0 && string(raw) != "null" && string(raw) != "{}" {
+			return redactStringValue(string(raw))
+		}
+		return redactStringValue(fmt.Sprint(x))
 	}
 }
 
@@ -1801,13 +1818,68 @@ func (e *OTLPHTTPExporter) run() {
 	defer close(e.done)
 	ticker := time.NewTicker(e.cfg.FlushInterval)
 	defer ticker.Stop()
+	// Bound the pending batch well beyond a single batch so a failing
+	// collector cannot retain unbounded spans in memory; the oldest spans are
+	// dropped first and counted in DroppedSpans.
+	maxPending := 1024
+	if minPending := e.cfg.BatchSize * 4; minPending > maxPending {
+		maxPending = minPending
+	}
+	const initialRetryBackoff = 50 * time.Millisecond
+	const maxRetryBackoff = 5 * time.Second
 	pending := make([]SpanData, 0, e.cfg.BatchSize)
+	var (
+		retryTimer  *time.Timer
+		retryCh     <-chan time.Time
+		nextAttempt time.Time
+		backoff     time.Duration
+	)
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+		}
+		retryCh = nil
+	}
+	scheduleRetry := func() {
+		stopRetry()
+		if len(pending) == 0 {
+			return
+		}
+		delay := backoff
+		if delay <= 0 {
+			delay = initialRetryBackoff
+		}
+		retryTimer = time.NewTimer(delay)
+		retryCh = retryTimer.C
+	}
+	appendPending := func(span SpanData) {
+		if len(pending) >= maxPending {
+			drop := len(pending) - maxPending + 1
+			copy(pending, pending[drop:])
+			for i := len(pending) - drop; i < len(pending); i++ {
+				pending[i] = SpanData{}
+			}
+			pending = pending[:len(pending)-drop]
+			e.dropped.Add(uint64(drop))
+		}
+		pending = append(pending, span)
+	}
 
 	// sendPending exports the current pending batch using an exporter-owned
-	// context bounded by cfg.Timeout. On failure the spans remain pending for a
-	// later retry or the final shutdown drain.
-	sendPending := func() error {
+	// context bounded by cfg.Timeout. On failure the spans remain pending for
+	// a later backoff retry or the final shutdown drain.
+	sendPending := func(force bool) error {
 		if len(pending) == 0 {
+			stopRetry()
+			return nil
+		}
+		if !force && !nextAttempt.IsZero() && time.Now().Before(nextAttempt) {
 			return nil
 		}
 		batch := append([]SpanData(nil), pending...)
@@ -1816,8 +1888,21 @@ func (e *OTLPHTTPExporter) run() {
 		rejected, err := e.sendBatch(ctx, batch)
 		if err != nil {
 			e.failed.Add(1)
+			if backoff <= 0 {
+				backoff = initialRetryBackoff
+			} else {
+				backoff *= 2
+				if backoff > maxRetryBackoff {
+					backoff = maxRetryBackoff
+				}
+			}
+			nextAttempt = time.Now().Add(backoff)
+			scheduleRetry()
 			return err
 		}
+		backoff = 0
+		nextAttempt = time.Time{}
+		stopRetry()
 		if rejected < 0 {
 			rejected = 0
 		}
@@ -1837,20 +1922,25 @@ func (e *OTLPHTTPExporter) run() {
 		select {
 		case span, ok := <-e.queue:
 			if !ok {
-				err := sendPending()
+				err := sendPending(true)
+				stopRetry()
 				e.mu.Lock()
 				e.shutdownErr = err
 				e.mu.Unlock()
 				return
 			}
-			pending = append(pending, span)
+			appendPending(span)
 			if len(pending) >= e.cfg.BatchSize {
-				_ = sendPending()
+				_ = sendPending(false)
 			}
 		case <-ticker.C:
 			if len(pending) > 0 {
-				_ = sendPending()
+				_ = sendPending(false)
 			}
+		case <-retryCh:
+			retryTimer = nil
+			retryCh = nil
+			_ = sendPending(true)
 		case req := <-e.flush:
 			// Drain currently queued spans into pending without discarding them
 			// if the caller's context is canceled. The actual send uses the
@@ -1862,12 +1952,12 @@ func (e *OTLPHTTPExporter) run() {
 					if !ok {
 						break drain
 					}
-					pending = append(pending, span)
+					appendPending(span)
 				default:
 					break drain
 				}
 			}
-			err := sendPending()
+			err := sendPending(true)
 			select {
 			case req.resp <- err:
 			default:
