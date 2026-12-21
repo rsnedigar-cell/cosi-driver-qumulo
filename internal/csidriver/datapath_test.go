@@ -3,6 +3,8 @@ package csidriver
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -422,14 +424,16 @@ func TestStageMountManagerIdempotencyRefcountsAndRollback(t *testing.T) {
 	if err := mgr.BindPublish("vol-a", "/stage/a", "/publish/p1"); err != nil {
 		t.Fatalf("bind p1: %v", err)
 	}
+	// A CSI publish retry for the same target is idempotent and must not leak
+	// an extra reference.
 	if err := mgr.BindPublish("vol-a", "/stage/a", "/publish/p1"); err != nil {
 		t.Fatalf("bind p1 again: %v", err)
 	}
 	if err := mgr.BindPublish("vol-a", "/stage/a", "/publish/p2"); err != nil {
 		t.Fatalf("bind p2: %v", err)
 	}
-	if got := mgr.PublishCount("vol-a", "/stage/a"); got != 3 {
-		t.Fatalf("publish count = %d, want 3", got)
+	if got := mgr.PublishCount("vol-a", "/stage/a"); got != 2 {
+		t.Fatalf("publish count = %d, want 2 unique targets", got)
 	}
 	if err := mgr.BindPublish("vol-a", "/stage/missing", "/publish/p1"); !errors.Is(err, ErrStageNotMounted) {
 		t.Fatalf("expected ErrStageNotMounted, got %v", err)
@@ -447,6 +451,7 @@ func TestStageMountManagerIdempotencyRefcountsAndRollback(t *testing.T) {
 		t.Fatal("unmount called while busy")
 	}
 
+	// A single unpublish after a repeated publish must release the target.
 	if err := mgr.UnbindPublish("vol-a", "/stage/a", "/publish/p1"); err != nil {
 		t.Fatalf("unbind p1: %v", err)
 	}
@@ -454,7 +459,7 @@ func TestStageMountManagerIdempotencyRefcountsAndRollback(t *testing.T) {
 		t.Fatalf("unbind p1 again: %v", err)
 	}
 	if got := mgr.PublishCount("vol-a", "/stage/a"); got != 1 {
-		t.Fatalf("publish count after p1 unbind = %d, want 1", got)
+		t.Fatalf("publish count after single p1 unpublish = %d, want 1", got)
 	}
 	if err := mgr.Unstage(ctx, "vol-a", "/stage/a", unmountFn); !errors.Is(err, ErrStageBusy) {
 		t.Fatalf("expected ErrStageBusy with p2 active, got %v", err)
@@ -1110,5 +1115,841 @@ func TestUnmountLadderConcurrentStats(t *testing.T) {
 	stats := ladder.Stats()
 	if stats.Normal != goroutines || stats.Force != 0 || stats.Lazy != 0 || stats.Failed != 0 {
 		t.Fatalf("unexpected concurrent stats: %+v", stats)
+	}
+}
+
+type fakeMountInspector struct {
+	mu      sync.Mutex
+	records map[string]mountRecord
+	lookups int
+}
+
+func newFakeMountInspector() *fakeMountInspector {
+	return &fakeMountInspector{records: map[string]mountRecord{}}
+}
+
+func (f *fakeMountInspector) Lookup(context.Context, string) (mountRecord, bool, error) {
+	return mountRecord{}, false, nil
+}
+
+func (f *fakeMountInspector) lookup(_ context.Context, target string) (mountRecord, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups++
+	record, ok := f.records[target]
+	return record, ok, nil
+}
+
+func (f *fakeMountInspector) set(target string, record mountRecord) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.records[target] = record
+}
+
+func (f *fakeMountInspector) remove(target string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.records, target)
+}
+
+func (f *fakeMountInspector) get(target string) (mountRecord, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	record, ok := f.records[target]
+	return record, ok
+}
+
+func (f *fakeMountInspector) lookupCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lookups
+}
+
+// strictMountInspector wraps fakeMountInspector with the Lookup method used by
+// MountInspector while keeping a distinct type name for tests.
+type strictMountInspector struct {
+	*fakeMountInspector
+}
+
+func (f *strictMountInspector) Lookup(ctx context.Context, target string) (mountRecord, bool, error) {
+	return f.fakeMountInspector.lookup(ctx, target)
+}
+
+func newStrictMountInspector() *strictMountInspector {
+	return &strictMountInspector{fakeMountInspector: newFakeMountInspector()}
+}
+
+func TestFloatingIPSelectorRendezvousFailoverSpread(t *testing.T) {
+	pool := []string{"192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13"}
+	sel, err := NewFloatingIPSelector(pool)
+	if err != nil {
+		t.Fatalf("NewFloatingIPSelector: %v", err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	const volumes = 1600
+	original := make([]string, volumes)
+	for i := 0; i < volumes; i++ {
+		ip, err := sel.SelectAt(now, "vol-"+strconvItoa(i))
+		if err != nil {
+			t.Fatalf("SelectAt: %v", err)
+		}
+		original[i] = ip
+	}
+	failed := pool[0]
+	if err := sel.MarkUnhealthy(failed, now, time.Minute); err != nil {
+		t.Fatalf("MarkUnhealthy: %v", err)
+	}
+	displaced := map[string]int{}
+	totalDisplaced := 0
+	for i := 0; i < volumes; i++ {
+		volumeID := "vol-" + strconvItoa(i)
+		next, err := sel.SelectAt(now, volumeID)
+		if err != nil {
+			t.Fatalf("SelectAt after failover: %v", err)
+		}
+		again, err := sel.SelectAt(now, volumeID)
+		if err != nil || again != next {
+			t.Fatalf("failover selection not deterministic: %q vs %q err=%v", next, again, err)
+		}
+		if original[i] != failed {
+			if next != original[i] {
+				t.Fatalf("unaffected volume %s moved from %s to %s", volumeID, original[i], next)
+			}
+			continue
+		}
+		if next == failed {
+			t.Fatalf("volume %s stayed on unhealthy %s", volumeID, failed)
+		}
+		displaced[next]++
+		totalDisplaced++
+	}
+	if totalDisplaced == 0 {
+		t.Fatal("expected displaced volumes for the failed IP")
+	}
+	for _, ip := range pool[1:] {
+		if displaced[ip] < totalDisplaced/10 {
+			t.Fatalf("failover concentrated on one survivor: displaced=%v total=%d", displaced, totalDisplaced)
+		}
+	}
+}
+
+func TestBuildNFSMountOptionsDriverControlledPolicy(t *testing.T) {
+	rejected := []string{
+		"proto=tcp", "proto=udp", "protocol=tcp", "protocol=udp",
+		"nolock", "lock", "timeo=50", "retrans=1", "vers=3",
+		"ac", "noac", "diratime", "cache=strict", "lookupcache=pos",
+	}
+	for _, raw := range rejected {
+		if _, err := BuildNFSMountOptions(WorkloadProfileDefault, []string{raw}); err == nil {
+			t.Fatalf("expected controlled override %q to be rejected", raw)
+		}
+	}
+	conflicts := [][]string{
+		{"ac", "noac"},
+		{"atime", "noatime"},
+		{"nodiratime", "diratime"},
+		{"exec", "noexec"},
+		{"sync", "async"},
+	}
+	for _, pair := range conflicts {
+		if _, err := BuildNFSMountOptions(WorkloadProfileDefault, pair); err == nil {
+			t.Fatalf("expected conflicting flag pair %v to be rejected", pair)
+		}
+	}
+	// Conflict against a profile baseline is rejected rather than silently
+	// emitting both opposite flags.
+	if _, err := BuildNFSMountOptions(WorkloadProfileTrainingRead, []string{"noac"}); err == nil {
+		t.Fatal("expected conflict with profile ac baseline to be rejected")
+	}
+	if _, err := BuildNFSMountOptions(WorkloadProfileDefault, []string{"hard=1"}); err == nil {
+		t.Fatal("expected value on flag option to be rejected")
+	}
+	cfg := NFSMountOptionsConfig{Profile: WorkloadProfileDefault, Overrides: []string{"proto=udp"}}
+	if _, err := BuildNFSMountOptions(cfg); err == nil {
+		t.Fatal("expected config override proto=udp to be rejected")
+	}
+
+	v3, err := BuildNFSMountOptions(NFSMountOptionsConfig{Profile: WorkloadProfileDefault, NFSVersion: "3"})
+	if err != nil {
+		t.Fatalf("NFSv3 options: %v", err)
+	}
+	v3Map := optionMap(v3)
+	if _, ok := v3Map["nolock"]; !ok {
+		t.Fatalf("NFSv3 options must include driver-controlled nolock: %v", v3)
+	}
+	if _, ok := v3Map["nconnect"]; ok {
+		t.Fatalf("NFSv3 options must omit nconnect: %v", v3)
+	}
+	v4, err := BuildNFSMountOptions(NFSMountOptionsConfig{Profile: WorkloadProfileDefault, NFSVersion: "4.1"})
+	if err != nil {
+		t.Fatalf("NFSv4 options: %v", err)
+	}
+	if _, ok := optionMap(v4)["nolock"]; ok {
+		t.Fatalf("NFSv4 options must not include nolock: %v", v4)
+	}
+}
+
+func TestBuildNFSMountOptionsConcurrentOverridesDoNotShareBacking(t *testing.T) {
+	backing := make([]string, 1, 4)
+	backing[0] = "actimeo=10"
+	cfg := NFSMountOptionsConfig{Profile: WorkloadProfileDefault, Overrides: backing}
+
+	const workers = 48
+	const iterations = 25
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		i := i
+		expected := strconvItoa(4096 + i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < iterations; j++ {
+				opts, err := BuildNFSMountOptions(cfg, []string{"rsize=" + expected})
+				if err != nil {
+					errs <- err
+					return
+				}
+				got := optionMap(opts)
+				if got["rsize"] != expected {
+					errs <- errors.New("concurrent build observed another caller's rsize override")
+					return
+				}
+				if got["actimeo"] != "10" {
+					errs <- errors.New("concurrent build lost the original actimeo override")
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent build: %v", err)
+	}
+	if len(backing) != 1 || backing[0] != "actimeo=10" {
+		t.Fatalf("caller backing slice was modified: %v", backing)
+	}
+	full := backing[:cap(backing)]
+	for i := 1; i < len(full); i++ {
+		if full[i] != "" {
+			t.Fatalf("caller backing array slot %d was overwritten: %v", i, full)
+		}
+	}
+}
+
+func TestStageMountManagerPathOwnershipAndReconciliation(t *testing.T) {
+	ctx := context.Background()
+	inspector := newStrictMountInspector()
+	sources := map[string]string{
+		"vol-a": "q.example:/export/a",
+		"vol-b": "q.example:/export/b",
+	}
+	mgr := NewStageMountManager(
+		WithStageMountInspector(inspector),
+		WithStageSourceResolver(func(volumeID string) (string, error) {
+			source, ok := sources[volumeID]
+			if !ok {
+				return "", errors.New("unknown volume")
+			}
+			return source, nil
+		}),
+	)
+
+	var mountCalls atomic.Int32
+	mountA := func(context.Context) error {
+		mountCalls.Add(1)
+		inspector.set("/stage/a", mountRecord{MountID: "101", Root: "/", Source: sources["vol-a"], FSType: "nfs4"})
+		return nil
+	}
+	if err := mgr.Stage(ctx, "vol-a", "/stage/a", mountA); err != nil {
+		t.Fatalf("stage a: %v", err)
+	}
+	if err := mgr.Stage(ctx, "vol-a", "/stage/./a", mountA); err != nil {
+		t.Fatalf("stage canonical alias: %v", err)
+	}
+	if mountCalls.Load() != 1 {
+		t.Fatalf("mountFn called %d times, want 1", mountCalls.Load())
+	}
+
+	var otherCalls atomic.Int32
+	err := mgr.Stage(ctx, "vol-b", "/stage//a", func(context.Context) error {
+		otherCalls.Add(1)
+		return nil
+	})
+	if !errors.Is(err, ErrStageOwnershipConflict) {
+		t.Fatalf("expected ownership conflict for second volume on same path, got %v", err)
+	}
+	if otherCalls.Load() != 0 {
+		t.Fatalf("second volume mount callback called %d times", otherCalls.Load())
+	}
+
+	// A helper that returns an error after committing the mount must not lose
+	// track of the kernel mount or remount on retry.
+	commitErr := errors.New("mount helper failed after commit")
+	var mountBCalls atomic.Int32
+	mountB := func(context.Context) error {
+		mountBCalls.Add(1)
+		inspector.set("/stage/b", mountRecord{MountID: "202", Root: "/", Source: sources["vol-b"], FSType: "nfs4"})
+		return commitErr
+	}
+	if err := mgr.Stage(ctx, "vol-b", "/stage/b", mountB); err != nil {
+		t.Fatalf("stage b should reconcile committed mount: %v", err)
+	}
+	if !mgr.IsStaged("vol-b", "/stage/b") {
+		t.Fatal("committed mount was not marked staged")
+	}
+	if err := mgr.Stage(ctx, "vol-b", "/stage/b", mountB); err != nil {
+		t.Fatalf("retry stage b: %v", err)
+	}
+	if mountBCalls.Load() != 1 {
+		t.Fatalf("mountB called %d times, want 1", mountBCalls.Load())
+	}
+
+	if err := mgr.Stage(ctx, "vol-a", "/stage/missing", func(context.Context) error { return nil }); !errors.Is(err, ErrStageUnverified) {
+		t.Fatalf("expected unverified mount to be rejected, got %v", err)
+	}
+
+	var unmountCalls atomic.Int32
+	if err := mgr.Unstage(ctx, "vol-b", "/stage/b", func(context.Context) error {
+		unmountCalls.Add(1)
+		inspector.remove("/stage/b")
+		return nil
+	}); err != nil {
+		t.Fatalf("unstage b: %v", err)
+	}
+	if unmountCalls.Load() != 1 || mgr.IsStaged("vol-b", "/stage/b") {
+		t.Fatalf("unstage state wrong: calls=%d staged=%v", unmountCalls.Load(), mgr.IsStaged("vol-b", "/stage/b"))
+	}
+}
+
+func TestStageMountManagerRestartReconcilesKernelMount(t *testing.T) {
+	ctx := context.Background()
+	inspector := newStrictMountInspector()
+	sources := map[string]string{
+		"vol-a": "q.example:/export/a",
+		"vol-b": "q.example:/export/b",
+	}
+	resolver := func(volumeID string) (string, error) {
+		source, ok := sources[volumeID]
+		if !ok {
+			return "", errors.New("unknown volume")
+		}
+		return source, nil
+	}
+	inspector.set("/stage/a", mountRecord{MountID: "301", Root: "/", Source: sources["vol-a"], FSType: "nfs4"})
+	mgr := NewStageMountManager(WithStageMountInspector(inspector), WithStageSourceResolver(resolver))
+
+	var calls atomic.Int32
+	unmountFn := func(context.Context) error {
+		calls.Add(1)
+		return nil
+	}
+	if err := mgr.Unstage(ctx, "vol-b", "/stage/a", unmountFn); !errors.Is(err, ErrStageOwnershipConflict) {
+		t.Fatalf("expected ownership conflict for wrong volume unstage, got %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("unmount called for a mount owned by another volume")
+	}
+	// The callback reported success but mountinfo still shows the mount; that
+	// must not be treated as unstaged.
+	if err := mgr.Unstage(ctx, "vol-a", "/stage/a", unmountFn); err == nil {
+		t.Fatal("unstage succeeded while mount remained in mountinfo")
+	}
+	if _, mounted := inspector.get("/stage/a"); !mounted {
+		t.Fatal("test mount unexpectedly disappeared")
+	}
+	// A helper that detaches but reports an error is reconciled as detached.
+	if err := mgr.Unstage(ctx, "vol-a", "/stage/a", func(context.Context) error {
+		calls.Add(1)
+		inspector.remove("/stage/a")
+		return errors.New("umount helper error after detach")
+	}); err != nil {
+		t.Fatalf("unstage should reconcile detached mount: %v", err)
+	}
+	if _, mounted := inspector.get("/stage/a"); mounted {
+		t.Fatal("mount still present after verified detach")
+	}
+	if err := mgr.Unstage(ctx, "vol-a", "/stage/a", unmountFn); err != nil {
+		t.Fatalf("idempotent unstage: %v", err)
+	}
+
+	// Mount ID replacement before detach is refused.
+	inspector.set("/stage/c", mountRecord{MountID: "303", Root: "/", Source: sources["vol-a"], FSType: "nfs4"})
+	mgrC := NewStageMountManager(WithStageMountInspector(inspector), WithStageSourceResolver(resolver))
+	if err := mgrC.Stage(ctx, "vol-a", "/stage/c", func(context.Context) error {
+		t.Fatal("existing mount must be adopted without mounting")
+		return nil
+	}); err != nil {
+		t.Fatalf("adopt mount c: %v", err)
+	}
+	inspector.set("/stage/c", mountRecord{MountID: "304", Root: "/", Source: sources["vol-a"], FSType: "nfs4"})
+	before := calls.Load()
+	err := mgrC.Unstage(ctx, "vol-a", "/stage/c", func(context.Context) error {
+		calls.Add(1)
+		return nil
+	})
+	if !errors.Is(err, ErrStageMountChanged) {
+		t.Fatalf("expected mount identity change rejection, got %v", err)
+	}
+	if calls.Load() != before {
+		t.Fatal("unmount called after mount identity changed")
+	}
+}
+
+func TestStageMountManagerPublishReservationAndVerifiedDetach(t *testing.T) {
+	ctx := context.Background()
+	inspector := newStrictMountInspector()
+	inspector.set("/stage/a", mountRecord{MountID: "101", Root: "/", Source: "q.example:/export/a", FSType: "nfs4"})
+	mgr := NewStageMountManager(
+		WithStageMountInspector(inspector),
+		WithStageSourceResolver(func(string) (string, error) { return "q.example:/export/a", nil }),
+	)
+	if err := mgr.Stage(ctx, "vol-a", "/stage/a", func(context.Context) error {
+		t.Fatal("existing stage mount should be adopted")
+		return nil
+	}); err != nil {
+		t.Fatalf("stage adopt: %v", err)
+	}
+
+	bindErr := errors.New("bind failed")
+	if err := mgr.Publish(ctx, "vol-a", "/stage/a", "/publish/p1", func(context.Context) error {
+		return bindErr
+	}); !errors.Is(err, bindErr) {
+		t.Fatalf("expected bind failure, got %v", err)
+	}
+	if got := mgr.PublishCount("vol-a", "/stage/a"); got != 0 {
+		t.Fatalf("failed bind leaked reservation: count=%d", got)
+	}
+
+	if err := mgr.Publish(ctx, "vol-a", "/stage/a", "/publish/p1", func(context.Context) error {
+		inspector.set("/publish/p1", mountRecord{MountID: "401", Root: "/", Source: "q.example:/export/a", FSType: "nfs4"})
+		return nil
+	}); err != nil {
+		t.Fatalf("publish p1: %v", err)
+	}
+	// Repeated publish for the same target is idempotent.
+	if err := mgr.BindPublish("vol-a", "/stage/a", "/publish/p1"); err != nil {
+		t.Fatalf("bind duplicate p1: %v", err)
+	}
+	if got := mgr.PublishCount("vol-a", "/stage/a"); got != 1 {
+		t.Fatalf("duplicate publish changed count to %d", got)
+	}
+
+	// Target still mounted: binding must remain.
+	if err := mgr.Unpublish(ctx, "vol-a", "/stage/a", "/publish/p1", func(context.Context) error {
+		return nil
+	}); !errors.Is(err, ErrStageMountChanged) {
+		t.Fatalf("expected still-mounted target error, got %v", err)
+	}
+	if got := mgr.PublishCount("vol-a", "/stage/a"); got != 1 {
+		t.Fatalf("binding removed before verified detach: count=%d", got)
+	}
+	// Detach helper error after the kernel detach is reconciled as success.
+	if err := mgr.Unpublish(ctx, "vol-a", "/stage/a", "/publish/p1", func(context.Context) error {
+		inspector.remove("/publish/p1")
+		return errors.New("detach helper error after detach")
+	}); err != nil {
+		t.Fatalf("unpublish should reconcile detached target: %v", err)
+	}
+	if got := mgr.PublishCount("vol-a", "/stage/a"); got != 0 {
+		t.Fatalf("binding remained after verified detach: count=%d", got)
+	}
+	if err := mgr.Unstage(ctx, "vol-a", "/stage/a", func(context.Context) error {
+		inspector.remove("/stage/a")
+		return nil
+	}); err != nil {
+		t.Fatalf("unstage after publish cleanup: %v", err)
+	}
+}
+
+func TestUnmountLadderRejectsUnsafeAndForeignTargets(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", "p", "mounts", "vol")
+	inspector := newStrictMountInspector()
+	exec := &fakeUnmountExecutor{mounted: true}
+	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
+		KubeletRoot: root,
+		Inspector:   inspector,
+	})
+
+	foreign := []struct {
+		name   string
+		record mountRecord
+	}{
+		{"ext4", mountRecord{MountID: "1", Root: "/", Source: "/dev/sda1", FSType: "ext4"}},
+		{"subtree", mountRecord{MountID: "2", Root: "/sub", Source: "q.example:/export", FSType: "nfs4"}},
+		{"non-nfs source", mountRecord{MountID: "3", Root: "/", Source: "/tmp/export", FSType: "nfs4"}},
+	}
+	for _, tc := range foreign {
+		t.Run(tc.name, func(t *testing.T) {
+			inspector.set(target, tc.record)
+			beforeNormal, beforeForce, beforeLazy := exec.calls()
+			res, err := ladder.Unmount(ctx, target)
+			if !errors.Is(err, ErrInvalidUnmountTarget) {
+				t.Fatalf("expected ErrInvalidUnmountTarget, got %v", err)
+			}
+			if res.Stage != UnmountStageFailed {
+				t.Fatalf("stage=%q, want failed", res.Stage)
+			}
+			normal, force, lazy := exec.calls()
+			if normal != beforeNormal || force != beforeForce || lazy != beforeLazy {
+				t.Fatal("executor called for foreign mount")
+			}
+		})
+	}
+
+	outside := filepath.Join(t.TempDir(), "vol")
+	inspector.set(outside, mountRecord{MountID: "4", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+	beforeNormal, beforeForce, beforeLazy := exec.calls()
+	if _, err := ladder.Unmount(ctx, outside); !errors.Is(err, ErrInvalidUnmountTarget) {
+		t.Fatalf("expected outside-root rejection, got %v", err)
+	}
+	normal, force, lazy := exec.calls()
+	if normal != beforeNormal || force != beforeForce || lazy != beforeLazy {
+		t.Fatal("executor called for outside-root target")
+	}
+
+	linkRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(linkRoot, "pods"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(linkRoot, "pods", "link")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	symlinkTarget := filepath.Join(linkRoot, "pods", "link", "mounts", "vol")
+	inspector.set(symlinkTarget, mountRecord{MountID: "5", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+	linkLadder := NewUnmountLadder(exec, UnmountLadderConfig{KubeletRoot: linkRoot, Inspector: inspector})
+	beforeNormal, beforeForce, beforeLazy = exec.calls()
+	if _, err := linkLadder.Unmount(ctx, symlinkTarget); !errors.Is(err, ErrInvalidUnmountTarget) {
+		t.Fatalf("expected symlink target rejection, got %v", err)
+	}
+	normal, force, lazy = exec.calls()
+	if normal != beforeNormal || force != beforeForce || lazy != beforeLazy {
+		t.Fatal("executor called for symlinked target")
+	}
+}
+
+func TestUnmountLadderStopsWhenMountReplacedBetweenAttempts(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", "p", "mounts", "vol")
+	inspector := newStrictMountInspector()
+	inspector.set(target, mountRecord{MountID: "777", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+	exec := &fakeUnmountExecutor{mounted: true}
+	exec.normal = func(_ context.Context, target string) error {
+		inspector.set(target, mountRecord{MountID: "888", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+		return errors.New("normal failed")
+	}
+	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
+		KubeletRoot:       root,
+		Inspector:         inspector,
+		NormalTimeout:     time.Second,
+		ForceTimeout:      time.Second,
+		AllowLazyFallback: true,
+	})
+	res, err := ladder.Unmount(ctx, target)
+	if !errors.Is(err, ErrUnmountTargetChanged) {
+		t.Fatalf("expected ErrUnmountTargetChanged, got %v", err)
+	}
+	if res.Stage != UnmountStageFailed {
+		t.Fatalf("stage=%q, want failed", res.Stage)
+	}
+	normal, force, lazy := exec.calls()
+	if normal != 1 || force != 0 || lazy != 0 {
+		t.Fatalf("escalated after replacement: normal=%d force=%d lazy=%d", normal, force, lazy)
+	}
+}
+
+func TestUnmountLadderVerifiesDetachAfterLazy(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", "p", "mounts", "vol")
+	valid := mountRecord{MountID: "777", Root: "/", Source: "q.example:/export", FSType: "nfs4"}
+
+	inspector := newStrictMountInspector()
+	inspector.set(target, valid)
+	exec := &fakeUnmountExecutor{mounted: true}
+	exec.normal = func(context.Context, string) error { return errors.New("normal failed") }
+	exec.force = func(context.Context, string) error { return errors.New("force failed") }
+	exec.lazy = func(context.Context, string) error { return nil } // mount remains
+	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
+		KubeletRoot:       root,
+		Inspector:         inspector,
+		NormalTimeout:     time.Second,
+		ForceTimeout:      time.Second,
+		LazyTimeout:       time.Second,
+		AllowLazyFallback: true,
+	})
+	res, err := ladder.Unmount(ctx, target)
+	if !errors.Is(err, ErrUnmountFailed) {
+		t.Fatalf("expected lazy detach verification failure, got %v", err)
+	}
+	if res.Stage != UnmountStageFailed || res.LazyDetached {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if stats := ladder.Stats(); stats.Lazy != 0 || stats.Failed != 1 {
+		t.Fatalf("unexpected stats after failed lazy verification: %+v", stats)
+	}
+
+	inspector.set(target, valid)
+	exec2 := &fakeUnmountExecutor{mounted: true}
+	exec2.normal = func(context.Context, string) error { return errors.New("normal failed") }
+	exec2.force = func(context.Context, string) error { return errors.New("force failed") }
+	exec2.lazy = func(_ context.Context, target string) error {
+		inspector.remove(target)
+		return nil
+	}
+	ladder2 := NewUnmountLadder(exec2, UnmountLadderConfig{
+		KubeletRoot:       root,
+		Inspector:         inspector,
+		NormalTimeout:     time.Second,
+		ForceTimeout:      time.Second,
+		LazyTimeout:       time.Second,
+		AllowLazyFallback: true,
+	})
+	res, err = ladder2.Unmount(ctx, target)
+	if err != nil {
+		t.Fatalf("lazy unmount with verified detach: %v", err)
+	}
+	if res.Stage != UnmountStageLazy || !res.LazyDetached {
+		t.Fatalf("unexpected lazy result: %+v", res)
+	}
+	if stats := ladder2.Stats(); stats.Lazy != 1 || stats.Failed != 0 {
+		t.Fatalf("unexpected lazy stats: %+v", stats)
+	}
+}
+
+func TestUnmountLadderHungHelperEscalatesAndBlocksPathReuse(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", "p", "mounts", "vol")
+	inspector := newStrictMountInspector()
+	inspector.set(target, mountRecord{MountID: "777", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+	started := make(chan struct{})
+	releaseNormal := make(chan struct{})
+	exec := &fakeUnmountExecutor{mounted: true}
+	exec.normal = func(context.Context, string) error {
+		close(started)
+		<-releaseNormal
+		return nil
+	}
+	exec.force = func(_ context.Context, target string) error {
+		inspector.remove(target)
+		return nil
+	}
+	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
+		KubeletRoot:   root,
+		Inspector:     inspector,
+		NormalTimeout: 30 * time.Millisecond,
+		ForceTimeout:  time.Second,
+	})
+	start := time.Now()
+	res, err := ladder.Unmount(context.Background(), target)
+	if err != nil {
+		t.Fatalf("hung normal helper prevented escalation: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("hung helper blocked escalation for %s", time.Since(start))
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("normal helper was not started")
+	}
+	if res.Stage != UnmountStageForce {
+		t.Fatalf("stage=%q, want force", res.Stage)
+	}
+	if !ladder.HasUnresolvedAttempt(target) {
+		t.Fatal("hung helper was not tracked as unresolved")
+	}
+	attempts := ladder.UnresolvedAttempts()
+	if len(attempts) != 1 || attempts[0].Target != target || attempts[0].MountID != "777" || attempts[0].Stage != UnmountStageNormal {
+		t.Fatalf("unexpected unresolved attempts: %+v", attempts)
+	}
+	normal, force, lazy := exec.calls()
+	if normal != 1 || force != 1 || lazy != 0 {
+		t.Fatalf("calls normal=%d force=%d lazy=%d", normal, force, lazy)
+	}
+
+	// Reusing or retrying the path while the earlier helper can still act is
+	// refused instead of issuing another helper.
+	res2, err2 := ladder.Unmount(context.Background(), target)
+	if !errors.Is(err2, ErrUnmountInProgress) {
+		t.Fatalf("expected ErrUnmountInProgress while helper unresolved, got %v", err2)
+	}
+	if res2.Stage != UnmountStageFailed {
+		t.Fatalf("stage=%q, want failed", res2.Stage)
+	}
+	normal, force, lazy = exec.calls()
+	if normal != 1 || force != 1 || lazy != 0 {
+		t.Fatal("new helper issued while earlier helper unresolved")
+	}
+
+	close(releaseNormal)
+	deadline := time.Now().Add(time.Second)
+	for ladder.HasUnresolvedAttempt(target) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if ladder.HasUnresolvedAttempt(target) {
+		t.Fatal("resolved helper remained tracked")
+	}
+	res3, err3 := ladder.Unmount(context.Background(), target)
+	if err3 != nil || res3.Stage != UnmountStageNormal {
+		t.Fatalf("unmount after helper resolution: res=%+v err=%v", res3, err3)
+	}
+	normal, force, lazy = exec.calls()
+	if normal != 1 || force != 1 || lazy != 0 {
+		t.Fatalf("calls after resolution normal=%d force=%d lazy=%d", normal, force, lazy)
+	}
+}
+
+func TestUnmountLadderHungForceReachesLazyAndReturnsByDeadline(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", "p", "mounts", "vol")
+	inspector := newStrictMountInspector()
+	inspector.set(target, mountRecord{MountID: "777", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+	releaseForce := make(chan struct{})
+	exec := &fakeUnmountExecutor{mounted: true}
+	exec.normal = func(context.Context, string) error { return errors.New("normal failed") }
+	exec.force = func(context.Context, string) error {
+		<-releaseForce
+		return nil
+	}
+	exec.lazy = func(_ context.Context, target string) error {
+		inspector.remove(target)
+		return nil
+	}
+	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
+		KubeletRoot:       root,
+		Inspector:         inspector,
+		NormalTimeout:     time.Second,
+		ForceTimeout:      30 * time.Millisecond,
+		LazyTimeout:       time.Second,
+		AllowLazyFallback: true,
+	})
+	start := time.Now()
+	res, err := ladder.Unmount(context.Background(), target)
+	if err != nil {
+		t.Fatalf("hung force prevented lazy unmount: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("hung force blocked ladder for %s", time.Since(start))
+	}
+	if res.Stage != UnmountStageLazy || !res.LazyDetached {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if !ladder.HasUnresolvedAttempt(target) {
+		t.Fatal("hung force helper was not tracked as unresolved")
+	}
+	close(releaseForce)
+	deadline := time.Now().Add(time.Second)
+	for ladder.HasUnresolvedAttempt(target) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if ladder.HasUnresolvedAttempt(target) {
+		t.Fatal("force helper remained unresolved after release")
+	}
+}
+
+func TestUnmountLadderHonorsRPCDeadlineWithBlockedHelper(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", "p", "mounts", "vol")
+	inspector := newStrictMountInspector()
+	inspector.set(target, mountRecord{MountID: "777", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+	release := make(chan struct{})
+	exec := &fakeUnmountExecutor{mounted: true}
+	exec.normal = func(context.Context, string) error {
+		<-release
+		return nil
+	}
+	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
+		KubeletRoot:   root,
+		Inspector:     inspector,
+		NormalTimeout: 5 * time.Second,
+		ForceTimeout:  5 * time.Second,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res, err := ladder.Unmount(ctx, target)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrUnmountFailed) {
+		close(release)
+		t.Fatalf("expected deadline failure, got %v", err)
+	}
+	if elapsed > time.Second {
+		close(release)
+		t.Fatalf("unmount blocked past RPC deadline for %s", elapsed)
+	}
+	if res.Stage != UnmountStageFailed {
+		close(release)
+		t.Fatalf("stage=%q, want failed", res.Stage)
+	}
+	if !ladder.HasUnresolvedAttempt(target) {
+		close(release)
+		t.Fatal("blocked helper was not tracked as unresolved")
+	}
+	close(release)
+	deadline := time.Now().Add(time.Second)
+	for ladder.HasUnresolvedAttempt(target) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if ladder.HasUnresolvedAttempt(target) {
+		t.Fatal("blocked helper remained unresolved after release")
+	}
+}
+
+func TestUnmountLadderSerializesSameTarget(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", "p", "mounts", "vol")
+	inspector := newStrictMountInspector()
+	inspector.set(target, mountRecord{MountID: "777", Root: "/", Source: "q.example:/export", FSType: "nfs4"})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	exec := &fakeUnmountExecutor{mounted: true}
+	exec.normal = func(_ context.Context, target string) error {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		inspector.remove(target)
+		return nil
+	}
+	ladder := NewUnmountLadder(exec, UnmountLadderConfig{
+		KubeletRoot:   root,
+		Inspector:     inspector,
+		NormalTimeout: 2 * time.Second,
+		ForceTimeout:  2 * time.Second,
+	})
+	var wg sync.WaitGroup
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := ladder.Unmount(context.Background(), target)
+			results <- err
+		}()
+	}
+	<-started
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(results)
+	for err := range results {
+		if err != nil {
+			t.Fatalf("concurrent same-target unmount: %v", err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("same-target helpers were not serialized: calls=%d", calls.Load())
+	}
+	if stats := ladder.Stats(); stats.Normal != 2 || stats.Failed != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }

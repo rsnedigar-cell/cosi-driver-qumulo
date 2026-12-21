@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"hash/fnv"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +38,15 @@ var (
 	// ErrStageNotMounted is returned when a publish target is bound to a
 	// staging mount that does not exist.
 	ErrStageNotMounted = errors.New("staging mount is not mounted")
+	// ErrStageOwnershipConflict is returned when a staging path is already
+	// owned by a different volume.
+	ErrStageOwnershipConflict = errors.New("staging path is owned by a different volume")
+	// ErrStageMountChanged indicates the physical mount at a staging path no
+	// longer matches the mount identity previously verified by the manager.
+	ErrStageMountChanged = errors.New("staging mount identity changed")
+	// ErrStageUnverified indicates mountinfo did not confirm a driver-owned
+	// mount for a staging or publish target.
+	ErrStageUnverified = errors.New("mount is not a verified driver-owned mount")
 
 	// ErrInvalidUnmountTarget is returned for an unsafe or malformed unmount
 	// target path.
@@ -43,6 +54,12 @@ var (
 	// ErrUnmountFailed is returned when every permitted unmount escalation step
 	// failed to detach or verify the target.
 	ErrUnmountFailed = errors.New("unmount failed")
+	// ErrUnmountTargetChanged indicates the mount at the target path changed
+	// identity during the unmount escalation.
+	ErrUnmountTargetChanged = errors.New("unmount target mount identity changed")
+	// ErrUnmountInProgress indicates an earlier supervised unmount helper for
+	// the same target is still unresolved, so the path must not be reused.
+	ErrUnmountInProgress = errors.New("unmount helper is still unresolved for target")
 )
 
 // ---------------------------------------------------------------------------
@@ -231,14 +248,22 @@ func floatingIPHealthyAt(entry floatingIPEntry, now time.Time) bool {
 	return entry.unhealthyUntil.IsZero() || !now.Before(entry.unhealthyUntil)
 }
 
-func (s *FloatingIPSelector) hashIndex(volumeID, nodeID string) int {
+func floatingIPScore(volumeID, nodeID, ip string) uint64 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(volumeID))
-	if nodeID != "" {
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(nodeID))
-	}
-	return int(h.Sum64() % uint64(len(s.ips)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(nodeID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(ip))
+	x := h.Sum64()
+	// SplitMix64 finalizer gives independent-looking scores across adjacent
+	// pool addresses so rendezvous failover spreads displaced volumes.
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
 }
 
 // Select returns a healthy IP for volumeID (optionally scoped by nodeID) using
@@ -262,7 +287,9 @@ func (s *FloatingIPSelector) Select(volumeID string, args ...any) (string, error
 }
 
 // SelectAt is Select with an explicit clock, making cooldown behavior
-// deterministic for callers and tests.
+// deterministic for callers and tests. Selection uses rendezvous hashing over
+// the currently healthy addresses: an unaffected placement stays on the same
+// IP when another IP fails, while displaced volumes spread across survivors.
 func (s *FloatingIPSelector) SelectAt(now time.Time, volumeID string, nodeID ...string) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -273,15 +300,24 @@ func (s *FloatingIPSelector) SelectAt(now time.Time, volumeID string, nodeID ...
 	if len(nodeID) > 0 {
 		scopeNode = nodeID[0]
 	}
-	start := s.hashIndex(volumeID, scopeNode)
-	n := len(s.ips)
-	for offset := 0; offset < n; offset++ {
-		idx := (start + offset) % n
-		if floatingIPHealthyAt(s.ips[idx], now) {
-			return s.ips[idx].ip, nil
+	bestIP := ""
+	bestScore := uint64(0)
+	found := false
+	for _, entry := range s.ips {
+		if !floatingIPHealthyAt(entry, now) {
+			continue
+		}
+		score := floatingIPScore(volumeID, scopeNode, entry.ip)
+		if !found || score > bestScore || (score == bestScore && entry.ip < bestIP) {
+			bestIP = entry.ip
+			bestScore = score
+			found = true
 		}
 	}
-	return "", ErrNoHealthyFloatingIP
+	if !found {
+		return "", ErrNoHealthyFloatingIP
+	}
+	return bestIP, nil
 }
 
 // MarkUnhealthy puts ip in cooldown until now+cooldown. When the cooldown
@@ -479,6 +515,12 @@ func nfsVersionSupportsNConnect(version string) bool {
 	return true
 }
 
+func cloneNFSMountOptionsConfig(cfg NFSMountOptionsConfig) NFSMountOptionsConfig {
+	cfg.Overrides = append([]string(nil), cfg.Overrides...)
+	cfg.ExtraOptions = append([]string(nil), cfg.ExtraOptions...)
+	return cfg
+}
+
 // BuildNFSMountOptions returns a deterministic, sorted, deduplicated option
 // slice for the requested workload profile.
 //
@@ -494,10 +536,10 @@ func BuildNFSMountOptions(profileArg any, args ...any) ([]string, error) {
 	case string:
 		cfg.Profile = WorkloadProfile(p)
 	case NFSMountOptionsConfig:
-		cfg = p
+		cfg = cloneNFSMountOptionsConfig(p)
 	case *NFSMountOptionsConfig:
 		if p != nil {
-			cfg = *p
+			cfg = cloneNFSMountOptionsConfig(*p)
 		}
 	case nil:
 		cfg.Profile = WorkloadProfileDefault
@@ -541,10 +583,10 @@ func BuildNFSMountOptions(profileArg any, args ...any) ([]string, error) {
 				cfg.Overrides = append(cfg.Overrides, s)
 			}
 		case NFSMountOptionsConfig:
-			cfg = a
+			cfg = cloneNFSMountOptionsConfig(a)
 		case *NFSMountOptionsConfig:
 			if a != nil {
-				cfg = *a
+				cfg = cloneNFSMountOptionsConfig(*a)
 			}
 		default:
 			return nil, fmt.Errorf("unsupported NFS mount option argument %T", raw)
@@ -587,6 +629,8 @@ func BuildNFSMountOptions(profileArg any, args ...any) ([]string, error) {
 		return nil, fmt.Errorf("nconnect must be between 1 and 16")
 	}
 
+	// Always build the effective override list in a fresh slice so concurrent
+	// callers sharing a config or backing array cannot overwrite each other.
 	extras := make([]string, 0, len(cfg.Overrides)+len(cfg.ExtraOptions))
 	extras = append(extras, cfg.Overrides...)
 	extras = append(extras, cfg.ExtraOptions...)
@@ -626,12 +670,30 @@ func BuildNFSMountOptions(profileArg any, args ...any) ([]string, error) {
 		options["nconnect"] = "nconnect=4"
 	}
 
+	// Transport and locking are driver controlled by protocol version. NFSv3
+	// file locking needs rpc.statd/rpcbind, which container hosts rarely run,
+	// so the driver always selects nolock for v3 and never permits callers to
+	// override locking or transport options.
+	if isNFSv3(version) {
+		options["nolock"] = "nolock"
+	} else {
+		delete(options, "nolock")
+	}
+
 	// Security baseline is always driver controlled.
 	options["nodev"] = "nodev"
 	options["nosuid"] = "nosuid"
 	if cfg.ReadOnly {
 		delete(options, "rw")
 		options["ro"] = "ro"
+	}
+
+	for key := range options {
+		if opposite, ok := nfsContradictoryFlags[key]; ok {
+			if _, exists := options[opposite]; exists {
+				return nil, fmt.Errorf("mount options %q and %q are contradictory", key, opposite)
+			}
+		}
 	}
 
 	out := make([]string, 0, len(options))
@@ -671,11 +733,16 @@ var nfsControlledOptionKeys = map[string]bool{
 	"nosuid": true, "suid": true,
 	"nodev": true, "dev": true,
 	"ro": true, "rw": true,
-	"soft": true, "softerr": true, "softreval": true,
+	"soft": true, "softerr": true, "softreval": true, "nosoftreval": true,
 	"bg": true, "background": true, "nofail": true,
 	"users": true, "owner": true, "group": true,
 	"bind": true, "move": true, "remount": true, "sloppy": true,
-	"addr": true, "ip": true, "mountaddr": true, "mounthost": true,
+	"addr": true, "ip": true, "mountaddr": true, "mounthost": true, "clientaddr": true,
+	"port": true, "mountport": true, "nfsprog": true, "mountprog": true,
+	"vers": true, "version": true, "nfsvers": true, "mountvers": true, "minorversion": true,
+	"proto": true, "protocol": true, "mountproto": true,
+	"tcp": true, "tcp6": true, "udp": true, "udp6": true, "rdma": true, "rdma6": true,
+	"lock": true, "nolock": true,
 	"cred": true, "creds": true, "credential": true, "credentials": true,
 	"credfile": true, "credentialsfile": true,
 	"user": true, "username": true, "pass": true, "password": true,
@@ -686,12 +753,27 @@ var nfsControlledOptionKeys = map[string]bool{
 
 var nfsAllowedOptionKeys = map[string]bool{
 	"nconnect": true, "rsize": true, "wsize": true, "actimeo": true,
-	"lookupcache": true, "cache": true,
-	"acregmin": true, "acregmax": true, "acdirmin": true, "acdirmax": true,
-	"proto": true, "protocol": true,
-	"noatime": true, "atime": true, "nodiratime": true, "diratime": true,
-	"hard": true, "ac": true, "noac": true, "nolock": true, "lock": true,
-	"noexec": true, "exec": true,
+	"lookupcache": true,
+	"acregmin":    true, "acregmax": true, "acdirmin": true, "acdirmax": true,
+	"noatime": true, "atime": true, "nodiratime": true,
+	"hard":   true,
+	"noexec": true, "exec": true, "sync": true, "async": true,
+}
+
+var nfsFlagOptionKeys = map[string]bool{
+	"noatime": true, "atime": true, "nodiratime": true,
+	"hard":   true,
+	"noexec": true, "exec": true, "sync": true, "async": true,
+}
+
+var nfsContradictoryFlags = map[string]string{
+	"ac": "noac", "noac": "ac",
+	"atime": "noatime", "noatime": "atime",
+	"diratime": "nodiratime", "nodiratime": "diratime",
+	"exec": "noexec", "noexec": "exec",
+	"sync": "async", "async": "sync",
+	"hard": "soft", "soft": "hard",
+	"lock": "nolock", "nolock": "lock",
 }
 
 func sanitizeNFSMountOptionToken(token string) (normalized, key, value string, hasValue bool, err error) {
@@ -749,23 +831,24 @@ func sanitizeNFSMountOptionToken(token string) (normalized, key, value string, h
 			}
 		}
 	}
+	if nfsFlagOptionKeys[key] {
+		if found {
+			return "", "", "", false, fmt.Errorf("mount option %q does not take a value", key)
+		}
+	} else if !hasValue || value == "" {
+		return "", "", "", false, fmt.Errorf("mount option %q requires a value", key)
+	}
 	switch key {
 	case "nconnect":
 		if _, err := parseNConnectValue(value, hasValue); err != nil {
 			return "", "", "", false, err
 		}
-	case "rsize", "wsize", "actimeo", "lookupcache", "cache", "acregmin", "acregmax", "acdirmin", "acdirmax", "rsize_max":
-		if key == "rsize" || key == "wsize" || key == "actimeo" || key == "acregmin" || key == "acregmax" || key == "acdirmin" || key == "acdirmax" {
-			if !hasValue || !isDecimalDigits(value) || value == "" {
-				return "", "", "", false, fmt.Errorf("mount option %q requires a numeric value", key)
-			}
-		} else if !hasValue {
-			return "", "", "", false, fmt.Errorf("mount option %q requires a value", key)
+	case "rsize", "wsize", "actimeo", "acregmin", "acregmax", "acdirmin", "acdirmax":
+		if !hasValue || !isDecimalDigits(value) || value == "" {
+			return "", "", "", false, fmt.Errorf("mount option %q requires a numeric value", key)
 		}
-		if key == "lookupcache" && value != "all" && value != "positive" && value != "none" && value != "pos" {
-			return "", "", "", false, fmt.Errorf("mount option %q has an invalid value", key)
-		}
-		if key == "cache" && value != "strict" && value != "none" && value != "loose" {
+	case "lookupcache":
+		if value != "all" && value != "positive" && value != "none" {
 			return "", "", "", false, fmt.Errorf("mount option %q has an invalid value", key)
 		}
 	}
@@ -805,9 +888,67 @@ func isSafeMountOptionValueRune(r rune) bool {
 // StageMountManager
 // ---------------------------------------------------------------------------
 
-type stageKey struct {
-	volumeID    string
-	stagingPath string
+// MountInfo is an exported alias for the mount table record used by the
+// staging and unmount components.
+type MountInfo = mountRecord
+
+// MountInspector looks up the topmost mount at target in the kernel mount
+// table. platformMounter implements this interface on Linux.
+type MountInspector interface {
+	Lookup(context.Context, string) (mountRecord, bool, error)
+}
+
+type mountLookupFunc func(context.Context, string) (mountRecord, bool, error)
+
+func (f mountLookupFunc) Lookup(ctx context.Context, target string) (mountRecord, bool, error) {
+	return f(ctx, target)
+}
+
+// StageMountManagerConfig configures optional mountinfo verification and
+// ownership checks for StageMountManager.
+type StageMountManagerConfig struct {
+	KubeletRoot     string
+	Inspector       MountInspector
+	MountInspector  MountInspector
+	Mounter         MountInspector
+	Lookup          func(context.Context, string) (mountRecord, bool, error)
+	MountLookup     func(context.Context, string) (mountRecord, bool, error)
+	SourceForVolume func(string) (string, error)
+	AllowedFSTypes  []string
+}
+
+// StageMountManagerOption is a functional option for NewStageMountManager.
+type StageMountManagerOption func(*StageMountManagerConfig)
+
+// WithStageMountInspector configures the mountinfo source used to verify
+// physical staging mounts.
+func WithStageMountInspector(inspector MountInspector) StageMountManagerOption {
+	return func(c *StageMountManagerConfig) {
+		if inspector != nil {
+			c.Inspector = inspector
+		}
+	}
+}
+
+// WithStageMountLookup configures a mountinfo lookup function.
+func WithStageMountLookup(fn func(context.Context, string) (mountRecord, bool, error)) StageMountManagerOption {
+	return func(c *StageMountManagerConfig) {
+		if fn != nil {
+			c.Lookup = fn
+		}
+	}
+}
+
+// WithStageKubeletRoot requires staging paths to be symlink-safe paths beneath
+// root.
+func WithStageKubeletRoot(root string) StageMountManagerOption {
+	return func(c *StageMountManagerConfig) { c.KubeletRoot = root }
+}
+
+// WithStageSourceResolver maps a volume ID to the exact NFS source or SMB
+// share that the driver mounts for that volume.
+func WithStageSourceResolver(fn func(string) (string, error)) StageMountManagerOption {
+	return func(c *StageMountManagerConfig) { c.SourceForVolume = fn }
 }
 
 type stageOpKind int
@@ -824,32 +965,118 @@ type stageOp struct {
 }
 
 type stagedMount struct {
-	key         stageKey
+	volumeID    string
+	stagingPath string
+	mountID     string
+	source      string
+	fstype      string
 	mounted     bool
 	busy        bool
 	current     *stageOp
 	publishes   map[string]int
-	publishRefs int
 }
 
 // StageMountSnapshot summarizes a staging mount entry.
 type StageMountSnapshot struct {
 	VolumeID       string
 	StagingPath    string
+	MountID        string
 	Mounted        bool
 	PublishRefs    int
 	PublishTargets map[string]int
 }
 
 // StageMountManager maintains ref-counted shared staging mounts for a node.
+// Entries are keyed by canonical staging path, not by request identity, so a
+// second volume cannot claim an already-used physical staging path.
 type StageMountManager struct {
-	mu     sync.Mutex
-	mounts map[stageKey]*stagedMount
+	mu                sync.Mutex
+	mounts            map[string]*stagedMount
+	cfg               StageMountManagerConfig
+	inspector         MountInspector
+	explicitInspector bool
 }
 
-// NewStageMountManager returns an empty staging mount manager.
-func NewStageMountManager() *StageMountManager {
-	return &StageMountManager{mounts: map[stageKey]*stagedMount{}}
+// NewStageMountManager returns an empty staging mount manager. Optional
+// arguments may include StageMountManagerConfig, *StageMountManagerConfig,
+// StageMountManagerOption, MountInspector, a mountinfo lookup func, or a
+// volume-to-source resolver.
+func NewStageMountManager(args ...any) *StageMountManager {
+	cfg := StageMountManagerConfig{}
+	for _, raw := range args {
+		switch v := raw.(type) {
+		case nil:
+		case StageMountManagerConfig:
+			cfg = mergeStageMountManagerConfig(cfg, v)
+		case *StageMountManagerConfig:
+			if v != nil {
+				cfg = mergeStageMountManagerConfig(cfg, *v)
+			}
+		case StageMountManagerOption:
+			if v != nil {
+				v(&cfg)
+			}
+		case MountInspector:
+			cfg.Inspector = v
+		case func(context.Context, string) (mountRecord, bool, error):
+			cfg.Lookup = v
+		case func(string) (string, error):
+			cfg.SourceForVolume = v
+		}
+	}
+	inspector := cfg.Inspector
+	if inspector == nil {
+		inspector = cfg.MountInspector
+	}
+	if inspector == nil {
+		inspector = cfg.Mounter
+	}
+	lookupFn := cfg.Lookup
+	if lookupFn == nil {
+		lookupFn = cfg.MountLookup
+	}
+	if inspector == nil && lookupFn != nil {
+		inspector = mountLookupFunc(lookupFn)
+	}
+	explicit := inspector != nil
+	if inspector == nil {
+		inspector = newPlatformMounter()
+	}
+	cfg.AllowedFSTypes = append([]string(nil), cfg.AllowedFSTypes...)
+	return &StageMountManager{
+		mounts:            map[string]*stagedMount{},
+		cfg:               cfg,
+		inspector:         inspector,
+		explicitInspector: explicit,
+	}
+}
+
+func mergeStageMountManagerConfig(base, overlay StageMountManagerConfig) StageMountManagerConfig {
+	if overlay.KubeletRoot != "" {
+		base.KubeletRoot = overlay.KubeletRoot
+	}
+	if overlay.Inspector != nil {
+		base.Inspector = overlay.Inspector
+	}
+	if overlay.MountInspector != nil {
+		base.MountInspector = overlay.MountInspector
+	}
+	if overlay.Mounter != nil {
+		base.Mounter = overlay.Mounter
+	}
+	if overlay.Lookup != nil {
+		base.Lookup = overlay.Lookup
+	}
+	if overlay.MountLookup != nil {
+		base.MountLookup = overlay.MountLookup
+	}
+	if overlay.SourceForVolume != nil {
+		base.SourceForVolume = overlay.SourceForVolume
+	}
+	if len(overlay.AllowedFSTypes) > 0 {
+		base.AllowedFSTypes = append([]string(nil), overlay.AllowedFSTypes...)
+	}
+	return base
 }
 
 func validateMountKeyFields(volumeID, stagingPath string) error {
@@ -878,6 +1105,24 @@ func validatePublishFields(volumeID, stagingPath, targetPath string) error {
 	return nil
 }
 
+func canonicalStagePath(stagingPath string) (string, error) {
+	if !filepath.IsAbs(stagingPath) {
+		return "", fmt.Errorf("staging path must be absolute")
+	}
+	cleaned := filepath.Clean(stagingPath)
+	if cleaned == "/" {
+		return "", fmt.Errorf("staging path must not be the filesystem root")
+	}
+	return cleaned, nil
+}
+
+func canonicalPublishTarget(targetPath string) string {
+	if filepath.IsAbs(targetPath) {
+		return filepath.Clean(targetPath)
+	}
+	return targetPath
+}
+
 func runStageCallback(ctx context.Context, fn func(context.Context) error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -887,9 +1132,72 @@ func runStageCallback(ctx context.Context, fn func(context.Context) error) (err 
 	return fn(ctx)
 }
 
-// Stage ensures the shared staging mount exists. mountFn is invoked exactly
-// once on the first successful call; concurrent and subsequent calls share the
-// resulting mount without remounting.
+func (m *StageMountManager) lookupStageMount(ctx context.Context, target string) (mountRecord, bool, error) {
+	if m.inspector == nil {
+		return mountRecord{}, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	return m.inspector.Lookup(ctx, target)
+}
+
+func (m *StageMountManager) verifyStageMount(record mountRecord, volumeID, expectedMountID string) error {
+	if strings.TrimSpace(record.MountID) == "" {
+		return fmt.Errorf("%w: mountinfo record has no mount ID", ErrStageUnverified)
+	}
+	if expectedMountID != "" && record.MountID != expectedMountID {
+		return fmt.Errorf("%w: mount ID changed from %s to %s", ErrStageMountChanged, expectedMountID, record.MountID)
+	}
+	fstype := strings.ToLower(strings.TrimSpace(record.FSType))
+	allowed := false
+	if len(m.cfg.AllowedFSTypes) == 0 {
+		allowed = fstype == "nfs" || fstype == "nfs4" || fstype == "cifs"
+	} else {
+		for _, candidate := range m.cfg.AllowedFSTypes {
+			if strings.EqualFold(strings.TrimSpace(candidate), fstype) {
+				allowed = true
+				break
+			}
+		}
+	}
+	if !allowed {
+		return fmt.Errorf("%w: filesystem type %q is not driver owned", ErrStageUnverified, record.FSType)
+	}
+	if record.Root != "/" {
+		return fmt.Errorf("%w: filesystem root %q is not an export root", ErrStageUnverified, record.Root)
+	}
+	source := strings.TrimSpace(record.Source)
+	if source == "" {
+		return fmt.Errorf("%w: mount source is empty", ErrStageUnverified)
+	}
+	if m.cfg.SourceForVolume != nil {
+		expected, err := m.cfg.SourceForVolume(volumeID)
+		if err != nil {
+			return err
+		}
+		expected = strings.TrimSpace(expected)
+		if expected == "" {
+			return fmt.Errorf("%w: no expected mount source for volume", ErrStageUnverified)
+		}
+		if fstype == "cifs" {
+			if !strings.EqualFold(strings.TrimRight(source, "/"), strings.TrimRight(expected, "/")) {
+				return fmt.Errorf("%w: staging path is mounted from an unexpected source", ErrStageOwnershipConflict)
+			}
+		} else if source != expected {
+			return fmt.Errorf("%w: staging path is mounted from an unexpected source", ErrStageOwnershipConflict)
+		}
+	}
+	return nil
+}
+
+// Stage ensures the shared staging mount exists. mountFn is invoked at most
+// once for a given physical staging path; concurrent and subsequent calls share
+// the resulting mount without remounting. Kernel mountinfo is reconciled after
+// the callback so a helper that returns an error after committing the mount is
+// treated as mounted rather than leaking an untracked mount.
 func (m *StageMountManager) Stage(ctx context.Context, volumeID, stagingPath string, mountFn func(context.Context) error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -903,44 +1211,27 @@ func (m *StageMountManager) Stage(ctx context.Context, volumeID, stagingPath str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	key := stageKey{volumeID: volumeID, stagingPath: stagingPath}
+	canonical, err := canonicalStagePath(stagingPath)
+	if err != nil {
+		return err
+	}
+	if m.cfg.KubeletRoot != "" {
+		if err := validateTargetPath(m.cfg.KubeletRoot, canonical); err != nil {
+			return err
+		}
+	}
 
 	for {
 		m.mu.Lock()
 		if m.mounts == nil {
-			m.mounts = map[stageKey]*stagedMount{}
+			m.mounts = map[string]*stagedMount{}
 		}
-		state := m.mounts[key]
-		if state == nil {
-			op := &stageOp{kind: stageOpMount, done: make(chan struct{})}
-			state = &stagedMount{
-				key:       key,
-				busy:      true,
-				current:   op,
-				publishes: map[string]int{},
-			}
-			m.mounts[key] = state
+		state := m.mounts[canonical]
+		if state != nil && state.volumeID != volumeID {
 			m.mu.Unlock()
-
-			err := runStageCallback(ctx, mountFn)
-
-			m.mu.Lock()
-			state.busy = false
-			state.current = nil
-			op.err = err
-			if err != nil {
-				state.mounted = false
-				if m.mounts[key] == state {
-					delete(m.mounts, key)
-				}
-			} else {
-				state.mounted = true
-			}
-			close(op.done)
-			m.mu.Unlock()
-			return err
+			return fmt.Errorf("%w: %q is owned by a different volume", ErrStageOwnershipConflict, canonical)
 		}
-		if state.busy {
+		if state != nil && state.busy {
 			op := state.current
 			m.mu.Unlock()
 			if op == nil {
@@ -948,10 +1239,7 @@ func (m *StageMountManager) Stage(ctx context.Context, volumeID, stagingPath str
 			}
 			select {
 			case <-op.done:
-				if op.kind == stageOpMount && op.err != nil {
-					return op.err
-				}
-				if op.kind == stageOpUnmount && op.err != nil {
+				if op.err != nil {
 					return op.err
 				}
 				continue
@@ -959,67 +1247,270 @@ func (m *StageMountManager) Stage(ctx context.Context, volumeID, stagingPath str
 				return ctx.Err()
 			}
 		}
-		if state.mounted {
-			m.mu.Unlock()
-			return nil
+		if state != nil && state.mounted {
+			// Legacy callback-only state created without a verified mountinfo
+			// record keeps the historical idempotent behavior.
+			if state.mountID == "" && !m.explicitInspector {
+				m.mu.Unlock()
+				return nil
+			}
+			record, mounted, lookupErr := m.lookupStageMount(ctx, canonical)
+			if lookupErr != nil {
+				m.mu.Unlock()
+				return lookupErr
+			}
+			if mounted {
+				if err := m.verifyStageMount(record, volumeID, state.mountID); err != nil {
+					m.mu.Unlock()
+					return err
+				}
+				if state.mountID == "" {
+					state.mountID = record.MountID
+				}
+				state.source = record.Source
+				state.fstype = record.FSType
+				m.mu.Unlock()
+				return nil
+			}
+			// Kernel says the mount is gone; discard the stale in-memory state.
+			delete(m.mounts, canonical)
+			state = nil
 		}
-		delete(m.mounts, key)
+		if state != nil && !state.mounted {
+			delete(m.mounts, canonical)
+			state = nil
+		}
+		if state == nil {
+			// Reconcile kernel state before mounting: a mount committed by a
+			// previous process or an errored helper must be adopted or rejected,
+			// never remounted or claimed by a second volume.
+			record, mounted, lookupErr := m.lookupStageMount(ctx, canonical)
+			if lookupErr != nil {
+				m.mu.Unlock()
+				return lookupErr
+			}
+			if mounted {
+				if err := m.verifyStageMount(record, volumeID, ""); err != nil {
+					m.mu.Unlock()
+					return err
+				}
+				state = &stagedMount{
+					volumeID:    volumeID,
+					stagingPath: canonical,
+					mountID:     record.MountID,
+					source:      record.Source,
+					fstype:      record.FSType,
+					mounted:     true,
+					publishes:   map[string]int{},
+				}
+				m.mounts[canonical] = state
+				m.mu.Unlock()
+				return nil
+			}
+			op := &stageOp{kind: stageOpMount, done: make(chan struct{})}
+			state = &stagedMount{
+				volumeID:    volumeID,
+				stagingPath: canonical,
+				busy:        true,
+				current:     op,
+				publishes:   map[string]int{},
+			}
+			m.mounts[canonical] = state
+			m.mu.Unlock()
+
+			callbackErr := runStageCallback(ctx, mountFn)
+			record, mounted, lookupErr = m.lookupStageMount(ctx, canonical)
+
+			var resultErr error
+			mountedVerified := false
+			switch {
+			case lookupErr != nil:
+				if callbackErr != nil {
+					resultErr = fmt.Errorf("%v (mount reconciliation failed: %v)", callbackErr, lookupErr)
+				} else {
+					resultErr = lookupErr
+				}
+			case mounted:
+				if verifyErr := m.verifyStageMount(record, volumeID, ""); verifyErr != nil {
+					resultErr = verifyErr
+					if callbackErr != nil && !errors.Is(verifyErr, ErrStageOwnershipConflict) {
+						resultErr = fmt.Errorf("%v (mount callback: %v)", verifyErr, callbackErr)
+					}
+				} else {
+					mountedVerified = true
+				}
+			case callbackErr != nil:
+				resultErr = callbackErr
+			case m.explicitInspector:
+				resultErr = fmt.Errorf("%w: mount did not appear in mountinfo for %q", ErrStageUnverified, canonical)
+			default:
+				// Compatibility mode for callback-only callers that have not
+				// supplied a mountinfo inspector.
+				mountedVerified = true
+			}
+
+			m.mu.Lock()
+			state.busy = false
+			state.current = nil
+			if mountedVerified {
+				state.mounted = true
+				if mounted {
+					state.mountID = record.MountID
+					state.source = record.Source
+					state.fstype = record.FSType
+				}
+				op.err = nil
+				resultErr = nil
+			} else {
+				state.mounted = false
+				op.err = resultErr
+				if m.mounts[canonical] == state {
+					delete(m.mounts, canonical)
+				}
+			}
+			close(op.done)
+			m.mu.Unlock()
+			return resultErr
+		}
 		m.mu.Unlock()
 	}
 }
 
-// BindPublish atomically binds a publish target to an already staged mount.
+// BindPublish idempotently binds a publish target to an already staged mount.
+// Repeated CSI publish retries for the same target do not add extra references.
 func (m *StageMountManager) BindPublish(volumeID, stagingPath, targetPath string) error {
 	if err := validatePublishFields(volumeID, stagingPath, targetPath); err != nil {
 		return err
 	}
-	key := stageKey{volumeID: volumeID, stagingPath: stagingPath}
+	canonical, err := canonicalStagePath(stagingPath)
+	if err != nil {
+		return err
+	}
+	target := canonicalPublishTarget(targetPath)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	state := m.mounts[key]
+	state := m.mounts[canonical]
 	if state == nil || !state.mounted || state.busy {
 		return ErrStageNotMounted
+	}
+	if state.volumeID != volumeID {
+		return fmt.Errorf("%w: %q is owned by a different volume", ErrStageOwnershipConflict, canonical)
 	}
 	if state.publishes == nil {
 		state.publishes = map[string]int{}
 	}
-	state.publishes[targetPath]++
-	state.publishRefs++
+	state.publishes[target] = 1
 	return nil
 }
 
-// UnbindPublish removes one reference for a publish target. It is idempotent
-// when the mount or target is already absent.
+// ReservePublish is an alias for BindPublish used before issuing the target
+// mount. RollbackPublish removes the reservation when the target bind fails.
+func (m *StageMountManager) ReservePublish(volumeID, stagingPath, targetPath string) error {
+	return m.BindPublish(volumeID, stagingPath, targetPath)
+}
+
+// RollbackPublish removes a publish reservation after a failed target bind.
+func (m *StageMountManager) RollbackPublish(volumeID, stagingPath, targetPath string) error {
+	return m.UnbindPublish(volumeID, stagingPath, targetPath)
+}
+
+// Publish reserves targetPath and invokes bindFn. The reservation is rolled
+// back if bindFn fails or the context is canceled.
+func (m *StageMountManager) Publish(ctx context.Context, volumeID, stagingPath, targetPath string, bindFn func(context.Context) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if bindFn == nil {
+		return fmt.Errorf("bind function is required")
+	}
+	if err := m.BindPublish(volumeID, stagingPath, targetPath); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = m.UnbindPublish(volumeID, stagingPath, targetPath)
+		return err
+	}
+	if err := runStageCallback(ctx, bindFn); err != nil {
+		_ = m.UnbindPublish(volumeID, stagingPath, targetPath)
+		return err
+	}
+	return nil
+}
+
+// UnbindPublish removes a publish target binding. It is idempotent when the
+// mount or target is already absent.
 func (m *StageMountManager) UnbindPublish(volumeID, stagingPath, targetPath string) error {
 	if err := validatePublishFields(volumeID, stagingPath, targetPath); err != nil {
 		return err
 	}
-	key := stageKey{volumeID: volumeID, stagingPath: stagingPath}
+	canonical, err := canonicalStagePath(stagingPath)
+	if err != nil {
+		return err
+	}
+	target := canonicalPublishTarget(targetPath)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	state := m.mounts[key]
+	state := m.mounts[canonical]
 	if state == nil {
 		return nil
 	}
-	count := state.publishes[targetPath]
-	if count <= 0 {
+	if state.volumeID != volumeID {
+		return fmt.Errorf("%w: %q is owned by a different volume", ErrStageOwnershipConflict, canonical)
+	}
+	if _, exists := state.publishes[target]; !exists {
 		return nil
 	}
-	count--
-	if count == 0 {
-		delete(state.publishes, targetPath)
-	} else {
-		state.publishes[targetPath] = count
+	record, mounted, lookupErr := m.lookupStageMount(context.Background(), target)
+	if lookupErr != nil {
+		return lookupErr
 	}
-	if state.publishRefs > 0 {
-		state.publishRefs--
+	if mounted {
+		return fmt.Errorf("%w: publish target %q is still mounted (mount ID %s)", ErrStageMountChanged, target, record.MountID)
 	}
+	delete(state.publishes, target)
 	return nil
+}
+
+// Unpublish detaches targetPath with detachFn and removes its staging binding
+// only after mountinfo confirms the target is no longer mounted.
+func (m *StageMountManager) Unpublish(ctx context.Context, volumeID, stagingPath, targetPath string, detachFn func(context.Context) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if detachFn == nil {
+		return fmt.Errorf("detach function is required")
+	}
+	if err := validatePublishFields(volumeID, stagingPath, targetPath); err != nil {
+		return err
+	}
+	if _, err := canonicalStagePath(stagingPath); err != nil {
+		return err
+	}
+	target := canonicalPublishTarget(targetPath)
+	callbackErr := runStageCallback(ctx, detachFn)
+	record, mounted, lookupErr := m.lookupStageMount(ctx, target)
+	if lookupErr != nil {
+		if callbackErr != nil {
+			return fmt.Errorf("%v (target reconciliation failed: %v)", callbackErr, lookupErr)
+		}
+		return lookupErr
+	}
+	if mounted {
+		if callbackErr != nil {
+			return fmt.Errorf("%w: target %q remains mounted (mount ID %s): %v", ErrStageMountChanged, target, record.MountID, callbackErr)
+		}
+		return fmt.Errorf("%w: target %q remains mounted (mount ID %s)", ErrStageMountChanged, target, record.MountID)
+	}
+	if !m.explicitInspector && callbackErr != nil {
+		return callbackErr
+	}
+	return m.UnbindPublish(volumeID, stagingPath, targetPath)
 }
 
 // Unstage unmounts the shared staging mount once no publish targets remain
 // bound. It returns ErrStageBusy instead of unmounting while targets are
-// bound unless force is true. It is idempotent when already unstaged.
+// bound unless force is true. It is idempotent when already unstaged and
+// reconciles kernel mount state after a restart before reporting success.
 func (m *StageMountManager) Unstage(ctx context.Context, volumeID, stagingPath string, unmountFn func(context.Context) error, force ...bool) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1028,16 +1519,27 @@ func (m *StageMountManager) Unstage(ctx context.Context, volumeID, stagingPath s
 		return err
 	}
 	forced := len(force) > 0 && force[0]
-	key := stageKey{volumeID: volumeID, stagingPath: stagingPath}
+	canonical, err := canonicalStagePath(stagingPath)
+	if err != nil {
+		return err
+	}
+	if m.cfg.KubeletRoot != "" {
+		if err := validateTargetPath(m.cfg.KubeletRoot, canonical); err != nil {
+			return err
+		}
+	}
 
 	for {
 		m.mu.Lock()
-		state := m.mounts[key]
-		if state == nil {
-			m.mu.Unlock()
-			return nil
+		if m.mounts == nil {
+			m.mounts = map[string]*stagedMount{}
 		}
-		if state.busy {
+		state := m.mounts[canonical]
+		if state != nil && state.volumeID != volumeID {
+			m.mu.Unlock()
+			return fmt.Errorf("%w: %q is owned by a different volume", ErrStageOwnershipConflict, canonical)
+		}
+		if state != nil && state.busy {
 			op := state.current
 			m.mu.Unlock()
 			if op == nil {
@@ -1045,23 +1547,64 @@ func (m *StageMountManager) Unstage(ctx context.Context, volumeID, stagingPath s
 			}
 			select {
 			case <-op.done:
-				if op.kind == stageOpUnmount && op.err != nil {
+				if op.err != nil {
 					return op.err
-				}
-				if op.kind == stageOpMount && op.err != nil {
-					continue
 				}
 				continue
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		}
-		if !state.mounted {
-			delete(m.mounts, key)
+
+		legacyState := state != nil && state.mounted && state.mountID == "" && !m.explicitInspector
+		if state == nil || (state.mounted && !legacyState) {
+			record, mounted, lookupErr := m.lookupStageMount(ctx, canonical)
+			if lookupErr != nil {
+				m.mu.Unlock()
+				return lookupErr
+			}
+			if state == nil {
+				if !mounted {
+					m.mu.Unlock()
+					return nil
+				}
+				if err := m.verifyStageMount(record, volumeID, ""); err != nil {
+					m.mu.Unlock()
+					return err
+				}
+				state = &stagedMount{
+					volumeID:    volumeID,
+					stagingPath: canonical,
+					mountID:     record.MountID,
+					source:      record.Source,
+					fstype:      record.FSType,
+					mounted:     true,
+					publishes:   map[string]int{},
+				}
+				m.mounts[canonical] = state
+			} else {
+				if !mounted {
+					delete(m.mounts, canonical)
+					m.mu.Unlock()
+					return nil
+				}
+				if err := m.verifyStageMount(record, volumeID, state.mountID); err != nil {
+					m.mu.Unlock()
+					return err
+				}
+				if state.mountID == "" {
+					state.mountID = record.MountID
+				}
+				state.source = record.Source
+				state.fstype = record.FSType
+			}
+		} else if state != nil && !state.mounted {
+			delete(m.mounts, canonical)
 			m.mu.Unlock()
 			return nil
 		}
-		if state.publishRefs > 0 && !forced {
+
+		if len(state.publishes) > 0 && !forced {
 			m.mu.Unlock()
 			return ErrStageBusy
 		}
@@ -1073,51 +1616,92 @@ func (m *StageMountManager) Unstage(ctx context.Context, volumeID, stagingPath s
 			m.mu.Unlock()
 			return err
 		}
+		expectedMountID := state.mountID
 		op := &stageOp{kind: stageOpUnmount, done: make(chan struct{})}
 		state.busy = true
 		state.current = op
 		m.mu.Unlock()
 
-		err := runStageCallback(ctx, unmountFn)
+		callbackErr := runStageCallback(ctx, unmountFn)
+		detached := false
+		var resultErr error
+		if legacyState {
+			if callbackErr == nil {
+				detached = true
+			} else {
+				resultErr = callbackErr
+			}
+		} else {
+			record, mounted, lookupErr := m.lookupStageMount(ctx, canonical)
+			switch {
+			case lookupErr != nil:
+				if callbackErr != nil {
+					resultErr = fmt.Errorf("%v (mount reconciliation failed: %v)", callbackErr, lookupErr)
+				} else {
+					resultErr = lookupErr
+				}
+			case mounted:
+				if verifyErr := m.verifyStageMount(record, volumeID, expectedMountID); verifyErr != nil {
+					resultErr = verifyErr
+				} else if callbackErr != nil {
+					resultErr = callbackErr
+				} else {
+					resultErr = fmt.Errorf("%w: %q remains mounted", ErrStageMountChanged, canonical)
+				}
+			default:
+				detached = true
+			}
+		}
 
 		m.mu.Lock()
 		state.busy = false
 		state.current = nil
-		op.err = err
-		if err != nil {
+		if detached {
+			delete(m.mounts, canonical)
+			state.mounted = false
+			state.publishes = map[string]int{}
+			op.err = nil
 			close(op.done)
 			m.mu.Unlock()
-			return err
+			return nil
 		}
-		state.mounted = false
-		state.publishes = map[string]int{}
-		state.publishRefs = 0
-		if m.mounts[key] == state {
-			delete(m.mounts, key)
-		}
+		state.mounted = true
+		op.err = resultErr
 		close(op.done)
 		m.mu.Unlock()
-		return nil
+		return resultErr
 	}
 }
 
 // IsStaged reports whether the staging key currently has a mounted state.
 func (m *StageMountManager) IsStaged(volumeID, stagingPath string) bool {
-	key := stageKey{volumeID: volumeID, stagingPath: stagingPath}
+	if err := validateMountKeyFields(volumeID, stagingPath); err != nil {
+		return false
+	}
+	canonical, err := canonicalStagePath(stagingPath)
+	if err != nil {
+		return false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	state := m.mounts[key]
-	return state != nil && state.mounted && !state.busy
+	state := m.mounts[canonical]
+	return state != nil && state.volumeID == volumeID && state.mounted && !state.busy
 }
 
-// PublishCount returns the number of active publish references for a staging
-// key.
+// PublishCount returns the number of active publish targets bound to a
+// staging key.
 func (m *StageMountManager) PublishCount(volumeID, stagingPath string) int {
-	key := stageKey{volumeID: volumeID, stagingPath: stagingPath}
+	if err := validateMountKeyFields(volumeID, stagingPath); err != nil {
+		return 0
+	}
+	canonical, err := canonicalStagePath(stagingPath)
+	if err != nil {
+		return 0
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if state := m.mounts[key]; state != nil {
-		return state.publishRefs
+	if state := m.mounts[canonical]; state != nil && state.volumeID == volumeID {
+		return len(state.publishes)
 	}
 	return 0
 }
@@ -1126,28 +1710,24 @@ func (m *StageMountManager) PublishCount(volumeID, stagingPath string) int {
 func (m *StageMountManager) StageSnapshot() []StageMountSnapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	keys := make([]stageKey, 0, len(m.mounts))
-	for key := range m.mounts {
-		keys = append(keys, key)
+	paths := make([]string, 0, len(m.mounts))
+	for path := range m.mounts {
+		paths = append(paths, path)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].volumeID == keys[j].volumeID {
-			return keys[i].stagingPath < keys[j].stagingPath
-		}
-		return keys[i].volumeID < keys[j].volumeID
-	})
-	out := make([]StageMountSnapshot, 0, len(keys))
-	for _, key := range keys {
-		state := m.mounts[key]
+	sort.Strings(paths)
+	out := make([]StageMountSnapshot, 0, len(paths))
+	for _, path := range paths {
+		state := m.mounts[path]
 		targets := make(map[string]int, len(state.publishes))
 		for target, count := range state.publishes {
 			targets[target] = count
 		}
 		out = append(out, StageMountSnapshot{
-			VolumeID:       key.volumeID,
-			StagingPath:    key.stagingPath,
+			VolumeID:       state.volumeID,
+			StagingPath:    path,
+			MountID:        state.mountID,
 			Mounted:        state.mounted,
-			PublishRefs:    state.publishRefs,
+			PublishRefs:    len(state.publishes),
 			PublishTargets: targets,
 		})
 	}
@@ -1392,6 +1972,9 @@ type UnmountExecutor interface {
 	IsMounted(ctx context.Context, target string) (bool, error)
 }
 
+// UnmountMountInspector is an alias for MountInspector used by UnmountLadder.
+type UnmountMountInspector = MountInspector
+
 // UnmountLadderConfig configures an UnmountLadder.
 type UnmountLadderConfig struct {
 	Executor          UnmountExecutor
@@ -1399,6 +1982,16 @@ type UnmountLadderConfig struct {
 	ForceTimeout      time.Duration
 	LazyTimeout       time.Duration
 	AllowLazyFallback bool
+	KubeletRoot       string
+	TargetRoot        string
+	Inspector         MountInspector
+	MountInspector    MountInspector
+	Mounter           MountInspector
+	Lookup            func(context.Context, string) (mountRecord, bool, error)
+	MountLookup       func(context.Context, string) (mountRecord, bool, error)
+	ExpectedSource    string
+	SourcePrefix      string
+	ExpectedMountID   string
 }
 
 // UnmountLadderOptions is an alias for UnmountLadderConfig.
@@ -1407,6 +2000,7 @@ type UnmountLadderOptions = UnmountLadderConfig
 // UnmountResult describes the outcome of an escalating unmount.
 type UnmountResult struct {
 	Target       string
+	MountID      string
 	Stage        string
 	LazyDetached bool
 	Attempts     int
@@ -1420,13 +2014,24 @@ type UnmountStats struct {
 	Failed uint64
 }
 
+// UnmountAttemptStatus describes a supervised unmount helper that has not
+// returned yet. While any attempt for a target is unresolved the path must not
+// be reused because the earlier helper can still act on it.
+type UnmountAttemptStatus struct {
+	Target  string
+	MountID string
+	Stage   string
+	Started time.Time
+}
+
 const (
 	UnmountStageNormal = "normal"
 	UnmountStageForce  = "force"
 	UnmountStageLazy   = "lazy"
 	UnmountStageFailed = "failed"
 
-	defaultUnmountTimeout = 5 * time.Second
+	defaultUnmountTimeout    = 5 * time.Second
+	defaultUnmountKubeletDir = "/var/lib/kubelet"
 )
 
 // UnmountLadderOption is a functional option for an UnmountLadder.
@@ -1462,14 +2067,90 @@ func WithUnmountExecutor(executor UnmountExecutor) UnmountLadderOption {
 	}
 }
 
+// WithUnmountKubeletRoot requires unmount targets to be symlink-safe paths
+// beneath root.
+func WithUnmountKubeletRoot(root string) UnmountLadderOption {
+	return func(l *UnmountLadder) {
+		if root != "" {
+			l.kubeletRoot = root
+		}
+	}
+}
+
+// WithUnmountInspector sets the mountinfo source used to verify the physical
+// mount identity before every escalation step.
+func WithUnmountInspector(inspector MountInspector) UnmountLadderOption {
+	return func(l *UnmountLadder) {
+		if inspector != nil {
+			l.inspector = inspector
+			l.explicitInspector = true
+		}
+	}
+}
+
+// WithUnmountMountLookup sets a mountinfo lookup function.
+func WithUnmountMountLookup(fn func(context.Context, string) (mountRecord, bool, error)) UnmountLadderOption {
+	return func(l *UnmountLadder) {
+		if fn != nil {
+			l.inspector = mountLookupFunc(fn)
+			l.explicitInspector = true
+		}
+	}
+}
+
+// WithUnmountExpectedSource requires the verified NFS mount source to equal
+// source.
+func WithUnmountExpectedSource(source string) UnmountLadderOption {
+	return func(l *UnmountLadder) { l.expectedSource = source }
+}
+
+// WithUnmountSourcePrefix requires the verified NFS mount source to have the
+// given prefix.
+func WithUnmountSourcePrefix(prefix string) UnmountLadderOption {
+	return func(l *UnmountLadder) { l.sourcePrefix = prefix }
+}
+
+// WithUnmountExpectedMountID requires the verified mountinfo mount ID to equal
+// id.
+func WithUnmountExpectedMountID(id string) UnmountLadderOption {
+	return func(l *UnmountLadder) { l.expectedMountID = id }
+}
+
+type unmountTargetGate struct {
+	token chan struct{}
+	refs  int
+}
+
+type unresolvedUnmountAttempt struct {
+	target  string
+	mountID string
+	stage   string
+	started time.Time
+}
+
 // UnmountLadder escalates normal, force, and optionally lazy unmounts while
-// recording outcome counters atomically.
+// recording outcome counters atomically. Each attempt is supervised so a hung
+// kernel helper cannot block escalation or the RPC deadline, and mountinfo is
+// revalidated before every escalation step.
 type UnmountLadder struct {
 	executor          UnmountExecutor
 	normalTimeout     time.Duration
 	forceTimeout      time.Duration
 	lazyTimeout       time.Duration
 	allowLazyFallback bool
+
+	kubeletRoot       string
+	inspector         MountInspector
+	explicitInspector bool
+	expectedSource    string
+	sourcePrefix      string
+	expectedMountID   string
+
+	targetMu sync.Mutex
+	targets  map[string]*unmountTargetGate
+
+	attemptMu  sync.Mutex
+	unresolved map[*unresolvedUnmountAttempt]struct{}
 
 	normalCount atomic.Int64
 	forceCount  atomic.Int64
@@ -1486,6 +2167,59 @@ func NewUnmountLadder(args ...any) *UnmountLadder {
 		normalTimeout: defaultUnmountTimeout,
 		forceTimeout:  defaultUnmountTimeout,
 		lazyTimeout:   defaultUnmountTimeout,
+		kubeletRoot:   defaultUnmountKubeletDir,
+		targets:       map[string]*unmountTargetGate{},
+		unresolved:    map[*unresolvedUnmountAttempt]struct{}{},
+	}
+	applyConfig := func(v UnmountLadderConfig) {
+		if v.Executor != nil {
+			l.executor = v.Executor
+		}
+		if v.NormalTimeout > 0 {
+			l.normalTimeout = v.NormalTimeout
+		}
+		if v.ForceTimeout > 0 {
+			l.forceTimeout = v.ForceTimeout
+		}
+		if v.LazyTimeout > 0 {
+			l.lazyTimeout = v.LazyTimeout
+		}
+		l.allowLazyFallback = v.AllowLazyFallback
+		if v.KubeletRoot != "" {
+			l.kubeletRoot = v.KubeletRoot
+		}
+		if v.TargetRoot != "" {
+			l.kubeletRoot = v.TargetRoot
+		}
+		if v.Inspector != nil {
+			l.inspector = v.Inspector
+			l.explicitInspector = true
+		}
+		if v.MountInspector != nil {
+			l.inspector = v.MountInspector
+			l.explicitInspector = true
+		}
+		if v.Mounter != nil {
+			l.inspector = v.Mounter
+			l.explicitInspector = true
+		}
+		if v.Lookup != nil {
+			l.inspector = mountLookupFunc(v.Lookup)
+			l.explicitInspector = true
+		}
+		if v.MountLookup != nil {
+			l.inspector = mountLookupFunc(v.MountLookup)
+			l.explicitInspector = true
+		}
+		if v.ExpectedSource != "" {
+			l.expectedSource = v.ExpectedSource
+		}
+		if v.SourcePrefix != "" {
+			l.sourcePrefix = v.SourcePrefix
+		}
+		if v.ExpectedMountID != "" {
+			l.expectedMountID = v.ExpectedMountID
+		}
 	}
 	timeoutsSet := 0
 	for _, raw := range args {
@@ -1494,37 +2228,21 @@ func NewUnmountLadder(args ...any) *UnmountLadder {
 		case UnmountExecutor:
 			l.executor = v
 		case UnmountLadderConfig:
-			if v.Executor != nil {
-				l.executor = v.Executor
-			}
-			if v.NormalTimeout > 0 {
-				l.normalTimeout = v.NormalTimeout
-			}
-			if v.ForceTimeout > 0 {
-				l.forceTimeout = v.ForceTimeout
-			}
-			if v.LazyTimeout > 0 {
-				l.lazyTimeout = v.LazyTimeout
-			}
-			l.allowLazyFallback = v.AllowLazyFallback
+			applyConfig(v)
 		case *UnmountLadderConfig:
 			if v != nil {
-				if v.Executor != nil {
-					l.executor = v.Executor
-				}
-				if v.NormalTimeout > 0 {
-					l.normalTimeout = v.NormalTimeout
-				}
-				if v.ForceTimeout > 0 {
-					l.forceTimeout = v.ForceTimeout
-				}
-				if v.LazyTimeout > 0 {
-					l.lazyTimeout = v.LazyTimeout
-				}
-				l.allowLazyFallback = v.AllowLazyFallback
+				applyConfig(*v)
 			}
 		case UnmountLadderOption:
-			v(l)
+			if v != nil {
+				v(l)
+			}
+		case MountInspector:
+			l.inspector = v
+			l.explicitInspector = true
+		case func(context.Context, string) (mountRecord, bool, error):
+			l.inspector = mountLookupFunc(v)
+			l.explicitInspector = true
 		case time.Duration:
 			switch timeoutsSet {
 			case 0:
@@ -1556,10 +2274,38 @@ func NewUnmountLadder(args ...any) *UnmountLadder {
 	if l.lazyTimeout <= 0 {
 		l.lazyTimeout = defaultUnmountTimeout
 	}
+	if l.kubeletRoot == "" {
+		l.kubeletRoot = defaultUnmountKubeletDir
+	}
+	if l.inspector == nil && l.executor != nil {
+		if inspector, ok := l.executor.(MountInspector); ok {
+			l.inspector = inspector
+			l.explicitInspector = true
+		} else if inspector, ok := l.executor.(interface {
+			InspectMount(context.Context, string) (mountRecord, bool, error)
+		}); ok {
+			l.inspector = mountLookupFunc(inspector.InspectMount)
+			l.explicitInspector = true
+		} else if inspector, ok := l.executor.(interface {
+			MountInfo(context.Context, string) (mountRecord, bool, error)
+		}); ok {
+			l.inspector = mountLookupFunc(inspector.MountInfo)
+			l.explicitInspector = true
+		}
+	}
+	if l.inspector == nil {
+		// The platform mounter reads /proc/self/mountinfo on Linux without
+		// touching the mounted filesystem.
+		l.inspector = newPlatformMounter()
+	}
 	return l
 }
 
 func validateUnmountTarget(target string) error {
+	return validateUnmountTargetWithinRoot(defaultUnmountKubeletDir, target)
+}
+
+func validateUnmountTargetWithinRoot(root, target string) error {
 	if target == "" || strings.TrimSpace(target) != target {
 		return fmt.Errorf("%w: target path is required", ErrInvalidUnmountTarget)
 	}
@@ -1580,6 +2326,47 @@ func validateUnmountTarget(target string) error {
 	cleaned := cleanUnmountPath(target)
 	if cleaned != target {
 		return fmt.Errorf("%w: %q must be a clean path", ErrInvalidUnmountTarget, target)
+	}
+	if root == "" {
+		root = defaultUnmountKubeletDir
+	}
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
+		return fmt.Errorf("%w: kubelet root %q is invalid", ErrInvalidUnmountTarget, root)
+	}
+	if err := rejectExistingSymlinkComponents(string(filepath.Separator), strings.TrimPrefix(root, string(filepath.Separator))); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidUnmountTarget, err)
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%w: %q is outside kubelet root %q", ErrInvalidUnmountTarget, target, root)
+	}
+	components := strings.Split(rel, string(filepath.Separator))
+	parentRel := ""
+	if len(components) > 1 {
+		parentRel = filepath.Join(components[:len(components)-1]...)
+	}
+	if parentRel != "" && parentRel != "." {
+		if err := rejectExistingSymlinkComponents(root, parentRel); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidUnmountTarget, err)
+		}
+	}
+	// Check the leaf without resolving into a possibly hung NFS mount: read
+	// the local parent directory entry instead of Lstat-ing the target itself.
+	parentDir := filepath.Dir(target)
+	entries, readErr := os.ReadDir(parentDir)
+	if readErr == nil {
+		leaf := filepath.Base(target)
+		for _, entry := range entries {
+			if entry.Name() != leaf {
+				continue
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: target path contains symlink component %q", ErrInvalidUnmountTarget, target)
+			}
+			break
+		}
+	} else if !os.IsNotExist(readErr) {
+		return fmt.Errorf("%w: inspect target path: %v", ErrInvalidUnmountTarget, readErr)
 	}
 	return nil
 }
@@ -1614,15 +2401,279 @@ func (l *UnmountLadder) withTimeout(ctx context.Context, timeout time.Duration) 
 	return context.WithTimeout(ctx, timeout)
 }
 
-func (l *UnmountLadder) isMounted(ctx context.Context, target string, timeout time.Duration) (bool, error) {
-	checkCtx, cancel := l.withTimeout(ctx, timeout)
-	defer cancel()
-	return l.executor.IsMounted(checkCtx, target)
+func (l *UnmountLadder) lockTarget(ctx context.Context, target string) (func(), error) {
+	l.targetMu.Lock()
+	if l.targets == nil {
+		l.targets = map[string]*unmountTargetGate{}
+	}
+	gate := l.targets[target]
+	if gate == nil {
+		gate = &unmountTargetGate{token: make(chan struct{}, 1)}
+		gate.token <- struct{}{}
+		l.targets[target] = gate
+	}
+	gate.refs++
+	l.targetMu.Unlock()
+
+	release := func() {
+		gate.token <- struct{}{}
+		l.targetMu.Lock()
+		gate.refs--
+		if gate.refs == 0 && l.targets[target] == gate {
+			delete(l.targets, target)
+		}
+		l.targetMu.Unlock()
+	}
+	select {
+	case <-gate.token:
+		return release, nil
+	case <-ctx.Done():
+		l.targetMu.Lock()
+		gate.refs--
+		if gate.refs == 0 && l.targets[target] == gate {
+			delete(l.targets, target)
+		}
+		l.targetMu.Unlock()
+		return nil, ctx.Err()
+	}
 }
 
-// Unmount runs the escalating unmount ladder for target.
+func (l *UnmountLadder) trackAttemptStart(attempt *unresolvedUnmountAttempt) {
+	l.attemptMu.Lock()
+	if l.unresolved == nil {
+		l.unresolved = map[*unresolvedUnmountAttempt]struct{}{}
+	}
+	l.unresolved[attempt] = struct{}{}
+	l.attemptMu.Unlock()
+}
+
+func (l *UnmountLadder) trackAttemptDone(attempt *unresolvedUnmountAttempt) {
+	l.attemptMu.Lock()
+	delete(l.unresolved, attempt)
+	l.attemptMu.Unlock()
+}
+
+// HasUnresolvedAttempt reports whether a supervised helper for target may
+// still be running.
+func (l *UnmountLadder) HasUnresolvedAttempt(target string) bool {
+	cleaned := target
+	if filepath.IsAbs(target) {
+		cleaned = filepath.Clean(target)
+	}
+	l.attemptMu.Lock()
+	defer l.attemptMu.Unlock()
+	for attempt := range l.unresolved {
+		if attempt.target == target || attempt.target == cleaned {
+			return true
+		}
+	}
+	return false
+}
+
+// TargetBlocked is an alias for HasUnresolvedAttempt.
+func (l *UnmountLadder) TargetBlocked(target string) bool {
+	return l.HasUnresolvedAttempt(target)
+}
+
+// UnresolvedAttempts returns a deterministic snapshot of unresolved helpers.
+func (l *UnmountLadder) UnresolvedAttempts() []UnmountAttemptStatus {
+	l.attemptMu.Lock()
+	defer l.attemptMu.Unlock()
+	out := make([]UnmountAttemptStatus, 0, len(l.unresolved))
+	for attempt := range l.unresolved {
+		out = append(out, UnmountAttemptStatus{
+			Target:  attempt.target,
+			MountID: attempt.mountID,
+			Stage:   attempt.stage,
+			Started: attempt.started,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Target != out[j].Target {
+			return out[i].Target < out[j].Target
+		}
+		if out[i].MountID != out[j].MountID {
+			return out[i].MountID < out[j].MountID
+		}
+		if out[i].Stage != out[j].Stage {
+			return out[i].Stage < out[j].Stage
+		}
+		return out[i].Started.Before(out[j].Started)
+	})
+	return out
+}
+
+// UnresolvedAttemptCount returns the number of supervised helpers that have
+// not returned yet.
+func (l *UnmountLadder) UnresolvedAttemptCount() int {
+	l.attemptMu.Lock()
+	defer l.attemptMu.Unlock()
+	return len(l.unresolved)
+}
+
+func (l *UnmountLadder) legacyIsMounted(ctx context.Context, target string) (bool, error) {
+	if l.executor == nil {
+		return false, fmt.Errorf("%w: no unmount executor configured", ErrUnmountFailed)
+	}
+	checkCtx, cancel := l.withTimeout(ctx, l.normalTimeout)
+	defer cancel()
+	type result struct {
+		mounted bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		mounted, err := l.executor.IsMounted(checkCtx, target)
+		done <- result{mounted: mounted, err: err}
+	}()
+	select {
+	case res := <-done:
+		return res.mounted, res.err
+	case <-checkCtx.Done():
+		return false, checkCtx.Err()
+	}
+}
+
+func (l *UnmountLadder) inspectTarget(ctx context.Context, target string) (bool, *mountRecord, error) {
+	if l.inspector != nil {
+		lookupCtx := context.WithoutCancel(ctx)
+		record, mounted, err := l.inspector.Lookup(lookupCtx, target)
+		if err == nil {
+			if mounted {
+				return true, &record, nil
+			}
+			if l.explicitInspector {
+				return false, nil, nil
+			}
+			legacyMounted, legacyErr := l.legacyIsMounted(ctx, target)
+			if legacyErr != nil {
+				return false, nil, legacyErr
+			}
+			return legacyMounted, nil, nil
+		}
+		if l.explicitInspector {
+			return false, nil, err
+		}
+		legacyMounted, legacyErr := l.legacyIsMounted(ctx, target)
+		if legacyErr != nil {
+			return false, nil, err
+		}
+		return legacyMounted, nil, nil
+	}
+	legacyMounted, err := l.legacyIsMounted(ctx, target)
+	return legacyMounted, nil, err
+}
+
+func (l *UnmountLadder) verifyOwnedMount(record mountRecord, target string) error {
+	if strings.TrimSpace(record.MountID) == "" {
+		return fmt.Errorf("%w: mountinfo has no mount ID for %s", ErrInvalidUnmountTarget, target)
+	}
+	fstype := strings.ToLower(strings.TrimSpace(record.FSType))
+	if fstype != "nfs" && fstype != "nfs4" {
+		return fmt.Errorf("%w: %s is mounted as %q, not a driver-owned NFS mount", ErrInvalidUnmountTarget, target, record.FSType)
+	}
+	if record.Root != "/" {
+		return fmt.Errorf("%w: %s exposes filesystem subtree %q", ErrInvalidUnmountTarget, target, record.Root)
+	}
+	source := strings.TrimSpace(record.Source)
+	if source == "" || strings.HasPrefix(source, "/") || !strings.Contains(source, ":") {
+		return fmt.Errorf("%w: %s has a non-NFS source", ErrInvalidUnmountTarget, target)
+	}
+	if l.expectedSource != "" && source != l.expectedSource {
+		return fmt.Errorf("%w: %s is mounted from unexpected source", ErrInvalidUnmountTarget, target)
+	}
+	if l.sourcePrefix != "" && !strings.HasPrefix(source, l.sourcePrefix) {
+		return fmt.Errorf("%w: %s is mounted from unexpected source", ErrInvalidUnmountTarget, target)
+	}
+	if l.expectedMountID != "" && record.MountID != l.expectedMountID {
+		return fmt.Errorf("%w: %s mount ID %s does not match expected %s", ErrUnmountTargetChanged, target, record.MountID, l.expectedMountID)
+	}
+	return nil
+}
+
+func (l *UnmountLadder) verifySameMount(record, initial mountRecord, target string) error {
+	if err := l.verifyOwnedMount(record, target); err != nil {
+		return err
+	}
+	if record.MountID != initial.MountID {
+		return fmt.Errorf("%w: %s mount ID changed from %s to %s", ErrUnmountTargetChanged, target, initial.MountID, record.MountID)
+	}
+	if record.Source != initial.Source ||
+		!strings.EqualFold(strings.TrimSpace(record.FSType), strings.TrimSpace(initial.FSType)) ||
+		record.Root != initial.Root {
+		return fmt.Errorf("%w: %s mount identity changed", ErrUnmountTargetChanged, target)
+	}
+	return nil
+}
+
+func runUnmountCallback(ctx context.Context, fn func(context.Context) error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("unmount helper panicked: %v", r)
+		}
+	}()
+	return fn(ctx)
+}
+
+func (l *UnmountLadder) runSupervisedAttempt(ctx context.Context, target, mountID, stage string, timeout time.Duration, fn func(context.Context) error) error {
+	attemptCtx, cancel := l.withTimeout(ctx, timeout)
+	defer cancel()
+	attempt := &unresolvedUnmountAttempt{
+		target:  target,
+		mountID: mountID,
+		stage:   stage,
+		started: time.Now(),
+	}
+	l.trackAttemptStart(attempt)
+	done := make(chan error, 1)
+	go func() {
+		err := runUnmountCallback(attemptCtx, fn)
+		l.trackAttemptDone(attempt)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-attemptCtx.Done():
+		cancel()
+		if ctx.Err() == nil {
+			// Give cooperative helpers a brief chance to observe cancellation
+			// so their tracking entry clears before the next escalation.
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(time.Millisecond):
+			}
+		}
+		select {
+		case err := <-done:
+			return err
+		default:
+		}
+		return attemptCtx.Err()
+	}
+}
+
+func (l *UnmountLadder) recordStageSuccess(result *UnmountResult, stage string) {
+	result.Stage = stage
+	switch stage {
+	case UnmountStageNormal:
+		l.normalCount.Add(1)
+	case UnmountStageForce:
+		l.forceCount.Add(1)
+	case UnmountStageLazy:
+		l.lazyCount.Add(1)
+		result.LazyDetached = true
+	}
+}
+
+// Unmount runs the escalating unmount ladder for target. It validates that the
+// target is a symlink-safe path beneath the configured kubelet root, verifies
+// from mountinfo that the mount is a driver-owned NFS mount before issuing any
+// helper, serializes operations per target, rechecks the mount ID before each
+// escalation, supervises hung helpers, and verifies detach after lazy unmount.
 func (l *UnmountLadder) Unmount(ctx context.Context, target string) (UnmountResult, error) {
-	if err := validateUnmountTarget(target); err != nil {
+	if err := validateUnmountTargetWithinRoot(l.kubeletRoot, target); err != nil {
 		return UnmountResult{Target: target, Stage: UnmountStageFailed}, err
 	}
 	if ctx == nil {
@@ -1634,51 +2685,164 @@ func (l *UnmountLadder) Unmount(ctx context.Context, target string) (UnmountResu
 		result.Stage = UnmountStageFailed
 		return result, fmt.Errorf("%w: no unmount executor configured", ErrUnmountFailed)
 	}
+	unlockTarget, err := l.lockTarget(ctx, target)
+	if err != nil {
+		l.failedCount.Add(1)
+		result.Stage = UnmountStageFailed
+		return result, fmt.Errorf("%w: %w", ErrUnmountFailed, err)
+	}
+	defer unlockTarget()
 
-	var normalErr error
-	normalCtx, cancel := l.withTimeout(ctx, l.normalTimeout)
-	result.Attempts++
-	normalErr = l.executor.UnmountNormal(normalCtx, target)
-	cancel()
-	mounted, mountErr := l.isMounted(ctx, target, l.normalTimeout)
-	if mountErr == nil && !mounted {
+	if err := ctx.Err(); err != nil {
+		l.failedCount.Add(1)
+		result.Stage = UnmountStageFailed
+		return result, fmt.Errorf("%w: %w", ErrUnmountFailed, err)
+	}
+	if l.HasUnresolvedAttempt(target) {
+		l.failedCount.Add(1)
+		result.Stage = UnmountStageFailed
+		return result, fmt.Errorf("%w: %s: %w", ErrUnmountFailed, target, ErrUnmountInProgress)
+	}
+
+	mounted, record, err := l.inspectTarget(ctx, target)
+	if err != nil {
+		l.failedCount.Add(1)
+		result.Stage = UnmountStageFailed
+		return result, fmt.Errorf("%w: inspect mountinfo: %v", ErrUnmountFailed, err)
+	}
+	if !mounted {
 		l.normalCount.Add(1)
 		result.Stage = UnmountStageNormal
 		return result, nil
 	}
-
-	result.Attempts++
-	forceCtx, forceCancel := l.withTimeout(ctx, l.forceTimeout)
-	forceErr := l.executor.UnmountForce(forceCtx, target)
-	forceCancel()
-	mounted, mountErr = l.isMounted(ctx, target, l.forceTimeout)
-	if mountErr == nil && !mounted {
-		l.forceCount.Add(1)
-		result.Stage = UnmountStageForce
-		return result, nil
+	var expectedRecord mountRecord
+	haveRecord := false
+	if record != nil {
+		if err := l.verifyOwnedMount(*record, target); err != nil {
+			l.failedCount.Add(1)
+			result.Stage = UnmountStageFailed
+			return result, err
+		}
+		expectedRecord = *record
+		haveRecord = true
+		result.MountID = record.MountID
 	}
 
-	if !l.allowLazyFallback {
-		l.failedCount.Add(1)
-		result.Stage = UnmountStageFailed
-		return result, fmt.Errorf("%w: %s remains mounted after normal (%v) and force (%v) unmount attempts",
-			ErrUnmountFailed, target, normalErr, forceErr)
+	type unmountStage struct {
+		name    string
+		timeout time.Duration
+		run     func(context.Context, string) error
+	}
+	stages := []unmountStage{
+		{name: UnmountStageNormal, timeout: l.normalTimeout, run: l.executor.UnmountNormal},
+		{name: UnmountStageForce, timeout: l.forceTimeout, run: l.executor.UnmountForce},
+	}
+	if l.allowLazyFallback {
+		stages = append(stages, unmountStage{name: UnmountStageLazy, timeout: l.lazyTimeout, run: l.executor.UnmountLazy})
 	}
 
-	result.Attempts++
-	lazyCtx, lazyCancel := l.withTimeout(ctx, l.lazyTimeout)
-	lazyErr := l.executor.UnmountLazy(lazyCtx, target)
-	lazyCancel()
-	if lazyErr != nil {
-		l.failedCount.Add(1)
-		result.Stage = UnmountStageFailed
-		return result, fmt.Errorf("%w: lazy unmount of %s failed: %v (normal: %v, force: %v)",
-			ErrUnmountFailed, target, lazyErr, normalErr, forceErr)
+	var normalErr, forceErr, lazyErr error
+	for i, stage := range stages {
+		// Revalidate the path before every escalation so a symlink swapped in
+		// between attempts cannot redirect force or lazy detach.
+		if err := validateUnmountTargetWithinRoot(l.kubeletRoot, target); err != nil {
+			l.failedCount.Add(1)
+			result.Stage = UnmountStageFailed
+			return result, err
+		}
+		if i > 0 {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				l.failedCount.Add(1)
+				result.Stage = UnmountStageFailed
+				return result, fmt.Errorf("%w: %w", ErrUnmountFailed, ctxErr)
+			}
+			mounted, current, inspectErr := l.inspectTarget(ctx, target)
+			if inspectErr != nil {
+				l.failedCount.Add(1)
+				result.Stage = UnmountStageFailed
+				return result, fmt.Errorf("%w: recheck mountinfo before %s unmount: %v", ErrUnmountFailed, stage.name, inspectErr)
+			}
+			if !mounted {
+				l.recordStageSuccess(&result, stages[i-1].name)
+				return result, nil
+			}
+			if haveRecord && current != nil {
+				if err := l.verifySameMount(*current, expectedRecord, target); err != nil {
+					l.failedCount.Add(1)
+					result.Stage = UnmountStageFailed
+					return result, err
+				}
+			} else if current != nil {
+				if err := l.verifyOwnedMount(*current, target); err != nil {
+					l.failedCount.Add(1)
+					result.Stage = UnmountStageFailed
+					return result, err
+				}
+				expectedRecord = *current
+				haveRecord = true
+				result.MountID = current.MountID
+			}
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			l.failedCount.Add(1)
+			result.Stage = UnmountStageFailed
+			return result, fmt.Errorf("%w: %w", ErrUnmountFailed, ctxErr)
+		}
+		expectedID := ""
+		if haveRecord {
+			expectedID = expectedRecord.MountID
+		}
+		result.Attempts++
+		stageFn := stage.run
+		attemptErr := l.runSupervisedAttempt(ctx, target, expectedID, stage.name, stage.timeout, func(attemptCtx context.Context) error {
+			return stageFn(attemptCtx, target)
+		})
+		switch stage.name {
+		case UnmountStageNormal:
+			normalErr = attemptErr
+		case UnmountStageForce:
+			forceErr = attemptErr
+		case UnmountStageLazy:
+			lazyErr = attemptErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			l.failedCount.Add(1)
+			result.Stage = UnmountStageFailed
+			return result, fmt.Errorf("%w: %w", ErrUnmountFailed, ctxErr)
+		}
+
+		mountedAfter, current, inspectErr := l.inspectTarget(ctx, target)
+		if inspectErr != nil {
+			l.failedCount.Add(1)
+			result.Stage = UnmountStageFailed
+			return result, fmt.Errorf("%w: verify detach after %s unmount: %v", ErrUnmountFailed, stage.name, inspectErr)
+		}
+		if !mountedAfter {
+			l.recordStageSuccess(&result, stage.name)
+			return result, nil
+		}
+		if haveRecord && current != nil {
+			if err := l.verifySameMount(*current, expectedRecord, target); err != nil {
+				l.failedCount.Add(1)
+				result.Stage = UnmountStageFailed
+				return result, err
+			}
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			l.failedCount.Add(1)
+			result.Stage = UnmountStageFailed
+			return result, fmt.Errorf("%w: %w", ErrUnmountFailed, ctxErr)
+		}
 	}
-	l.lazyCount.Add(1)
-	result.Stage = UnmountStageLazy
-	result.LazyDetached = true
-	return result, nil
+
+	l.failedCount.Add(1)
+	result.Stage = UnmountStageFailed
+	if l.allowLazyFallback {
+		return result, fmt.Errorf("%w: %s remains mounted after normal (%v), force (%v), and lazy (%v) unmount attempts",
+			ErrUnmountFailed, target, normalErr, forceErr, lazyErr)
+	}
+	return result, fmt.Errorf("%w: %s remains mounted after normal (%v) and force (%v) unmount attempts",
+		ErrUnmountFailed, target, normalErr, forceErr)
 }
 
 // Stats returns the unmount outcome counters.
