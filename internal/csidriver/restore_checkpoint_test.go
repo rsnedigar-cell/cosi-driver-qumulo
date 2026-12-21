@@ -1,0 +1,1255 @@
+package csidriver
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+)
+
+func checkpointTestDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+type checkpointTestRead struct {
+	snapshot bool
+	fileID   string
+	offset   int64
+	length   int64
+	returned int
+}
+
+type checkpointTestDestDir struct {
+	parent, name       string
+	mode, owner, group string
+}
+
+type checkpointTestDestFile struct {
+	parent, name       string
+	data               []byte
+	mode, owner, group string
+	aclOK              bool
+}
+
+// checkpointTestFS is a concurrency-safe CheckpointedRestoreIO fake. Snapshot
+// state is immutable after construction; destination state is guarded by mu.
+type checkpointTestFS struct {
+	mu sync.Mutex
+
+	entries map[string][]CheckpointedEntry
+	data    map[string][]byte
+
+	destDirs     map[string]*checkpointTestDestDir
+	destFiles    map[string]*checkpointTestDestFile
+	destChildren map[string]map[string]string
+	nextID       int
+
+	copyCalls        map[string]int
+	copyOrder        []string
+	totalCopiedBytes int64
+	activeCopies     int
+	maxActiveCopies  int
+
+	snapshotReads     []checkpointTestRead
+	destReads         []checkpointTestRead
+	snapshotReadBytes int64
+	destReadBytes     int64
+
+	failCopy      map[string]error
+	corruptCopy   map[string]func([]byte) []byte
+	blockOn       map[string]<-chan struct{}
+	blockStarted  chan string
+	probeWant     int
+	probeReady    chan struct{}
+	probeAchieved bool
+
+	failAllACL       bool
+	destModeOverride string
+}
+
+func newCheckpointTestFS() *checkpointTestFS {
+	return &checkpointTestFS{
+		entries:      map[string][]CheckpointedEntry{},
+		data:         map[string][]byte{},
+		destDirs:     map[string]*checkpointTestDestDir{"dst-root": {name: "/", mode: "0755", owner: "1000", group: "1000"}},
+		destFiles:    map[string]*checkpointTestDestFile{},
+		destChildren: map[string]map[string]string{"dst-root": {}},
+		nextID:       1,
+		copyCalls:    map[string]int{},
+		failCopy:     map[string]error{},
+		corruptCopy:  map[string]func([]byte) []byte{},
+		blockOn:      map[string]<-chan struct{}{},
+	}
+}
+
+func (f *checkpointTestFS) addDir(parentID, id, name, mode string) {
+	f.entries[parentID] = append(f.entries[parentID], CheckpointedEntry{
+		ID: id, Name: name, Type: restoreFileTypeDirectory, Mode: mode, Owner: "1000", Group: "1000",
+	})
+	if _, ok := f.entries[id]; !ok {
+		f.entries[id] = nil
+	}
+}
+
+func (f *checkpointTestFS) addFileEntry(parentID, id, name, entryType string) {
+	f.entries[parentID] = append(f.entries[parentID], CheckpointedEntry{
+		ID: id, Name: name, Type: entryType, Mode: "0644", Owner: "1000", Group: "1000", Size: 1,
+	})
+}
+
+func (f *checkpointTestFS) addFile(parentID, id, name string, data []byte, withDigest bool) CheckpointedEntry {
+	src := append([]byte(nil), data...)
+	f.data[id] = src
+	entry := CheckpointedEntry{
+		ID: id, Name: name, Type: restoreFileTypeFile, Size: int64(len(src)),
+		Mode: "0644", Owner: "1000", Group: "1000",
+	}
+	if withDigest {
+		entry.SHA256 = checkpointTestDigest(src)
+	}
+	f.entries[parentID] = append(f.entries[parentID], entry)
+	if _, ok := f.entries[id]; !ok {
+		f.entries[id] = nil
+	}
+	return entry
+}
+
+func (f *checkpointTestFS) setFailCopy(id string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failCopy[id] = err
+}
+
+func (f *checkpointTestFS) clearFailCopy(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.failCopy, id)
+}
+
+func (f *checkpointTestFS) setCorruptCopy(id string, fn func([]byte) []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.corruptCopy[id] = fn
+}
+
+func (f *checkpointTestFS) setBlockCopy(id string, release <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if release == nil {
+		f.blockOn[id] = make(chan struct{})
+	} else {
+		f.blockOn[id] = release
+	}
+}
+
+func (f *checkpointTestFS) startCopyNotifications(capacity int) <-chan string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch := make(chan string, capacity)
+	f.blockStarted = ch
+	return ch
+}
+
+func (f *checkpointTestFS) setParallelProbe(want int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeWant = want
+	f.probeReady = make(chan struct{})
+	f.probeAchieved = false
+}
+
+func checkpointTestFlip(offset int) func([]byte) []byte {
+	return func(data []byte) []byte {
+		if offset >= 0 && offset < len(data) {
+			data[offset] ^= 0xff
+		}
+		return data
+	}
+}
+
+func (f *checkpointTestFS) ListEntries(ctx context.Context, snapshotID, dirID string) ([]CheckpointedEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if snapshotID == "" {
+		return nil, errors.New("missing snapshot ID")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entries, ok := f.entries[dirID]
+	if !ok {
+		return nil, fmt.Errorf("unknown snapshot directory %s", dirID)
+	}
+	return append([]CheckpointedEntry(nil), entries...), nil
+}
+
+func (f *checkpointTestFS) EnsureDir(ctx context.Context, parentID, name, mode, owner, group string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.destDirs[parentID]; !ok {
+		return "", fmt.Errorf("unknown destination parent %s", parentID)
+	}
+	children := f.destChildren[parentID]
+	if children == nil {
+		children = map[string]string{}
+		f.destChildren[parentID] = children
+	}
+	if existing, ok := children[name]; ok {
+		if _, isDir := f.destDirs[existing]; !isDir {
+			return "", fmt.Errorf("destination %s is not a directory", name)
+		}
+		return existing, nil
+	}
+	id := fmt.Sprintf("dst-dir-%d", f.nextID)
+	f.nextID++
+	f.destDirs[id] = &checkpointTestDestDir{parent: parentID, name: name, mode: mode, owner: owner, group: group}
+	f.destChildren[id] = map[string]string{}
+	children[name] = id
+	return id, nil
+}
+
+func (f *checkpointTestFS) CopyFile(ctx context.Context, snapshotID string, srcFile CheckpointedEntry, destParentID string) (string, int64, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, "", err
+	}
+	f.mu.Lock()
+	blockCh := f.blockOn[srcFile.ID]
+	started := f.blockStarted
+	f.activeCopies++
+	if f.activeCopies > f.maxActiveCopies {
+		f.maxActiveCopies = f.activeCopies
+	}
+	probeCh := f.probeReady
+	if f.probeWant > 0 && !f.probeAchieved && f.activeCopies >= f.probeWant {
+		f.probeAchieved = true
+		close(f.probeReady)
+	}
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.activeCopies--
+		f.mu.Unlock()
+	}()
+
+	if started != nil {
+		select {
+		case started <- srcFile.ID:
+		default:
+		}
+	}
+	if probeCh != nil {
+		select {
+		case <-probeCh:
+		case <-ctx.Done():
+			return "", 0, "", ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if blockCh != nil {
+		select {
+		case <-blockCh:
+		case <-ctx.Done():
+			return "", 0, "", ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, "", err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if snapshotID == "" {
+		return "", 0, "", errors.New("missing snapshot ID")
+	}
+	f.copyCalls[srcFile.ID]++
+	f.copyOrder = append(f.copyOrder, srcFile.ID)
+	if err := f.failCopy[srcFile.ID]; err != nil {
+		return "", 0, "", err
+	}
+	if _, ok := f.destDirs[destParentID]; !ok {
+		return "", 0, "", fmt.Errorf("unknown destination parent %s", destParentID)
+	}
+	children := f.destChildren[destParentID]
+	if _, exists := children[srcFile.Name]; exists {
+		return "", 0, "", fmt.Errorf("destination %s already exists", srcFile.Name)
+	}
+	data, ok := f.data[srcFile.ID]
+	if !ok {
+		return "", 0, "", fmt.Errorf("unknown source file %s", srcFile.ID)
+	}
+	data = append([]byte(nil), data...)
+	if fn := f.corruptCopy[srcFile.ID]; fn != nil {
+		data = fn(data)
+	}
+	id := fmt.Sprintf("dst-file-%d", f.nextID)
+	f.nextID++
+	mode := srcFile.Mode
+	if f.destModeOverride != "" {
+		mode = f.destModeOverride
+	}
+	f.destFiles[id] = &checkpointTestDestFile{
+		parent: destParentID, name: srcFile.Name, data: data,
+		mode: mode, owner: srcFile.Owner, group: srcFile.Group, aclOK: true,
+	}
+	children[srcFile.Name] = id
+	f.totalCopiedBytes += int64(len(data))
+	return id, int64(len(data)), checkpointTestDigest(data), nil
+}
+
+func (f *checkpointTestFS) ReadRange(ctx context.Context, snapshotID, fileID string, offset, length int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var data []byte
+	if snapshotID != "" {
+		var ok bool
+		data, ok = f.data[fileID]
+		if !ok {
+			return nil, fmt.Errorf("unknown snapshot file %s", fileID)
+		}
+	} else {
+		file, ok := f.destFiles[fileID]
+		if !ok {
+			return nil, fmt.Errorf("unknown destination file %s", fileID)
+		}
+		data = file.data
+	}
+	if offset < 0 || length < 0 {
+		return nil, fmt.Errorf("invalid range offset=%d length=%d", offset, length)
+	}
+	if offset > int64(len(data)) {
+		return nil, nil
+	}
+	end := offset + length
+	if end > int64(len(data)) {
+		end = int64(len(data))
+	}
+	out := append([]byte(nil), data[offset:end]...)
+	rec := checkpointTestRead{snapshot: snapshotID != "", fileID: fileID, offset: offset, length: length, returned: len(out)}
+	if snapshotID != "" {
+		f.snapshotReads = append(f.snapshotReads, rec)
+		f.snapshotReadBytes += int64(len(out))
+	} else {
+		f.destReads = append(f.destReads, rec)
+		f.destReadBytes += int64(len(out))
+	}
+	return out, nil
+}
+
+func (f *checkpointTestFS) StatDest(ctx context.Context, fileID string) (int64, string, string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, "", "", "", err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	file, ok := f.destFiles[fileID]
+	if !ok {
+		return 0, "", "", "", fmt.Errorf("destination file %s not found", fileID)
+	}
+	return int64(len(file.data)), file.mode, file.owner, file.group, nil
+}
+
+func (f *checkpointTestFS) VerifyPOSIXACL(ctx context.Context, fileID, mode, owner, group string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failAllACL {
+		return fmt.Errorf("%w: explicit non-POSIX ACL on %s", errRestoreUnsupported, fileID)
+	}
+	file, ok := f.destFiles[fileID]
+	if !ok {
+		return fmt.Errorf("%w: destination file %s not found", errRestoreIncomplete, fileID)
+	}
+	if !file.aclOK || file.mode != mode || file.owner != owner || file.group != group {
+		return fmt.Errorf("%w: NOT_POSIX ACL on %s", errRestoreUnsupported, fileID)
+	}
+	return nil
+}
+
+func (f *checkpointTestFS) snapshotReadStats() (calls int, bytesRead int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.snapshotReads), f.snapshotReadBytes
+}
+
+func (f *checkpointTestFS) destReadStats() (calls int, bytesRead int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.destReads), f.destReadBytes
+}
+
+func (f *checkpointTestFS) copyCount(id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.copyCalls[id]
+}
+
+func (f *checkpointTestFS) maxConcurrency() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.maxActiveCopies
+}
+
+func (f *checkpointTestFS) activeCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.activeCopies
+}
+
+func (f *checkpointTestFS) parallelProbeAchieved() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.probeAchieved
+}
+
+func (f *checkpointTestFS) destChild(parentID, name string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id, ok := f.destChildren[parentID][name]
+	return id, ok
+}
+
+func (f *checkpointTestFS) destFileData(fileID string) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	file, ok := f.destFiles[fileID]
+	if !ok {
+		return nil
+	}
+	return append([]byte(nil), file.data...)
+}
+
+func checkpointTestBytes(size int, seed int) []byte {
+	out := make([]byte, size)
+	for i := range out {
+		out[i] = byte((i*31 + i/251 + seed) & 0xff)
+	}
+	return out
+}
+
+func TestCheckpointedRestoreParallelTree(t *testing.T) {
+	fs := newCheckpointTestFS()
+	fs.addDir("src-root", "src-dir-a", "a", "0755")
+	fs.addDir("src-root", "src-dir-b", "b", "0750")
+	fs.addDir("src-dir-b", "src-dir-c", "c", "0700")
+
+	type wantFile struct{ parentID, id, name string }
+	var want []wantFile
+	var wantBytes int64
+	add := func(parentID, id, name string, size, seed int) {
+		data := checkpointTestBytes(size, seed)
+		fs.addFile(parentID, id, name, data, false)
+		want = append(want, wantFile{parentID: parentID, id: id, name: name})
+		wantBytes += int64(size)
+	}
+	add("src-dir-a", "src-a1", "a1.bin", 4096, 1)
+	add("src-dir-a", "src-a2", "a2.empty", 0, 2)
+	add("src-dir-a", "src-a3", "a3.one", 1, 3)
+	add("src-dir-a", "src-a4", "a4.bin", 10000, 4)
+	add("src-dir-b", "src-b1", "b1.bin", 5000, 5)
+	add("src-dir-c", "src-c1", "c1.bin", 70000, 6)
+	add("src-root", "src-root1", "root.bin", 3333, 7)
+
+	fs.setParallelProbe(4)
+
+	store := NewMemoryCheckpointStore()
+	cfg := CheckpointedRestoreConfig{MaxWorkers: 4, SampleChunkBytes: 1024}
+	engine := NewCheckpointedRestoreEngine(store, fs, cfg)
+	req := CheckpointedRestoreRequest{
+		RestoreID: "restore-parallel", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+	}
+	res, err := engine.Restore(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if !fs.parallelProbeAchieved() {
+		t.Fatalf("worker pool did not run 4 copies concurrently")
+	}
+	if got := fs.maxConcurrency(); got != 4 {
+		t.Fatalf("max concurrent copies = %d, want 4", got)
+	}
+	if res.Resumed {
+		t.Fatalf("fresh restore reported resumed")
+	}
+	if res.FilesRestored != int64(len(want)) || res.FilesCopied != int64(len(want)) ||
+		res.FilesSkipped != 0 || res.BytesRestored != wantBytes || res.BytesCopied != wantBytes {
+		t.Fatalf("unexpected result counters: %+v", res)
+	}
+	if len(res.CompletedFiles) != len(want) || res.Revision < 1 {
+		t.Fatalf("unexpected completed files/revision: len=%d rev=%d", len(res.CompletedFiles), res.Revision)
+	}
+	stored, err := store.LoadCheckpoint(context.Background(), req.RestoreID)
+	if err != nil || stored == nil {
+		t.Fatalf("LoadCheckpoint: cp=%v err=%v", stored, err)
+	}
+	if stored.FilesRestored != int64(len(want)) || stored.BytesRestored != wantBytes ||
+		stored.Revision != res.Revision || len(stored.CompletedFiles) != len(want) {
+		t.Fatalf("persisted checkpoint mismatch: %+v", stored)
+	}
+
+	destDirs := map[string]string{
+		"src-root":  "dst-root",
+		"src-dir-a": "",
+		"src-dir-b": "",
+		"src-dir-c": "",
+	}
+	aID, ok := fs.destChild("dst-root", "a")
+	if !ok {
+		t.Fatalf("restored directory a missing")
+	}
+	bID, ok := fs.destChild("dst-root", "b")
+	if !ok {
+		t.Fatalf("restored directory b missing")
+	}
+	cID, ok := fs.destChild(bID, "c")
+	if !ok {
+		t.Fatalf("restored directory b/c missing")
+	}
+	destDirs["src-dir-a"], destDirs["src-dir-b"], destDirs["src-dir-c"] = aID, bID, cID
+	for _, wf := range want {
+		parent, ok := destDirs[wf.parentID]
+		if !ok {
+			t.Fatalf("no destination for parent %s", wf.parentID)
+		}
+		destID, ok := fs.destChild(parent, wf.name)
+		if !ok {
+			t.Fatalf("restored file %s missing", wf.name)
+		}
+		if fs.copyCount(wf.id) != 1 {
+			t.Fatalf("copy calls for %s = %d, want 1", wf.id, fs.copyCount(wf.id))
+		}
+		got := fs.destFileData(destID)
+		src, _ := fs.ReadRange(context.Background(), "snap-1", wf.id, 0, int64(len(got)))
+		if !bytes.Equal(got, src) {
+			t.Fatalf("restored content for %s differs from snapshot", wf.name)
+		}
+	}
+	if calls, destBytes := fs.destReadStats(); calls == 0 || destBytes <= 0 || destBytes >= wantBytes {
+		t.Fatalf("sampled verification read %d bytes in %d calls for %d-byte tree", destBytes, calls, wantBytes)
+	}
+	if destBytes := func() int64 { _, b := fs.destReadStats(); return b }(); destBytes > int64(len(want))*3*1024 {
+		t.Fatalf("sampled verification read %d bytes, exceeds bounded windows", destBytes)
+	}
+}
+
+func TestCheckpointedRestoreResumeAfterCrash(t *testing.T) {
+	fs := newCheckpointTestFS()
+	fs.addDir("src-root", "src-dir-a", "a", "0755")
+	fs.addDir("src-root", "src-dir-b", "b", "0755")
+
+	var totalBytes int64
+	add := func(parentID, id, name string, size, seed int) {
+		data := checkpointTestBytes(size, seed)
+		fs.addFile(parentID, id, name, data, false)
+		totalBytes += int64(size)
+	}
+	add("src-dir-a", "src-f1", "f1.bin", 1024, 1)
+	add("src-dir-a", "src-f2", "f2.bin", 2048, 2)
+	add("src-dir-b", "src-f3", "f3.bin", 3000, 3)
+	add("src-dir-b", "src-f4", "f4.bin", 4096, 4)
+	add("src-root", "src-f5", "f5.bin", 512, 5)
+
+	errCrash := errors.New("simulated controller crash")
+	fs.setFailCopy("src-f4", errCrash)
+
+	ctx := context.Background()
+	store := NewMemoryCheckpointStore()
+	req := CheckpointedRestoreRequest{
+		RestoreID: "restore-crash", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+	}
+	cfg := CheckpointedRestoreConfig{MaxWorkers: 1, SampleChunkBytes: 256, CheckpointEveryN: 1}
+	engine := NewCheckpointedRestoreEngine(store, fs, cfg)
+	res, err := engine.Restore(ctx, req)
+	if !errors.Is(err, errCrash) || res != nil {
+		t.Fatalf("first Restore: res=%v err=%v", res, err)
+	}
+
+	cp, err := store.LoadCheckpoint(ctx, req.RestoreID)
+	if err != nil || cp == nil {
+		t.Fatalf("checkpoint after crash: cp=%v err=%v", cp, err)
+	}
+	firstBytes := int64(1024 + 2048 + 3000)
+	if cp.FilesRestored != 3 || cp.BytesRestored != firstBytes || len(cp.CompletedFiles) != 3 {
+		t.Fatalf("checkpoint after crash = %+v", cp)
+	}
+	for _, id := range []string{"src-f1", "src-f2", "src-f3"} {
+		if cp.CompletedFiles[id] == "" {
+			t.Fatalf("checkpoint missing completed file %s", id)
+		}
+		if fs.copyCount(id) != 1 {
+			t.Fatalf("copy count for %s before resume = %d, want 1", id, fs.copyCount(id))
+		}
+	}
+	if cp.CompletedFiles["src-f4"] != "" || fs.copyCount("src-f4") != 1 {
+		t.Fatalf("crashing file should have been attempted exactly once")
+	}
+
+	fs.clearFailCopy("src-f4")
+	// Counters for completed files must not move across the resumed run.
+	beforeCounts := map[string]int{}
+	for _, id := range []string{"src-f1", "src-f2", "src-f3"} {
+		beforeCounts[id] = fs.copyCount(id)
+	}
+
+	resumeEngine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+		MaxWorkers: 3, SampleChunkBytes: 256, CheckpointEveryN: 2,
+	})
+	res, err = resumeEngine.Restore(ctx, req)
+	if err != nil {
+		t.Fatalf("resumed Restore: %v", err)
+	}
+	if !res.Resumed || res.FilesSkipped != 3 || res.FilesCopied != 2 ||
+		res.FilesRestored != 5 || res.BytesRestored != totalBytes ||
+		res.BytesCopied != totalBytes-firstBytes || len(res.CompletedFiles) != 5 {
+		t.Fatalf("resumed result = %+v", res)
+	}
+	for id, before := range beforeCounts {
+		if got := fs.copyCount(id); got != before {
+			t.Fatalf("completed file %s was re-copied on resume: count %d -> %d", id, before, got)
+		}
+	}
+	if fs.copyCount("src-f4") != 2 || fs.copyCount("src-f5") != 1 {
+		t.Fatalf("resume copy counts f4=%d f5=%d, want 2 and 1", fs.copyCount("src-f4"), fs.copyCount("src-f5"))
+	}
+
+	// Verify all destination files exist with the right contents.
+	dirA, _ := fs.destChild("dst-root", "a")
+	dirB, _ := fs.destChild("dst-root", "b")
+	checks := []struct {
+		parent, name, srcID string
+	}{
+		{dirA, "f1.bin", "src-f1"},
+		{dirA, "f2.bin", "src-f2"},
+		{dirB, "f3.bin", "src-f3"},
+		{dirB, "f4.bin", "src-f4"},
+		{"dst-root", "f5.bin", "src-f5"},
+	}
+	for _, c := range checks {
+		destID, ok := fs.destChild(c.parent, c.name)
+		if !ok {
+			t.Fatalf("destination %s missing after resume", c.name)
+		}
+		srcData, _ := fs.ReadRange(ctx, "snap-1", c.srcID, 0, 1<<20)
+		if got := fs.destFileData(destID); !bytes.Equal(got, srcData) {
+			t.Fatalf("destination %s content mismatch after resume", c.name)
+		}
+	}
+	finalCP, err := store.LoadCheckpoint(ctx, req.RestoreID)
+	if err != nil || finalCP == nil {
+		t.Fatalf("final LoadCheckpoint: cp=%v err=%v", finalCP, err)
+	}
+	if finalCP.Revision != res.Revision || finalCP.FilesRestored != 5 || finalCP.BytesRestored != totalBytes {
+		t.Fatalf("final checkpoint = %+v, result revision %d", finalCP, res.Revision)
+	}
+}
+
+func TestCheckpointedRestoreResumeMissingDestinationFailsClosed(t *testing.T) {
+	fs := newCheckpointTestFS()
+	data := checkpointTestBytes(4096, 9)
+	fs.addFile("src-root", "src-f1", "f1.bin", data, false)
+	errCrash := errors.New("crash")
+	fs.setFailCopy("src-f1", errCrash)
+	store := NewMemoryCheckpointStore()
+	// Pre-populate a checkpoint claiming the file completed, but destination
+	// has no such file.
+	cp := &RestoreCheckpoint{
+		RestoreID: "restore-missing", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", VerifyMode: VerifyModeSampled,
+		CompletedFiles: map[string]string{"src-f1": "dst-file-missing"},
+		FilesRestored:  1, BytesRestored: int64(len(data)),
+	}
+	if err := store.SaveCheckpoint(context.Background(), cp); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+	engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{})
+	_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+		RestoreID: "restore-missing", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+	})
+	if !errors.Is(err, errRestoreIncomplete) {
+		t.Fatalf("resume with missing completed file: err=%v, want errRestoreIncomplete", err)
+	}
+	if fs.copyCount("src-f1") != 0 {
+		t.Fatalf("engine copied a file already present in checkpoint")
+	}
+}
+
+func TestCheckpointedRestoreSampledVerification(t *testing.T) {
+	const size = 1 << 20
+	const sample = 4096
+
+	t.Run("bounded reads on large file", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		data := checkpointTestBytes(size, 11)
+		fs.addFile("src-root", "src-big", "big.bin", data, false)
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 2, SampleChunkBytes: sample,
+		})
+		res, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-sampled-good", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		if res.VerifyMode != VerifyModeSampled {
+			t.Fatalf("default verify mode = %q, want sampled", res.VerifyMode)
+		}
+		_, snapshotBytes := fs.snapshotReadStats()
+		destCalls, destBytes := fs.destReadStats()
+		if destCalls == 0 || destBytes == 0 {
+			t.Fatalf("sampled verification performed no destination reads")
+		}
+		if destBytes > 3*sample || snapshotBytes > 3*sample {
+			t.Fatalf("sampled reads not bounded: snapshot=%d dest=%d, limit=%d", snapshotBytes, destBytes, 3*sample)
+		}
+		if destBytes*8 >= size {
+			t.Fatalf("sampled readback %d bytes is not well below full %d-byte file", destBytes, size)
+		}
+		destID, ok := fs.destChild("dst-root", "big.bin")
+		if !ok {
+			t.Fatalf("restored file missing")
+		}
+		if got := fs.destFileData(destID); !bytes.Equal(got, data) {
+			t.Fatalf("restored data differs")
+		}
+	})
+
+	cases := []struct {
+		name   string
+		offset int
+	}{
+		{name: "head", offset: 17},
+		{name: "middle", offset: size / 2},
+		{name: "tail", offset: size - 9},
+	}
+	for _, tc := range cases {
+		t.Run("catches "+tc.name+" corruption", func(t *testing.T) {
+			fs := newCheckpointTestFS()
+			fs.addFile("src-root", "src-big", "big.bin", checkpointTestBytes(size, 13), false)
+			fs.setCorruptCopy("src-big", checkpointTestFlip(tc.offset))
+			store := NewMemoryCheckpointStore()
+			engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+				MaxWorkers: 1, SampleChunkBytes: sample, VerifyMode: VerifyModeSampled,
+			})
+			_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+				RestoreID: "restore-sampled-" + tc.name, SnapshotID: "snap-1",
+				SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+			})
+			if !errors.Is(err, errRestoreIncomplete) {
+				t.Fatalf("Restore err=%v, want errRestoreIncomplete for %s corruption", err, tc.name)
+			}
+		})
+	}
+}
+
+func TestCheckpointedRestoreChecksumVerification(t *testing.T) {
+	t.Run("verifies stream digest without destination readback", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		data1 := checkpointTestBytes(512<<10, 21)
+		data2 := checkpointTestBytes(4096, 22)
+		fs.addFile("src-root", "src-c1", "c1.bin", data1, true)
+		fs.addFile("src-root", "src-c2", "c2.bin", data2, true)
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 2, SampleChunkBytes: 2048, VerifyMode: VerifyModeChecksum,
+		})
+		res, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-checksum-good", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		if res.VerifyMode != VerifyModeChecksum {
+			t.Fatalf("VerifyMode = %q", res.VerifyMode)
+		}
+		if calls, bytesRead := fs.destReadStats(); calls != 0 || bytesRead != 0 {
+			t.Fatalf("checksum mode read back destination: calls=%d bytes=%d", calls, bytesRead)
+		}
+		if calls, bytesRead := fs.snapshotReadStats(); calls != 0 || bytesRead != 0 {
+			t.Fatalf("checksum mode read snapshot despite digest metadata: calls=%d bytes=%d", calls, bytesRead)
+		}
+	})
+
+	t.Run("catches checksum mismatch without full second readback", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		const size = 256 << 10
+		fs.addFile("src-root", "src-bad", "bad.bin", checkpointTestBytes(size, 23), true)
+		fs.setCorruptCopy("src-bad", checkpointTestFlip(size/3))
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 4096, VerifyMode: VerifyModeChecksum,
+		})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-checksum-bad", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, errRestoreIncomplete) {
+			t.Fatalf("Restore err=%v, want errRestoreIncomplete", err)
+		}
+		if calls, bytesRead := fs.destReadStats(); calls != 0 || bytesRead != 0 {
+			t.Fatalf("checksum mismatch path read destination: calls=%d bytes=%d", calls, bytesRead)
+		}
+	})
+
+	t.Run("fallback computes source digest when metadata omits it", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		const size = 64 << 10
+		fs.addFile("src-root", "src-nodigest", "nodigest.bin", checkpointTestBytes(size, 24), false)
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 4096, VerifyMode: VerifyModeChecksum,
+		})
+		if _, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-checksum-fallback", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		}); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		if calls, bytesRead := fs.destReadStats(); calls != 0 || bytesRead != 0 {
+			t.Fatalf("checksum fallback read destination: calls=%d bytes=%d", calls, bytesRead)
+		}
+		if _, bytesRead := fs.snapshotReadStats(); bytesRead != size {
+			t.Fatalf("checksum fallback snapshot bytes = %d, want %d", bytesRead, size)
+		}
+	})
+}
+
+func TestCheckpointedRestoreFullVerification(t *testing.T) {
+	const size = 1 << 20
+	const sample = 64 << 10
+	const corruptOffset = 100 << 10 // outside sampled head/middle/tail windows
+
+	t.Run("sampled mode can miss corruption outside windows", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addFile("src-root", "src-f", "full.bin", checkpointTestBytes(size, 31), false)
+		fs.setCorruptCopy("src-f", checkpointTestFlip(corruptOffset))
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: sample, VerifyMode: VerifyModeSampled,
+		})
+		if _, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-sampled-outside", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		}); err != nil {
+			t.Fatalf("sampled restore unexpectedly failed: %v", err)
+		}
+	})
+
+	t.Run("full mode catches corruption outside sampled windows", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addFile("src-root", "src-f", "full.bin", checkpointTestBytes(size, 31), false)
+		fs.setCorruptCopy("src-f", checkpointTestFlip(corruptOffset))
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: sample, VerifyMode: VerifyModeFull,
+		})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-full-bad", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, errRestoreIncomplete) {
+			t.Fatalf("Restore err=%v, want errRestoreIncomplete", err)
+		}
+	})
+
+	t.Run("full mode good file verifies all bytes", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		const smallSize = 180 << 10
+		data := checkpointTestBytes(smallSize, 32)
+		fs.addFile("src-root", "src-f", "full.bin", data, false)
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 32 << 10, VerifyMode: VerifyModeFull,
+		})
+		if _, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-full-good", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		}); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		if _, destBytes := fs.destReadStats(); destBytes != smallSize {
+			t.Fatalf("full mode read %d destination bytes, want %d", destBytes, smallSize)
+		}
+		if _, snapBytes := fs.snapshotReadStats(); snapBytes != smallSize {
+			t.Fatalf("full mode read %d snapshot bytes, want %d", snapBytes, smallSize)
+		}
+	})
+}
+
+func TestCheckpointedRestoreCheckpointCAS(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryCheckpointStore()
+	cp := &RestoreCheckpoint{
+		RestoreID: "restore-cas", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", VerifyMode: VerifyModeSampled,
+		CompletedFiles: map[string]string{"src-a": "dst-1"},
+		FilesRestored:  1, BytesRestored: 10,
+	}
+	if err := store.SaveCheckpoint(ctx, cp); err != nil {
+		t.Fatalf("initial SaveCheckpoint: %v", err)
+	}
+	if cp.Revision != 1 {
+		t.Fatalf("initial revision = %d, want 1", cp.Revision)
+	}
+	loaded, err := store.LoadCheckpoint(ctx, cp.RestoreID)
+	if err != nil || loaded == nil || loaded.Revision != 1 {
+		t.Fatalf("LoadCheckpoint: cp=%+v err=%v", loaded, err)
+	}
+	// Returned checkpoints are deep copies.
+	loaded.CompletedFiles["src-a"] = "mutated"
+	loaded.CompletedFiles["src-new"] = "dst-new"
+	fresh, _ := store.LoadCheckpoint(ctx, cp.RestoreID)
+	if fresh.CompletedFiles["src-a"] != "dst-1" || fresh.CompletedFiles["src-new"] != "" {
+		t.Fatalf("MemoryCheckpointStore leaked mutable map state: %+v", fresh.CompletedFiles)
+	}
+	if err := store.SaveCheckpoint(ctx, loaded); err != nil {
+		t.Fatalf("second SaveCheckpoint: %v", err)
+	}
+	if loaded.Revision != 2 {
+		t.Fatalf("second revision = %d, want 2", loaded.Revision)
+	}
+	stale := cloneRestoreCheckpoint(loaded)
+	stale.Revision = 1
+	stale.BytesRestored = 999
+	if err := store.SaveCheckpoint(ctx, stale); !errors.Is(err, ErrCheckpointConflict) {
+		t.Fatalf("stale SaveCheckpoint err=%v, want ErrCheckpointConflict", err)
+	}
+	afterConflict, _ := store.LoadCheckpoint(ctx, cp.RestoreID)
+	if afterConflict.Revision != 2 || afterConflict.BytesRestored != 10 {
+		t.Fatalf("conflicting save modified stored checkpoint: %+v", afterConflict)
+	}
+
+	// Concurrent CAS: exactly one writer from the same base revision wins.
+	base := &RestoreCheckpoint{
+		RestoreID: "restore-cas-race", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", VerifyMode: VerifyModeSampled,
+		CompletedFiles: map[string]string{},
+	}
+	if err := store.SaveCheckpoint(ctx, base); err != nil {
+		t.Fatalf("base SaveCheckpoint: %v", err)
+	}
+	const writers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make(chan error, writers)
+	for i := 0; i < writers; i++ {
+		loaded, err := store.LoadCheckpoint(ctx, base.RestoreID)
+		if err != nil || loaded.Revision != 1 {
+			t.Fatalf("race LoadCheckpoint: cp=%+v err=%v", loaded, err)
+		}
+		loaded.FilesRestored = int64(i + 1)
+		wg.Add(1)
+		go func(c *RestoreCheckpoint) {
+			defer wg.Done()
+			<-start
+			results <- store.SaveCheckpoint(ctx, c)
+		}(loaded)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	successes, conflicts := 0, 0
+	for err := range results {
+		switch {
+		case err == nil:
+			successes++
+		case errors.Is(err, ErrCheckpointConflict):
+			conflicts++
+		default:
+			t.Fatalf("unexpected concurrent save error: %v", err)
+		}
+	}
+	if successes != 1 || conflicts != writers-1 {
+		t.Fatalf("concurrent CAS successes=%d conflicts=%d, want 1 and %d", successes, conflicts, writers-1)
+	}
+	final, _ := store.LoadCheckpoint(ctx, base.RestoreID)
+	if final.Revision != 2 {
+		t.Fatalf("final revision = %d, want 2", final.Revision)
+	}
+
+	if err := store.DeleteCheckpoint(ctx, base.RestoreID); err != nil {
+		t.Fatalf("DeleteCheckpoint: %v", err)
+	}
+	if gone, err := store.LoadCheckpoint(ctx, base.RestoreID); err != nil || gone != nil {
+		t.Fatalf("LoadCheckpoint after delete: cp=%v err=%v", gone, err)
+	}
+}
+
+type checkpointConflictStore struct {
+	*MemoryCheckpointStore
+	mu     sync.Mutex
+	failOn int
+	saves  int
+}
+
+func (s *checkpointConflictStore) SaveCheckpoint(ctx context.Context, cp *RestoreCheckpoint) error {
+	s.mu.Lock()
+	s.saves++
+	shouldFail := s.saves == s.failOn
+	s.mu.Unlock()
+	if shouldFail {
+		return ErrCheckpointConflict
+	}
+	return s.MemoryCheckpointStore.SaveCheckpoint(ctx, cp)
+}
+
+func TestCheckpointedRestoreConflictFailsClosed(t *testing.T) {
+	fs := newCheckpointTestFS()
+	fs.addFile("src-root", "src-1", "one.bin", checkpointTestBytes(512, 41), false)
+	fs.addFile("src-root", "src-2", "two.bin", checkpointTestBytes(700, 42), false)
+	store := &checkpointConflictStore{MemoryCheckpointStore: NewMemoryCheckpointStore(), failOn: 2}
+	engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+		MaxWorkers: 1, SampleChunkBytes: 128, CheckpointEveryN: 1,
+	})
+	_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+		RestoreID: "restore-conflict", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+	})
+	if !errors.Is(err, ErrCheckpointConflict) {
+		t.Fatalf("Restore err=%v, want ErrCheckpointConflict", err)
+	}
+	cp, err := store.MemoryCheckpointStore.LoadCheckpoint(context.Background(), "restore-conflict")
+	if err != nil || cp == nil {
+		t.Fatalf("LoadCheckpoint: cp=%v err=%v", cp, err)
+	}
+	if cp.Revision != 1 || cp.FilesRestored != 1 || cp.CompletedFiles["src-1"] == "" || cp.CompletedFiles["src-2"] != "" {
+		t.Fatalf("checkpoint after conflict = %+v", cp)
+	}
+}
+
+func TestCheckpointedRestoreGateAbort(t *testing.T) {
+	t.Run("abort before second file write", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addFile("src-root", "src-1", "one.bin", checkpointTestBytes(256, 51), false)
+		fs.addFile("src-root", "src-2", "two.bin", checkpointTestBytes(256, 52), false)
+		fs.addFile("src-root", "src-3", "three.bin", checkpointTestBytes(256, 53), false)
+		gateErr := errors.New("fence closed")
+		var mu sync.Mutex
+		calls := 0
+		gate := func() error {
+			mu.Lock()
+			defer mu.Unlock()
+			calls++
+			if calls == 2 {
+				return gateErr
+			}
+			return nil
+		}
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 128, CheckpointEveryN: 1, Gate: gate,
+		})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-gate", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, gateErr) {
+			t.Fatalf("Restore err=%v, want gate error", err)
+		}
+		if fs.copyCount("src-1") != 1 || fs.copyCount("src-2") != 0 || fs.copyCount("src-3") != 0 {
+			t.Fatalf("gate did not stop writes: counts 1=%d 2=%d 3=%d",
+				fs.copyCount("src-1"), fs.copyCount("src-2"), fs.copyCount("src-3"))
+		}
+	})
+
+	t.Run("abort before directory write", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addDir("src-root", "src-dir", "dir", "0755")
+		fs.addFile("src-dir", "src-f", "f.bin", checkpointTestBytes(64, 54), false)
+		gateErr := errors.New("fence closed")
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 2, Gate: func() error { return gateErr },
+		})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-gate-dir", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, gateErr) {
+			t.Fatalf("Restore err=%v, want gate error", err)
+		}
+		if _, exists := fs.destChild("dst-root", "dir"); exists {
+			t.Fatalf("gate failure still created destination directory")
+		}
+		if fs.copyCount("src-f") != 0 {
+			t.Fatalf("gate failure still copied file")
+		}
+	})
+}
+
+func TestCheckpointedRestoreUnsupportedAndMismatchFailClosed(t *testing.T) {
+	t.Run("symlink unsupported", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addFileEntry("src-root", "src-link", "link", "FS_FILE_TYPE_SYMLINK")
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-symlink", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, errRestoreUnsupported) {
+			t.Fatalf("Restore err=%v, want errRestoreUnsupported", err)
+		}
+	})
+
+	t.Run("special file unsupported", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addFileEntry("src-root", "src-fifo", "fifo", "FS_FILE_TYPE_FIFO")
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-fifo", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, errRestoreUnsupported) {
+			t.Fatalf("Restore err=%v, want errRestoreUnsupported", err)
+		}
+	})
+
+	t.Run("POSIX ACL mismatch fails closed", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(1024, 61), false)
+		fs.failAllACL = true
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{MaxWorkers: 1})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-acl", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, errRestoreUnsupported) {
+			t.Fatalf("Restore err=%v, want errRestoreUnsupported", err)
+		}
+	})
+
+	t.Run("metadata mismatch fails closed", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(1024, 62), false)
+		fs.destModeOverride = "0600"
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{MaxWorkers: 1})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-meta", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, errRestoreIncomplete) {
+			t.Fatalf("Restore err=%v, want errRestoreIncomplete", err)
+		}
+	})
+
+	t.Run("capacity limit fails closed", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(2048, 63), false)
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{MaxWorkers: 1})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-cap", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+			CapacityLimit: 1024,
+		})
+		if !errors.Is(err, errRestoreCapacity) {
+			t.Fatalf("Restore err=%v, want errRestoreCapacity", err)
+		}
+		if fs.copyCount("src-f") != 0 {
+			t.Fatalf("capacity failure still copied file")
+		}
+	})
+}
+
+func TestCheckpointedRestoreContextCancellation(t *testing.T) {
+	t.Run("already cancelled", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		fs.addFile("src-root", "src-1", "one.bin", checkpointTestBytes(64, 71), false)
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{MaxWorkers: 2})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := engine.Restore(ctx, CheckpointedRestoreRequest{
+			RestoreID: "restore-cancel-pre", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Restore err=%v, want context.Canceled", err)
+		}
+		if fs.copyCount("src-1") != 0 {
+			t.Fatalf("cancelled restore still copied file")
+		}
+	})
+
+	t.Run("cancellation unblocks workers without goroutine leaks", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		for i := 0; i < 4; i++ {
+			id := fmt.Sprintf("src-%d", i+1)
+			name := fmt.Sprintf("f%d.bin", i+1)
+			fs.addFile("src-root", id, name, checkpointTestBytes(256, 80+i), false)
+			fs.setBlockCopy(id, nil)
+		}
+		started := fs.startCopyNotifications(8)
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 4, SampleChunkBytes: 128,
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		baseline := runtime.NumGoroutine()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := engine.Restore(ctx, CheckpointedRestoreRequest{
+				RestoreID: "restore-cancel", SnapshotID: "snap-1",
+				SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+			})
+			errCh <- err
+		}()
+
+		for i := 0; i < 4; i++ {
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				cancel()
+				t.Fatalf("only %d workers started before timeout", i)
+			}
+		}
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Restore err=%v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Restore did not return after context cancellation")
+		}
+		if active := fs.activeCount(); active != 0 {
+			t.Fatalf("%d copy goroutines still active after Restore returned", active)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			now := runtime.NumGoroutine()
+			if now <= baseline+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("goroutine leak after cancellation: baseline=%d now=%d", baseline, now)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+}
