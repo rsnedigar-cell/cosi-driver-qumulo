@@ -387,10 +387,14 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 	}
 	h, err := decodeSnapshotHandle(req.GetSnapshotId(), d.cfg)
 	if err != nil {
-		// DeleteSnapshot is idempotent for unknown snapshots. A malformed,
-		// foreign, or no-longer-verifiable opaque ID cannot name a snapshot we
-		// own and is therefore treated as already deleted without contacting
-		// Core or weakening authentication on any read/mutation path.
+		// DeleteSnapshot is idempotent for an unknown, foreign opaque ID.
+		// Recognized qs1/qs2 handles remain fail-closed on corruption or a bad
+		// signature; silently accepting those would conceal tampering. Unknown
+		// IDs cannot name a snapshot owned by this driver and require no Core
+		// mutation.
+		if strings.HasPrefix(req.GetSnapshotId(), snapshotHandlePrefix) || strings.HasPrefix(req.GetSnapshotId(), snapshotHandleV2Prefix) {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 		return &csi.DeleteSnapshotResponse{}, nil
 	}
 	backend, err := d.connector.Connect(ctx, h.Endpoint, h.RESTPort, req.GetSecrets())

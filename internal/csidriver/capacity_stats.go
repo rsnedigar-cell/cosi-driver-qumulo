@@ -179,14 +179,20 @@ func runBoundedProbe[T any](executor *ProbeExecutor, ctx context.Context, timeou
 	}
 	ch := make(chan outcome, 1)
 	go func() {
-		defer executor.release(key)
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				ch <- outcome{err: fmt.Errorf("probe panic: %v", recovered)}
-			}
+		var result outcome
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					result = outcome{err: fmt.Errorf("probe panic: %v", recovered)}
+				}
+			}()
+			result.value, result.err = fn(pctx)
 		}()
-		v, err := fn(pctx)
-		ch <- outcome{value: v, err: err}
+		// Publish the result only after releasing the per-mount key. A caller
+		// that receives a completed probe must be able to start its next probe
+		// immediately without racing this goroutine's deferred bookkeeping.
+		executor.release(key)
+		ch <- result
 	}()
 	select {
 	case res := <-ch:
