@@ -5,6 +5,9 @@ package dataset
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -22,15 +25,20 @@ import (
 // Sentinel errors returned by the binder. Callers should compare with
 // errors.Is.
 var (
-	ErrInvalidSpec        = errors.New("dataset: invalid binding spec")
-	ErrBindingConflict    = errors.New("dataset: binding conflict")
-	ErrBindingNotFound    = errors.New("dataset: binding not found")
-	ErrBindingInProgress  = errors.New("dataset: binding is not active")
-	ErrRootMismatch       = errors.New("dataset: protocol root mismatch")
-	ErrProtocolNotBound   = errors.New("dataset: protocol not bound")
-	ErrRevisionConflict   = errors.New("dataset: revision conflict")
-	ErrNotFound           = errors.New("dataset: resource not found")
-	ErrBackendUnavailable = errors.New("dataset: backend unavailable")
+	ErrInvalidSpec         = errors.New("dataset: invalid binding spec")
+	ErrBindingConflict     = errors.New("dataset: binding conflict")
+	ErrBindingNotFound     = errors.New("dataset: binding not found")
+	ErrBindingInProgress   = errors.New("dataset: binding is not active")
+	ErrRootMismatch        = errors.New("dataset: protocol root mismatch")
+	ErrProtocolNotBound    = errors.New("dataset: protocol not bound")
+	ErrRevisionConflict    = errors.New("dataset: revision conflict")
+	ErrNotFound            = errors.New("dataset: resource not found")
+	ErrBackendUnavailable  = errors.New("dataset: backend unavailable")
+	ErrOwnershipUnverified = errors.New("dataset: ownership not verified")
+	ErrDeleteNotAuthorized = errors.New("dataset: adopted data deletion not authorized")
+	// ErrAmbiguousStore marks a store update whose outcome could not be
+	// resolved by reading the durable record back.
+	ErrAmbiguousStore = errors.New("dataset: ambiguous store result")
 )
 
 const (
@@ -39,6 +47,14 @@ const (
 	ProtocolS3  = "s3"
 	ProtocolNFS = "nfs"
 	ProtocolSMB = "smb"
+
+	cleanupTimeout = 30 * time.Second
+
+	stepPending    = "pending"
+	stepDone       = "done"
+	stepFailed     = "failed"
+	stepRollback   = "rollback_pending"
+	stepRolledBack = "rolled_back"
 )
 
 // BindingState is the lifecycle state of a dataset binding record.
@@ -51,13 +67,18 @@ const (
 )
 
 // DirectoryState is the live directory metadata returned by the backend.
+// OwnershipToken is the immutable, per-tenant/dataset ownership marker;
+// OwnershipGeneration identifies the binding incarnation that stamped the
+// entry. Both are verified before adoption, replay, and deletion.
 type DirectoryState struct {
-	Path   string
-	FileID string
-	Mode   string
-	UID    uint32
-	GID    uint32
-	AuthID string
+	Path                string
+	FileID              string
+	Mode                string
+	UID                 uint32
+	GID                 uint32
+	AuthID              string
+	OwnershipToken      string
+	OwnershipGeneration string
 }
 
 // Common aliases keep the public API readable for callers that prefer the
@@ -92,24 +113,38 @@ type SnapshotPolicyState struct {
 
 // BucketState is a live S3 bucket binding.
 type BucketState struct {
-	BucketName string
-	FSPath     string
-	AccessMode string
-	Identity   policy.TenantIdentity
+	BucketName          string
+	FSPath              string
+	AccessMode          string
+	Identity            policy.TenantIdentity
+	ResourceID          string
+	RootFileID          string
+	OwnershipToken      string
+	OwnershipGeneration string
 }
 
 // NFSExportState is a live NFS export binding.
 type NFSExportState struct {
-	ExportPath string
-	FSPath     string
-	Identity   policy.TenantIdentity
+	ExportPath          string
+	FSPath              string
+	Identity            policy.TenantIdentity
+	AccessMode          string
+	ResourceID          string
+	RootFileID          string
+	OwnershipToken      string
+	OwnershipGeneration string
 }
 
 // SMBShareState is a live SMB share binding.
 type SMBShareState struct {
-	ShareName string
-	FSPath    string
-	Identity  policy.TenantIdentity
+	ShareName           string
+	FSPath              string
+	Identity            policy.TenantIdentity
+	AccessMode          string
+	ResourceID          string
+	RootFileID          string
+	OwnershipToken      string
+	OwnershipGeneration string
 }
 
 // DatasetBackend is the Qumulo capability surface required by the dual
@@ -117,6 +152,12 @@ type SMBShareState struct {
 // or reconciles a resource, Delete* treats an absent resource as success (or
 // returns ErrNotFound, which the binder tolerates during cleanup), and Get*
 // returns (nil, ErrNotFound) for an absent resource.
+//
+// Implementations that can atomically stamp/remove ownership metadata and
+// perform conditional deletes should additionally implement OwnershipBackend
+// and ConditionalDeleteBackend. The binder requires strict ownership evidence
+// from such backends and falls back to verifying immutable root/identity
+// fields on older implementations.
 type DatasetBackend interface {
 	EnsureDirectory(ctx context.Context, path, mode string, uid, gid uint32, authID string) (fileID string, err error)
 	GetDirectory(ctx context.Context, path string) (*DirectoryState, error)
@@ -145,10 +186,125 @@ type DatasetBackend interface {
 	DeleteDirectory(ctx context.Context, fileID string) error
 }
 
+// OwnershipBackend is an optional backend capability for stamping and
+// enforcing immutable dataset ownership metadata.
+type OwnershipBackend interface {
+	StampOwnership(ctx context.Context, kind, target, marker, generation string) error
+}
+
+// ConditionalDeleteBackend is an optional backend capability for deleting
+// resources only when their immutable IDs, root, ownership marker, and binding
+// generation all match.
+type ConditionalDeleteBackend interface {
+	DeleteDirectoryConditional(ctx context.Context, fileID, marker, generation string) error
+	DeleteBucketConditional(ctx context.Context, bucketName, marker, generation, resourceID, rootFileID string) error
+	DetachBucketConditional(ctx context.Context, bucketName, marker, generation, resourceID, rootFileID string) error
+	DeleteNFSExportConditional(ctx context.Context, exportPath, marker, generation, resourceID, rootFileID string) error
+	DeleteSMBShareConditional(ctx context.Context, shareName, marker, generation, resourceID, rootFileID string) error
+}
+
 // IsNotFound reports whether err is a resource-not-found error from a
 // backend or store.
 func IsNotFound(err error) bool {
 	return errors.Is(err, ErrNotFound) || errors.Is(err, os.ErrNotExist)
+}
+
+// JournalEntry records one durable provisioning intent before a backend
+// mutation is attempted.
+type JournalEntry struct {
+	Step           string `json:"step"`
+	Action         string `json:"action"`
+	Target         string `json:"target,omitempty"`
+	Status         string `json:"status"`
+	ResourceID     string `json:"resource_id,omitempty"`
+	OwnershipToken string `json:"ownership_token,omitempty"`
+}
+
+// ProvisionState is the durable rollback journal for a Creating binding.
+type ProvisionState struct {
+	FileID string `json:"file_id,omitempty"`
+
+	DirExisted bool            `json:"dir_existed,omitempty"`
+	DirCreated bool            `json:"dir_created,omitempty"`
+	DirChanged bool            `json:"dir_changed,omitempty"`
+	DirPrior   *DirectoryState `json:"dir_prior,omitempty"`
+
+	QuotaExisted bool        `json:"quota_existed,omitempty"`
+	QuotaCreated bool        `json:"quota_created,omitempty"`
+	QuotaChanged bool        `json:"quota_changed,omitempty"`
+	QuotaPrior   *QuotaState `json:"quota_prior,omitempty"`
+
+	PolicyExisted bool                 `json:"policy_existed,omitempty"`
+	PolicyCreated bool                 `json:"policy_created,omitempty"`
+	PolicyChanged bool                 `json:"policy_changed,omitempty"`
+	PolicyPrior   *SnapshotPolicyState `json:"policy_prior,omitempty"`
+
+	BucketExisted bool         `json:"bucket_existed,omitempty"`
+	BucketCreated bool         `json:"bucket_created,omitempty"`
+	BucketChanged bool         `json:"bucket_changed,omitempty"`
+	BucketPrior   *BucketState `json:"bucket_prior,omitempty"`
+
+	NFSExisted bool            `json:"nfs_existed,omitempty"`
+	NFSCreated bool            `json:"nfs_created,omitempty"`
+	NFSChanged bool            `json:"nfs_changed,omitempty"`
+	NFSPrior   *NFSExportState `json:"nfs_prior,omitempty"`
+
+	SMBExisted bool           `json:"smb_existed,omitempty"`
+	SMBCreated bool           `json:"smb_created,omitempty"`
+	SMBChanged bool           `json:"smb_changed,omitempty"`
+	SMBPrior   *SMBShareState `json:"smb_prior,omitempty"`
+
+	LastBucket string `json:"last_bucket,omitempty"`
+	LastNFS    string `json:"last_nfs,omitempty"`
+	LastSMB    string `json:"last_smb,omitempty"`
+	LastPolicy string `json:"last_policy,omitempty"`
+}
+
+func cloneDirState(d *DirectoryState) *DirectoryState {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	return &cp
+}
+
+func cloneQuotaState(q *QuotaState) *QuotaState {
+	if q == nil {
+		return nil
+	}
+	cp := *q
+	return &cp
+}
+
+func clonePolicyState(p *SnapshotPolicyState) *SnapshotPolicyState {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
+
+func (p *ProvisionState) Clone() *ProvisionState {
+	if p == nil {
+		return nil
+	}
+	out := *p
+	out.DirPrior = cloneDirState(p.DirPrior)
+	out.QuotaPrior = cloneQuotaState(p.QuotaPrior)
+	out.PolicyPrior = clonePolicyState(p.PolicyPrior)
+	if p.BucketPrior != nil {
+		cp := *p.BucketPrior
+		out.BucketPrior = &cp
+	}
+	if p.NFSPrior != nil {
+		cp := *p.NFSPrior
+		out.NFSPrior = &cp
+	}
+	if p.SMBPrior != nil {
+		cp := *p.SMBPrior
+		out.SMBPrior = &cp
+	}
+	return &out
 }
 
 // BindingRecord is the durable, CAS-protected binding of a dataset ID to its
@@ -156,15 +312,27 @@ func IsNotFound(err error) bool {
 // protocol so protocol-scoped unbind can never tear down shared resources
 // while another protocol still uses the directory.
 type BindingRecord struct {
-	DatasetID       string                    `json:"dataset_id"`
-	Generation      uint64                    `json:"generation"`
-	Revision        uint64                    `json:"revision"`
-	ActiveProtocols map[string]int            `json:"active_protocols"`
-	FileID          string                    `json:"file_id"`
-	Spec            policy.DatasetBindingSpec `json:"spec"`
-	CreatedAt       time.Time                 `json:"created_at"`
-	UpdatedAt       time.Time                 `json:"updated_at"`
-	State           BindingState              `json:"state"`
+	DatasetID           string                    `json:"dataset_id"`
+	Generation          uint64                    `json:"generation"`
+	Revision            uint64                    `json:"revision"`
+	ActiveProtocols     map[string]int            `json:"active_protocols"`
+	FileID              string                    `json:"file_id"`
+	Spec                policy.DatasetBindingSpec `json:"spec"`
+	CreatedAt           time.Time                 `json:"created_at"`
+	UpdatedAt           time.Time                 `json:"updated_at"`
+	State               BindingState              `json:"state"`
+	OwnershipMarker     string                    `json:"ownership_marker,omitempty"`
+	OwnershipGeneration string                    `json:"ownership_generation,omitempty"`
+	ResourceIDs         map[string]string         `json:"resource_ids,omitempty"`
+	Adopted             bool                      `json:"adopted,omitempty"`
+	DeleteDataIntent    bool                      `json:"delete_data_intent,omitempty"`
+	DeleteAuthorized    bool                      `json:"delete_authorized,omitempty"`
+	DeleteProtocols     []string                  `json:"delete_protocols,omitempty"`
+	DeleteProgress      []string                  `json:"delete_progress,omitempty"`
+	DeleteSharedSteps   []string                  `json:"delete_shared_steps,omitempty"`
+	Journal             []JournalEntry            `json:"journal,omitempty"`
+	Provision           *ProvisionState           `json:"provision,omitempty"`
+	RollbackPending     bool                      `json:"rollback_pending,omitempty"`
 }
 
 // Clone returns a deep copy of the binding record.
@@ -178,6 +346,17 @@ func (r *BindingRecord) Clone() *BindingRecord {
 		out.ActiveProtocols[k] = v
 	}
 	out.Spec.Protocols = append([]string(nil), r.Spec.Protocols...)
+	if r.ResourceIDs != nil {
+		out.ResourceIDs = make(map[string]string, len(r.ResourceIDs))
+		for k, v := range r.ResourceIDs {
+			out.ResourceIDs[k] = v
+		}
+	}
+	out.DeleteProtocols = append([]string(nil), r.DeleteProtocols...)
+	out.DeleteProgress = append([]string(nil), r.DeleteProgress...)
+	out.DeleteSharedSteps = append([]string(nil), r.DeleteSharedSteps...)
+	out.Journal = append([]JournalEntry(nil), r.Journal...)
+	out.Provision = r.Provision.Clone()
 	return &out
 }
 
@@ -192,6 +371,14 @@ type BindingStore interface {
 	List(ctx context.Context) ([]*BindingRecord, error)
 }
 
+// ReservationStore is an optional atomic-reservation extension implemented by
+// stores that can check root/name collisions and create the record under one
+// lock. The binder needs this to make canonical-root reservation atomic across
+// concurrent dataset IDs.
+type ReservationStore interface {
+	Reserve(ctx context.Context, record *BindingRecord) error
+}
+
 // MemoryBindingStore is a concurrency-safe, process-local CAS BindingStore
 // for unit tests and controller wiring.
 type MemoryBindingStore struct {
@@ -204,10 +391,15 @@ func NewMemoryBindingStore() *MemoryBindingStore {
 	return &MemoryBindingStore{records: make(map[string]*BindingRecord)}
 }
 
-func checkCtx(ctx context.Context) error {
+func normalizeCtx(ctx context.Context) context.Context {
 	if ctx == nil {
-		return nil
+		return context.Background()
 	}
+	return ctx
+}
+
+func checkCtx(ctx context.Context) error {
+	ctx = normalizeCtx(ctx)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -230,22 +422,7 @@ func (s *MemoryBindingStore) Get(ctx context.Context, datasetID string) (*Bindin
 	return rec.Clone(), nil
 }
 
-// Create inserts a new record. Existing records are never overwritten.
-func (s *MemoryBindingStore) Create(ctx context.Context, record *BindingRecord) error {
-	if err := checkCtx(ctx); err != nil {
-		return err
-	}
-	if record == nil || record.DatasetID == "" {
-		return fmt.Errorf("%w: missing dataset id", ErrInvalidSpec)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.records == nil {
-		s.records = make(map[string]*BindingRecord)
-	}
-	if _, ok := s.records[record.DatasetID]; ok {
-		return fmt.Errorf("%w: dataset %s already exists", ErrRevisionConflict, record.DatasetID)
-	}
+func normalizeRecordForCreate(record *BindingRecord) *BindingRecord {
 	cp := record.Clone()
 	if cp.Revision == 0 {
 		cp.Revision = 1
@@ -262,6 +439,57 @@ func (s *MemoryBindingStore) Create(ctx context.Context, record *BindingRecord) 
 	if cp.UpdatedAt.IsZero() {
 		cp.UpdatedAt = cp.CreatedAt
 	}
+	return cp
+}
+
+func (s *MemoryBindingStore) insertLocked(record *BindingRecord) error {
+	if record == nil || record.DatasetID == "" {
+		return fmt.Errorf("%w: missing dataset id", ErrInvalidSpec)
+	}
+	if s.records == nil {
+		s.records = make(map[string]*BindingRecord)
+	}
+	if _, ok := s.records[record.DatasetID]; ok {
+		return fmt.Errorf("%w: dataset %s already exists", ErrRevisionConflict, record.DatasetID)
+	}
+	cp := normalizeRecordForCreate(record)
+	s.records[record.DatasetID] = cp
+	return nil
+}
+
+// Create inserts a new record. Existing records are never overwritten.
+func (s *MemoryBindingStore) Create(ctx context.Context, record *BindingRecord) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.insertLocked(record)
+}
+
+// Reserve atomically rejects root ancestor/descendant overlaps and protocol
+// resource-name collisions with every reserved record, then inserts record.
+func (s *MemoryBindingStore) Reserve(ctx context.Context, record *BindingRecord) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if record == nil || record.DatasetID == "" {
+		return fmt.Errorf("%w: missing dataset id", ErrInvalidSpec)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.records == nil {
+		s.records = make(map[string]*BindingRecord)
+	}
+	if _, ok := s.records[record.DatasetID]; ok {
+		return fmt.Errorf("%w: %w: dataset %s already exists", ErrBindingConflict, ErrRevisionConflict, record.DatasetID)
+	}
+	for _, other := range s.records {
+		if specConflicts(other.Spec, record.Spec) {
+			return fmt.Errorf("%w: dataset %s root/protocol resources conflict with dataset %s", ErrBindingConflict, record.DatasetID, other.DatasetID)
+		}
+	}
+	cp := normalizeRecordForCreate(record)
 	s.records[record.DatasetID] = cp
 	return nil
 }
@@ -335,7 +563,8 @@ func (s *MemoryBindingStore) List(ctx context.Context) ([]*BindingRecord, error)
 // BinderOptions controls path safety, legacy-mode compatibility, and time.
 type BinderOptions struct {
 	// AllowedBasePaths, when non-empty, restricts every FSPath to lie at or
-	// under one of these absolute canonical paths.
+	// under one of these absolute canonical paths. The dataset root is derived
+	// as <base>/<tenant namespace>/<dataset ID>.
 	AllowedBasePaths []string
 	// AllowLegacyWorldWritable permits modes with the other-write bit set.
 	// It defaults to false; world-writable datasets are rejected.
@@ -502,6 +731,21 @@ func validateDatasetID(id string) error {
 	return nil
 }
 
+func validateTenantNamespace(ns string) error {
+	if ns == "" || ns == "." || ns == ".." || len(ns) > 253 {
+		return fmt.Errorf("%w: invalid tenant namespace %q", ErrInvalidSpec, ns)
+	}
+	if strings.ContainsAny(ns, "/\\\x00") {
+		return fmt.Errorf("%w: invalid tenant namespace %q", ErrInvalidSpec, ns)
+	}
+	for _, r := range ns {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("%w: invalid tenant namespace %q", ErrInvalidSpec, ns)
+		}
+	}
+	return nil
+}
+
 func validateObjectName(kind, name string) error {
 	if name == "" {
 		return fmt.Errorf("%w: %s is empty", ErrInvalidSpec, kind)
@@ -540,6 +784,44 @@ func underAllowedBase(fsPath string, bases []string) error {
 		}
 	}
 	return fmt.Errorf("%w: path %q is outside allowed base paths", ErrInvalidSpec, fsPath)
+}
+
+// deriveDatasetRoot derives the only canonical root for the authenticated
+// tenant namespace and dataset ID under one of the configured base paths.
+func deriveDatasetRoot(spec policy.DatasetBindingSpec, opts BinderOptions) (string, error) {
+	if err := validateTenantNamespace(spec.Identity.Namespace); err != nil {
+		return "", err
+	}
+	if len(opts.AllowedBasePaths) == 0 {
+		return path.Join("/", spec.Identity.Namespace, spec.DatasetID), nil
+	}
+	var firstErr error
+	matchedBase := false
+	for _, raw := range opts.AllowedBasePaths {
+		base, err := canonicalPath(raw)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid allowed base path %q: %v", ErrInvalidSpec, raw, err)
+		}
+		candidate := path.Join(base, spec.Identity.Namespace, spec.DatasetID)
+		if candidate == spec.FSPath {
+			matchedBase = true
+			return candidate, nil
+		}
+		if spec.FSPath == base || strings.HasPrefix(spec.FSPath, base+"/") {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%w: %w: dataset root %q must be derived as %q for tenant %q dataset %q",
+					ErrInvalidSpec, ErrBindingConflict, spec.FSPath, candidate, spec.Identity.Namespace, spec.DatasetID)
+			}
+		}
+	}
+	if firstErr != nil {
+		return "", firstErr
+	}
+	if matchedBase {
+		return spec.FSPath, nil
+	}
+	candidate := path.Join("/", spec.Identity.Namespace, spec.DatasetID)
+	return "", fmt.Errorf("%w: %w: dataset root %q must be derived as %q", ErrInvalidSpec, ErrBindingConflict, spec.FSPath, candidate)
 }
 
 // ValidateBindingSpec canonicalizes and validates a binding spec using opts.
@@ -589,9 +871,23 @@ func ValidateBindingSpec(spec policy.DatasetBindingSpec, opts BinderOptions) (po
 	}
 	norm.AccessMode = accessMode
 
+	// Derive and verify the canonical root from the authenticated tenant and
+	// dataset before accepting any resource names.
+	derived, err := deriveDatasetRoot(norm, opts)
+	if err != nil {
+		return norm, err
+	}
+	norm.FSPath = derived
+
 	has := make(map[string]bool, len(protocols))
 	for _, p := range protocols {
 		has[p] = true
+	}
+	// The backend has no per-file-protocol access-mode parameter, so file
+	// protocols are only accepted in read-write mode. Reject configurations
+	// where an S3-only ro/full mode would silently leave NFS/SMB writable.
+	if (has[ProtocolNFS] || has[ProtocolSMB]) && accessMode != policy.ModeRW {
+		return norm, fmt.Errorf("%w: access mode %q cannot be enforced for nfs/smb protocols; use rw", ErrInvalidSpec, accessMode)
 	}
 	if has[ProtocolS3] {
 		if err := validateObjectName("bucket name", spec.BucketName); err != nil {
@@ -641,6 +937,37 @@ func pathsEqual(a, b string) bool {
 		return ca == cb
 	}
 	return a == b
+}
+
+func pathsOverlap(a, b string) bool {
+	ca, ea := canonicalPath(a)
+	cb, eb := canonicalPath(b)
+	if ea != nil || eb != nil {
+		return a == b || a == "" || b == ""
+	}
+	if ca == cb {
+		return true
+	}
+	return strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
+}
+
+func specConflicts(a, b policy.DatasetBindingSpec) bool {
+	if a.DatasetID != "" && a.DatasetID == b.DatasetID {
+		return true
+	}
+	if pathsOverlap(a.FSPath, b.FSPath) {
+		return true
+	}
+	if a.BucketName != "" && a.BucketName == b.BucketName {
+		return true
+	}
+	if a.NFSExportPath != "" && a.NFSExportPath == b.NFSExportPath {
+		return true
+	}
+	if a.SMBShareName != "" && a.SMBShareName == b.SMBShareName {
+		return true
+	}
+	return false
 }
 
 func identityMatches(dir *DirectoryState, id policy.TenantIdentity, wantMode string) bool {
@@ -700,6 +1027,11 @@ func (b *Binder) checkBackend() error {
 		return ErrBackendUnavailable
 	}
 	return nil
+}
+
+func (b *Binder) strictOwnership() bool {
+	_, ok := b.backend.(OwnershipBackend)
+	return ok
 }
 
 func (b *Binder) getDirectory(ctx context.Context, fsPath string) (*DirectoryState, error) {
@@ -771,9 +1103,323 @@ func (b *Binder) getSMBShare(ctx context.Context, name string) (*SMBShareState, 
 	return s, nil
 }
 
+func ownershipMarkerFor(namespace, datasetID string) string {
+	sum := sha256.Sum256([]byte("qumulo-dataset-ownership-v1\x00" + namespace + "\x00" + datasetID))
+	return "dsm-" + hex.EncodeToString(sum[:16])
+}
+
+func newOwnershipGeneration() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("dataset: generate ownership generation: %w", err)
+	}
+	return "dsg-" + hex.EncodeToString(buf[:]), nil
+}
+
+func (b *Binder) stampOwnership(ctx context.Context, kind, target, marker, generation string) error {
+	ob, ok := b.backend.(OwnershipBackend)
+	if !ok {
+		return nil
+	}
+	return ob.StampOwnership(ctx, kind, target, marker, generation)
+}
+
+// casRecord applies mutate to a copy of rec, writes it with CAS, and resolves
+// ambiguous CAS responses by reading the durable record back. A nil return
+// means the transition is durably committed and rec has been updated.
+func (b *Binder) casRecord(ctx context.Context, rec *BindingRecord, mutate func(*BindingRecord)) error {
+	next := rec.Clone()
+	mutate(next)
+	next.Revision = rec.Revision + 1
+	if next.UpdatedAt.Before(rec.UpdatedAt) || next.UpdatedAt.Equal(time.Time{}) {
+		next.UpdatedAt = b.now()
+	}
+	if next.UpdatedAt.Equal(rec.UpdatedAt) {
+		next.UpdatedAt = b.now()
+	}
+	err := b.store.CompareAndSwap(ctx, next.DatasetID, rec.Revision, next)
+	if err == nil {
+		*rec = *next
+		return nil
+	}
+	got, getErr := b.store.Get(ctx, rec.DatasetID)
+	if getErr != nil {
+		return errors.Join(err, ErrAmbiguousStore, getErr)
+	}
+	if got.Revision == next.Revision && got.State == next.State &&
+		got.OwnershipGeneration == next.OwnershipGeneration &&
+		got.DeleteDataIntent == next.DeleteDataIntent &&
+		got.RollbackPending == next.RollbackPending &&
+		len(got.Journal) == len(next.Journal) &&
+		len(got.DeleteProgress) == len(next.DeleteProgress) &&
+		len(got.DeleteSharedSteps) == len(next.DeleteSharedSteps) {
+		*rec = *got
+		return nil
+	}
+	return err
+}
+
+func (b *Binder) deleteRecordCommitted(ctx context.Context, datasetID string, expectedRevision uint64) error {
+	err := b.store.Delete(ctx, datasetID, expectedRevision)
+	if err == nil || errors.Is(err, ErrBindingNotFound) {
+		return nil
+	}
+	got, getErr := b.store.Get(ctx, datasetID)
+	if errors.Is(getErr, ErrBindingNotFound) {
+		return nil
+	}
+	if getErr != nil {
+		return errors.Join(err, ErrAmbiguousStore, getErr)
+	}
+	if got.Revision != expectedRevision {
+		return fmt.Errorf("%w: record %s advanced to revision %d during delete: %v", ErrRevisionConflict, datasetID, got.Revision, err)
+	}
+	return err
+}
+
+var fallbackReserveMu sync.Mutex
+
+func (b *Binder) reserveRecord(ctx context.Context, rec *BindingRecord) error {
+	if rs, ok := b.store.(ReservationStore); ok {
+		err := rs.Reserve(ctx, rec)
+		if err == nil {
+			return nil
+		}
+		got, getErr := b.store.Get(ctx, rec.DatasetID)
+		if getErr == nil && got.OwnershipGeneration == rec.OwnershipGeneration && got.Revision == rec.Revision {
+			return nil
+		}
+		return err
+	}
+	fallbackReserveMu.Lock()
+	defer fallbackReserveMu.Unlock()
+	all, err := b.store.List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, other := range all {
+		if specConflicts(other.Spec, rec.Spec) {
+			return fmt.Errorf("%w: dataset %s root/protocol resources conflict with dataset %s", ErrBindingConflict, rec.DatasetID, other.DatasetID)
+		}
+	}
+	err = b.store.Create(ctx, rec)
+	if err == nil {
+		return nil
+	}
+	got, getErr := b.store.Get(ctx, rec.DatasetID)
+	if getErr == nil && got.OwnershipGeneration == rec.OwnershipGeneration && got.Revision == rec.Revision {
+		return nil
+	}
+	return err
+}
+
+func appendJournal(rec *BindingRecord, entry JournalEntry) {
+	rec.Journal = append(rec.Journal, entry)
+}
+
+func setJournalStatus(rec *BindingRecord, step, status string) {
+	for i := len(rec.Journal) - 1; i >= 0; i-- {
+		if rec.Journal[i].Step == step {
+			rec.Journal[i].Status = status
+			return
+		}
+	}
+}
+
+func hasStep(list []string, step string) bool {
+	for _, s := range list {
+		if s == step {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUnique(list []string, item string) []string {
+	if hasStep(list, item) {
+		return list
+	}
+	return append(list, item)
+}
+
+func accessModeOK(proto, liveAccess, want string, strict bool) bool {
+	if proto == ProtocolS3 {
+		if liveAccess == "" {
+			return !strict
+		}
+		return liveAccess == want
+	}
+	// File protocols only accept rw, enforced at validation. Older backends
+	// may omit the field, which represents the default rw policy.
+	if want != policy.ModeRW {
+		return false
+	}
+	if liveAccess == "" {
+		return true
+	}
+	return liveAccess == policy.ModeRW
+}
+
+func (b *Binder) verifyDirectoryLive(ctx context.Context, rec *BindingRecord, dir *DirectoryState) error {
+	if dir == nil {
+		return fmt.Errorf("%w: %w: directory %q is missing", ErrRootMismatch, ErrOwnershipUnverified, rec.Spec.FSPath)
+	}
+	if dir.FileID == "" || rec.FileID == "" || dir.FileID != rec.FileID {
+		return fmt.Errorf("%w: %w: directory %q root file id mismatch (live=%q recorded=%q)", ErrRootMismatch, ErrOwnershipUnverified, rec.Spec.FSPath, dir.FileID, rec.FileID)
+	}
+	if !identityMatches(dir, rec.Spec.Identity, rec.Spec.Identity.DefaultMode) {
+		return fmt.Errorf("%w: %w: directory identity drift on %q", ErrRootMismatch, ErrOwnershipUnverified, rec.Spec.FSPath)
+	}
+	strict := b.strictOwnership()
+	if strict || dir.OwnershipToken != "" {
+		if dir.OwnershipToken == "" || rec.OwnershipMarker == "" || dir.OwnershipToken != rec.OwnershipMarker {
+			return fmt.Errorf("%w: %w: directory ownership marker mismatch on %q", ErrRootMismatch, ErrOwnershipUnverified, rec.Spec.FSPath)
+		}
+	}
+	if strict || dir.OwnershipGeneration != "" {
+		if dir.OwnershipGeneration == "" || rec.OwnershipGeneration == "" || dir.OwnershipGeneration != rec.OwnershipGeneration {
+			return fmt.Errorf("%w: %w: directory ownership generation mismatch on %q", ErrRootMismatch, ErrOwnershipUnverified, rec.Spec.FSPath)
+		}
+	}
+	return nil
+}
+
+func (b *Binder) verifyProtocolLive(ctx context.Context, rec *BindingRecord, proto string, live interface{}) error {
+	strict := b.strictOwnership()
+	var (
+		fsPath, access, resourceID, rootID, marker, generation string
+		identity                                               policy.TenantIdentity
+	)
+	switch proto {
+	case ProtocolS3:
+		st := live.(*BucketState)
+		if st == nil {
+			return fmt.Errorf("%w: bucket %q is missing", ErrRootMismatch, rec.Spec.BucketName)
+		}
+		fsPath, access, identity = st.FSPath, st.AccessMode, st.Identity
+		resourceID, rootID, marker, generation = st.ResourceID, st.RootFileID, st.OwnershipToken, st.OwnershipGeneration
+	case ProtocolNFS:
+		st := live.(*NFSExportState)
+		if st == nil {
+			return fmt.Errorf("%w: nfs export %q is missing", ErrRootMismatch, rec.Spec.NFSExportPath)
+		}
+		fsPath, access, identity = st.FSPath, st.AccessMode, st.Identity
+		resourceID, rootID, marker, generation = st.ResourceID, st.RootFileID, st.OwnershipToken, st.OwnershipGeneration
+	case ProtocolSMB:
+		st := live.(*SMBShareState)
+		if st == nil {
+			return fmt.Errorf("%w: smb share %q is missing", ErrRootMismatch, rec.Spec.SMBShareName)
+		}
+		fsPath, access, identity = st.FSPath, st.AccessMode, st.Identity
+		resourceID, rootID, marker, generation = st.ResourceID, st.RootFileID, st.OwnershipToken, st.OwnershipGeneration
+	}
+	if fsPath == "" || !pathsEqual(fsPath, rec.Spec.FSPath) {
+		return fmt.Errorf("%w: %s root %q does not match %q", ErrRootMismatch, proto, fsPath, rec.Spec.FSPath)
+	}
+	if identity != rec.Spec.Identity {
+		return fmt.Errorf("%w: %w: %s identity drift", ErrRootMismatch, ErrOwnershipUnverified, proto)
+	}
+	if !accessModeOK(proto, access, rec.Spec.AccessMode, strict) {
+		return fmt.Errorf("%w: %w: %s permissions %q do not match %q", ErrRootMismatch, ErrOwnershipUnverified, proto, access, rec.Spec.AccessMode)
+	}
+	if strict {
+		if rootID == "" || rootID != rec.FileID {
+			return fmt.Errorf("%w: %w: %s root file id %q does not match %q", ErrRootMismatch, ErrOwnershipUnverified, proto, rootID, rec.FileID)
+		}
+		if resourceID == "" {
+			return fmt.Errorf("%w: %w: %s has no immutable resource id", ErrRootMismatch, ErrOwnershipUnverified, proto)
+		}
+		if marker == "" || marker != rec.OwnershipMarker {
+			return fmt.Errorf("%w: %w: %s ownership marker mismatch", ErrRootMismatch, ErrOwnershipUnverified, proto)
+		}
+		if generation == "" || generation != rec.OwnershipGeneration {
+			return fmt.Errorf("%w: %w: %s ownership generation mismatch", ErrRootMismatch, ErrOwnershipUnverified, proto)
+		}
+	} else {
+		if rootID != "" && rec.FileID != "" && rootID != rec.FileID {
+			return fmt.Errorf("%w: %w: %s root file id %q does not match %q", ErrRootMismatch, ErrOwnershipUnverified, proto, rootID, rec.FileID)
+		}
+		if marker != "" && (rec.OwnershipMarker == "" || marker != rec.OwnershipMarker) {
+			return fmt.Errorf("%w: %w: %s ownership marker mismatch", ErrRootMismatch, ErrOwnershipUnverified, proto)
+		}
+		if generation != "" && (rec.OwnershipGeneration == "" || generation != rec.OwnershipGeneration) {
+			return fmt.Errorf("%w: %w: %s ownership generation mismatch", ErrRootMismatch, ErrOwnershipUnverified, proto)
+		}
+	}
+	if saved := rec.ResourceIDs[proto]; saved != "" {
+		if resourceID == "" || resourceID != saved {
+			return fmt.Errorf("%w: %w: %s resource id %q does not match %q", ErrRootMismatch, ErrOwnershipUnverified, proto, resourceID, saved)
+		}
+	} else if strict && resourceID != "" {
+		return fmt.Errorf("%w: %w: %s resource id %q was not persisted", ErrRootMismatch, ErrOwnershipUnverified, proto, resourceID)
+	}
+	return nil
+}
+
+func (b *Binder) verifyLive(ctx context.Context, rec *BindingRecord) error {
+	if rec == nil || rec.FileID == "" {
+		return fmt.Errorf("%w: %w: binding has no root file id", ErrRootMismatch, ErrOwnershipUnverified)
+	}
+	dir, err := b.getDirectory(ctx, rec.Spec.FSPath)
+	if err != nil {
+		return fmt.Errorf("dataset: verify directory %q: %w", rec.Spec.FSPath, err)
+	}
+	if err := b.verifyDirectoryLive(ctx, rec, dir); err != nil {
+		return err
+	}
+	quota, err := b.getQuota(ctx, rec.FileID)
+	if err != nil {
+		return fmt.Errorf("dataset: verify quota: %w", err)
+	}
+	if quota == nil || quota.FileID != rec.FileID || quota.LimitBytes != rec.Spec.QuotaBytes {
+		return fmt.Errorf("%w: %w: quota drift on %q", ErrRootMismatch, ErrOwnershipUnverified, rec.Spec.FSPath)
+	}
+	pol, err := b.getSnapshotPolicy(ctx, rec.FileID)
+	if err != nil {
+		return fmt.Errorf("dataset: verify snapshot policy: %w", err)
+	}
+	if rec.Spec.SnapshotPolicyID != "" {
+		if pol == nil || pol.FileID != rec.FileID || pol.PolicyID != rec.Spec.SnapshotPolicyID {
+			return fmt.Errorf("%w: %w: snapshot policy drift on %q", ErrRootMismatch, ErrOwnershipUnverified, rec.Spec.FSPath)
+		}
+	} else if pol != nil {
+		return fmt.Errorf("%w: %w: unexpected snapshot policy %q on %q", ErrRootMismatch, ErrOwnershipUnverified, pol.PolicyID, rec.Spec.FSPath)
+	}
+	for _, proto := range rec.Spec.Protocols {
+		switch proto {
+		case ProtocolS3:
+			st, err := b.getBucket(ctx, rec.Spec.BucketName)
+			if err != nil {
+				return err
+			}
+			if err := b.verifyProtocolLive(ctx, rec, proto, st); err != nil {
+				return err
+			}
+		case ProtocolNFS:
+			st, err := b.getNFSExport(ctx, rec.Spec.NFSExportPath)
+			if err != nil {
+				return err
+			}
+			if err := b.verifyProtocolLive(ctx, rec, proto, st); err != nil {
+				return err
+			}
+		case ProtocolSMB:
+			st, err := b.getSMBShare(ctx, rec.Spec.SMBShareName)
+			if err != nil {
+				return err
+			}
+			if err := b.verifyProtocolLive(ctx, rec, proto, st); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // BindDataset provisions or reconciles one dataset binding. It is idempotent
 // for an Active binding with an identical normalized spec.
 func (b *Binder) BindDataset(ctx context.Context, spec policy.DatasetBindingSpec) (*BindingRecord, error) {
+	ctx = normalizeCtx(ctx)
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
@@ -810,185 +1456,281 @@ func (b *Binder) BindDataset(ctx context.Context, spec policy.DatasetBindingSpec
 				return nil, err
 			}
 			return existing.Clone(), nil
+		case StateCreating:
+			if !existing.RollbackPending {
+				return nil, fmt.Errorf("%w: dataset %s state is Creating", ErrBindingInProgress, norm.DatasetID)
+			}
+			if err := b.compensateCreating(ctx, existing); err != nil {
+				return nil, err
+			}
+			existing = nil
 		default:
 			return nil, fmt.Errorf("%w: dataset %s state is %s", ErrBindingInProgress, norm.DatasetID, existing.State)
 		}
 	}
 
-	// Reject resource collisions with another dataset binding before touching
-	// the backend.
-	all, err := b.store.List(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, other := range all {
-		if other.DatasetID == norm.DatasetID {
-			continue
-		}
-		if pathsEqual(other.Spec.FSPath, norm.FSPath) ||
-			(norm.BucketName != "" && other.Spec.BucketName == norm.BucketName) ||
-			(norm.NFSExportPath != "" && other.Spec.NFSExportPath == norm.NFSExportPath) ||
-			(norm.SMBShareName != "" && other.Spec.SMBShareName == norm.SMBShareName) {
-			return nil, fmt.Errorf("%w: dataset %s conflicts with dataset %s", ErrBindingConflict, norm.DatasetID, other.DatasetID)
-		}
-	}
-
 	now := b.now()
-	rec := &BindingRecord{
-		DatasetID:       norm.DatasetID,
-		Generation:      1,
-		Revision:        1,
-		ActiveProtocols: map[string]int{},
-		Spec:            cloneSpec(norm),
-		CreatedAt:       now,
-		UpdatedAt:       now,
-		State:           StateCreating,
+	marker := ownershipMarkerFor(norm.Identity.Namespace, norm.DatasetID)
+	generation, err := newOwnershipGeneration()
+	if err != nil {
+		return nil, err
 	}
-	if err := b.store.Create(ctx, rec); err != nil {
+	rec := &BindingRecord{
+		DatasetID:           norm.DatasetID,
+		Generation:          1,
+		Revision:            1,
+		ActiveProtocols:     map[string]int{},
+		Spec:                cloneSpec(norm),
+		CreatedAt:           now,
+		UpdatedAt:           now,
+		State:               StateCreating,
+		OwnershipMarker:     marker,
+		OwnershipGeneration: generation,
+		ResourceIDs:         map[string]string{},
+	}
+	if err := b.reserveRecord(ctx, rec); err != nil {
 		return nil, err
 	}
 
-	created, err := b.provision(ctx, rec)
-	if err != nil {
-		rollbackErr := b.rollback(ctx, created)
-		// Remove the in-progress record so a later retry starts cleanly.
-		delErr := b.store.Delete(ctx, rec.DatasetID, rec.Revision)
-		if delErr != nil && !errors.Is(delErr, ErrBindingNotFound) && !errors.Is(delErr, ErrRevisionConflict) {
-			rollbackErr = errors.Join(rollbackErr, delErr)
-		}
-		if rollbackErr != nil {
-			return nil, errors.Join(err, fmt.Errorf("dataset: rollback: %w", rollbackErr))
-		}
-		return nil, err
+	if err := b.provision(ctx, rec); err != nil {
+		rbErr := b.failAndRollback(ctx, rec, err)
+		return nil, rbErr
+	}
+
+	// Read back and capture immutable IDs, then verify every live invariant
+	// before declaring the binding Active.
+	if err := b.captureProvisionedResources(ctx, rec); err != nil {
+		rbErr := b.failAndRollback(ctx, rec, err)
+		return nil, rbErr
+	}
+	if err := b.verifyLive(ctx, rec); err != nil {
+		rbErr := b.failAndRollback(ctx, rec, err)
+		return nil, rbErr
 	}
 
 	active := make(map[string]int, len(norm.Protocols))
 	for _, p := range norm.Protocols {
 		active[p] = 1
 	}
-	next := rec.Clone()
-	next.FileID = created.fileID
-	next.ActiveProtocols = active
-	next.State = StateActive
-	next.Revision = rec.Revision + 1
-	next.UpdatedAt = b.now()
-	if err := b.store.CompareAndSwap(ctx, norm.DatasetID, rec.Revision, next); err != nil {
-		rollbackErr := b.rollback(ctx, created)
-		delErr := b.store.Delete(ctx, rec.DatasetID, rec.Revision)
-		if delErr != nil && !errors.Is(delErr, ErrBindingNotFound) && !errors.Is(delErr, ErrRevisionConflict) {
-			rollbackErr = errors.Join(rollbackErr, delErr)
+	activateErr := b.casRecord(ctx, rec, func(next *BindingRecord) {
+		next.State = StateActive
+		next.FileID = rec.FileID
+		next.ActiveProtocols = active
+		next.Provision = nil
+		next.Journal = nil
+		next.RollbackPending = false
+	})
+	if activateErr != nil {
+		if errors.Is(activateErr, ErrAmbiguousStore) {
+			// The store transition may have committed. Preserve the journal
+			// and let the next reconciliation/read resolve it; never roll back
+			// resources of a potentially committed binding.
+			return nil, activateErr
 		}
-		if rollbackErr != nil {
-			return nil, errors.Join(err, fmt.Errorf("dataset: rollback: %w", rollbackErr))
-		}
-		return nil, err
+		rbErr := b.failAndRollback(ctx, rec, activateErr)
+		return nil, rbErr
 	}
-	return next.Clone(), nil
+	return rec.Clone(), nil
 }
 
-type provisioned struct {
-	fileID string
-
-	dirExisted    bool
-	dirCreated    bool
-	dirPrior      *DirectoryState
-	dirChanged    bool
-	quotaExisted  bool
-	quotaCreated  bool
-	quotaPrior    *QuotaState
-	quotaChanged  bool
-	policyExisted bool
-	policyCreated bool
-	policyPrior   *SnapshotPolicyState
-	policyChanged bool
-	bucketExisted bool
-	bucketCreated bool
-	bucketPrior   *BucketState
-	bucketChanged bool
-	nfsExisted    bool
-	nfsCreated    bool
-	nfsPrior      *NFSExportState
-	nfsChanged    bool
-	smbExisted    bool
-	smbCreated    bool
-	smbPrior      *SMBShareState
-	smbChanged    bool
-
-	lastBucket string
-	lastNFS    string
-	lastSMB    string
-	lastPolicy string
+func (b *Binder) failAndRollback(ctx context.Context, rec *BindingRecord, cause error) error {
+	// Persist rollback intent before touching the backend so an interrupted
+	// compensation can be resumed instead of orphaning resources.
+	if rec.Provision != nil {
+		_ = b.casRecord(ctx, rec, func(next *BindingRecord) {
+			next.RollbackPending = true
+		})
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(normalizeCtx(ctx)), cleanupTimeout)
+	defer cancel()
+	rbErr := b.rollback(cleanupCtx, rec)
+	if rbErr != nil {
+		// Retain the unfinished Creating record and journal for retry. Never
+		// delete a record whose rollback failed.
+		return errors.Join(cause, fmt.Errorf("dataset: rollback: %w", rbErr))
+	}
+	if delErr := b.deleteRecordCommitted(cleanupCtx, rec.DatasetID, rec.Revision); delErr != nil {
+		return errors.Join(cause, fmt.Errorf("dataset: delete rollback record: %w", delErr))
+	}
+	return cause
 }
 
-func (b *Binder) provision(ctx context.Context, rec *BindingRecord) (*provisioned, error) {
+func (b *Binder) compensateCreating(ctx context.Context, rec *BindingRecord) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(normalizeCtx(ctx)), cleanupTimeout)
+	defer cancel()
+	if err := b.rollback(cleanupCtx, rec); err != nil {
+		return fmt.Errorf("dataset: resume rollback for %s: %w", rec.DatasetID, err)
+	}
+	if err := b.deleteRecordCommitted(cleanupCtx, rec.DatasetID, rec.Revision); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *Binder) persistProvision(ctx context.Context, rec *BindingRecord, p *ProvisionState, step string) error {
+	return b.casRecord(ctx, rec, func(next *BindingRecord) {
+		next.Provision = p.Clone()
+		if step != "" {
+			setJournalStatus(next, step, stepDone)
+		}
+	})
+}
+
+func (b *Binder) beginProvisionStep(ctx context.Context, rec *BindingRecord, p *ProvisionState, entry JournalEntry) error {
+	return b.casRecord(ctx, rec, func(next *BindingRecord) {
+		next.Provision = p.Clone()
+		appendJournal(next, entry)
+	})
+}
+
+func (b *Binder) failProvisionStep(ctx context.Context, rec *BindingRecord, p *ProvisionState, step string) {
+	if rec == nil {
+		return
+	}
+	_ = b.casRecord(ctx, rec, func(next *BindingRecord) {
+		next.Provision = p.Clone()
+		setJournalStatus(next, step, stepFailed)
+	})
+}
+
+func (b *Binder) provision(ctx context.Context, rec *BindingRecord) error {
 	spec := rec.Spec
 	identity := spec.Identity
 	mode := identity.DefaultMode
-	p := &provisioned{}
-	var err error
+	p := &ProvisionState{}
 
-	// 1. Directory + aligned identity.
+	// 1. Directory + aligned identity. The canonical path was derived from the
+	// authenticated tenant and dataset. Existing directories are only adopted
+	// when they carry this dataset's verified ownership marker.
 	priorDir, err := b.getDirectory(ctx, spec.FSPath)
 	if err != nil {
-		return p, fmt.Errorf("dataset: get directory %q: %w", spec.FSPath, err)
+		return fmt.Errorf("dataset: get directory %q: %w", spec.FSPath, err)
 	}
 	if priorDir != nil {
-		p.dirExisted = true
-		p.dirPrior = priorDir
+		if priorDir.OwnershipToken == "" || priorDir.OwnershipToken != rec.OwnershipMarker {
+			return fmt.Errorf("%w: %w: directory %q is not owned by dataset %s",
+				ErrRootMismatch, ErrOwnershipUnverified, spec.FSPath, rec.DatasetID)
+		}
+		rec.Adopted = true
+		p.DirExisted = true
+		p.DirPrior = cloneDirState(priorDir)
+		if !identityMatches(priorDir, identity, mode) {
+			p.DirChanged = true
+		}
+	} else {
+		p.DirCreated = true
+	}
+	if err := b.beginProvisionStep(ctx, rec, p, JournalEntry{
+		Step: "directory", Action: "ensure", Target: spec.FSPath, Status: stepPending, OwnershipToken: rec.OwnershipGeneration,
+	}); err != nil {
+		return err
 	}
 	fileID, err := b.backend.EnsureDirectory(ctx, spec.FSPath, mode, identity.UID, identity.GID, identity.AuthID)
 	if err != nil {
-		return p, fmt.Errorf("dataset: ensure directory %q: %w", spec.FSPath, err)
+		// Resolve ambiguous commits by reading the live directory.
+		live, gerr := b.getDirectory(ctx, spec.FSPath)
+		if gerr == nil && live != nil && live.FileID != "" &&
+			live.UID == identity.UID && live.GID == identity.GID && live.AuthID == identity.AuthID {
+			fileID = live.FileID
+		} else {
+			b.failProvisionStep(ctx, rec, p, "directory")
+			return fmt.Errorf("dataset: ensure directory %q: %w", spec.FSPath, err)
+		}
 	}
 	if fileID == "" && priorDir != nil {
 		fileID = priorDir.FileID
 	}
 	if fileID == "" {
-		return p, fmt.Errorf("dataset: ensure directory %q returned empty file id", spec.FSPath)
+		b.failProvisionStep(ctx, rec, p, "directory")
+		return fmt.Errorf("dataset: ensure directory %q returned empty file id", spec.FSPath)
 	}
-	p.fileID = fileID
-	p.dirCreated = !p.dirExisted
+	p.FileID = fileID
+	rec.FileID = fileID
+	if err := b.stampOwnership(ctx, "directory", spec.FSPath, rec.OwnershipMarker, rec.OwnershipGeneration); err != nil {
+		b.failProvisionStep(ctx, rec, p, "directory")
+		return fmt.Errorf("dataset: stamp directory ownership on %q: %w", spec.FSPath, err)
+	}
+	if err := b.persistProvision(ctx, rec, p, "directory"); err != nil {
+		return err
+	}
+
+	// Permissions intent persisted before mutation.
+	if err := b.beginProvisionStep(ctx, rec, p, JournalEntry{
+		Step: "permissions", Action: "ensure", Target: fileID, Status: stepPending, OwnershipToken: rec.OwnershipGeneration,
+	}); err != nil {
+		return err
+	}
 	if err := b.backend.SetPermissions(ctx, fileID, mode, identity.UID, identity.GID, identity.AuthID); err != nil {
-		return p, fmt.Errorf("dataset: set aligned permissions on %q: %w", spec.FSPath, err)
+		live, gerr := b.getDirectory(ctx, spec.FSPath)
+		if gerr != nil || !identityMatches(live, identity, mode) {
+			b.failProvisionStep(ctx, rec, p, "permissions")
+			return fmt.Errorf("dataset: set aligned permissions on %q: %w", spec.FSPath, err)
+		}
 	}
-	if priorDir != nil && !identityMatches(priorDir, identity, mode) {
-		p.dirChanged = true
+	if err := b.persistProvision(ctx, rec, p, "permissions"); err != nil {
+		return err
 	}
 
 	// 2. One unified directory quota.
 	priorQuota, err := b.getQuota(ctx, fileID)
 	if err != nil {
-		return p, fmt.Errorf("dataset: get quota: %w", err)
+		return fmt.Errorf("dataset: get quota: %w", err)
 	}
 	if priorQuota != nil {
-		p.quotaExisted = true
-		p.quotaPrior = priorQuota
+		p.QuotaExisted = true
+		p.QuotaPrior = cloneQuotaState(priorQuota)
+	} else {
+		p.QuotaCreated = true
+	}
+	if priorQuota != nil && priorQuota.LimitBytes != spec.QuotaBytes {
+		p.QuotaChanged = true
+	}
+	if err := b.beginProvisionStep(ctx, rec, p, JournalEntry{
+		Step: "quota", Action: "ensure", Target: fileID, Status: stepPending, OwnershipToken: rec.OwnershipGeneration,
+	}); err != nil {
+		return err
 	}
 	if err := b.backend.EnsureQuota(ctx, fileID, spec.QuotaBytes); err != nil {
-		return p, fmt.Errorf("dataset: ensure quota: %w", err)
+		live, gerr := b.getQuota(ctx, fileID)
+		if gerr != nil || live == nil || live.LimitBytes != spec.QuotaBytes {
+			b.failProvisionStep(ctx, rec, p, "quota")
+			return fmt.Errorf("dataset: ensure quota: %w", err)
+		}
 	}
-	p.quotaCreated = !p.quotaExisted
-	if priorQuota != nil && priorQuota.LimitBytes != spec.QuotaBytes {
-		p.quotaChanged = true
+	if err := b.persistProvision(ctx, rec, p, "quota"); err != nil {
+		return err
 	}
 
 	// 3. One snapshot policy (if configured).
 	if spec.SnapshotPolicyID != "" {
 		priorPolicy, err := b.getSnapshotPolicy(ctx, fileID)
 		if err != nil {
-			return p, fmt.Errorf("dataset: get snapshot policy: %w", err)
+			return fmt.Errorf("dataset: get snapshot policy: %w", err)
 		}
 		if priorPolicy != nil {
-			p.policyExisted = true
-			p.policyPrior = priorPolicy
+			p.PolicyExisted = true
+			p.PolicyPrior = clonePolicyState(priorPolicy)
+		} else {
+			p.PolicyCreated = true
 		}
-		p.lastPolicy = spec.SnapshotPolicyID
-		if err := b.backend.AttachSnapshotPolicy(ctx, fileID, spec.SnapshotPolicyID); err != nil {
-			return p, fmt.Errorf("dataset: attach snapshot policy %q: %w", spec.SnapshotPolicyID, err)
-		}
-		p.policyCreated = !p.policyExisted
+		p.LastPolicy = spec.SnapshotPolicyID
 		if priorPolicy != nil && priorPolicy.PolicyID != spec.SnapshotPolicyID {
-			p.policyChanged = true
+			p.PolicyChanged = true
+		}
+		if err := b.beginProvisionStep(ctx, rec, p, JournalEntry{
+			Step: "snapshot_policy", Action: "ensure", Target: spec.SnapshotPolicyID, Status: stepPending, OwnershipToken: rec.OwnershipGeneration,
+		}); err != nil {
+			return err
+		}
+		if err := b.backend.AttachSnapshotPolicy(ctx, fileID, spec.SnapshotPolicyID); err != nil {
+			live, gerr := b.getSnapshotPolicy(ctx, fileID)
+			if gerr != nil || live == nil || live.PolicyID != spec.SnapshotPolicyID {
+				b.failProvisionStep(ctx, rec, p, "snapshot_policy")
+				return fmt.Errorf("dataset: attach snapshot policy %q: %w", spec.SnapshotPolicyID, err)
+			}
+		}
+		if err := b.persistProvision(ctx, rec, p, "snapshot_policy"); err != nil {
+			return err
 		}
 	}
 
@@ -999,143 +1741,332 @@ func (b *Binder) provision(ctx context.Context, rec *BindingRecord) (*provisione
 
 	// 4. S3 bucket (COSI).
 	if has[ProtocolS3] {
-		priorBucket, err := b.getBucket(ctx, spec.BucketName)
-		if err != nil {
-			return p, fmt.Errorf("dataset: get bucket %q: %w", spec.BucketName, err)
-		}
-		if priorBucket != nil {
-			if priorBucket.FSPath != "" && !pathsEqual(priorBucket.FSPath, spec.FSPath) {
-				return p, fmt.Errorf("%w: bucket %q points to %q, want %q", ErrRootMismatch, spec.BucketName, priorBucket.FSPath, spec.FSPath)
-			}
-			p.bucketExisted = true
-			p.bucketPrior = priorBucket
-		}
-		p.lastBucket = spec.BucketName
-		if err := b.backend.EnsureBucket(ctx, spec.BucketName, spec.FSPath, spec.AccessMode, identity); err != nil {
-			return p, fmt.Errorf("dataset: ensure bucket %q: %w", spec.BucketName, err)
-		}
-		p.bucketCreated = !p.bucketExisted
-		if priorBucket != nil && (priorBucket.AccessMode != spec.AccessMode || priorBucket.Identity != identity) {
-			p.bucketChanged = true
+		if err := b.provisionBucket(ctx, rec, p, spec); err != nil {
+			return err
 		}
 	}
 
 	// 5. NFS export (CSI RWX).
 	if has[ProtocolNFS] {
-		priorNFS, err := b.getNFSExport(ctx, spec.NFSExportPath)
-		if err != nil {
-			return p, fmt.Errorf("dataset: get nfs export %q: %w", spec.NFSExportPath, err)
-		}
-		if priorNFS != nil {
-			if priorNFS.FSPath != "" && !pathsEqual(priorNFS.FSPath, spec.FSPath) {
-				return p, fmt.Errorf("%w: nfs export %q points to %q, want %q", ErrRootMismatch, spec.NFSExportPath, priorNFS.FSPath, spec.FSPath)
-			}
-			p.nfsExisted = true
-			p.nfsPrior = priorNFS
-		}
-		p.lastNFS = spec.NFSExportPath
-		if err := b.backend.EnsureNFSExport(ctx, spec.NFSExportPath, spec.FSPath, identity); err != nil {
-			return p, fmt.Errorf("dataset: ensure nfs export %q: %w", spec.NFSExportPath, err)
-		}
-		p.nfsCreated = !p.nfsExisted
-		if priorNFS != nil && priorNFS.Identity != identity {
-			p.nfsChanged = true
+		if err := b.provisionNFS(ctx, rec, p, spec); err != nil {
+			return err
 		}
 	}
 
 	// 6. SMB share (CSI RWX).
 	if has[ProtocolSMB] {
-		priorSMB, err := b.getSMBShare(ctx, spec.SMBShareName)
-		if err != nil {
-			return p, fmt.Errorf("dataset: get smb share %q: %w", spec.SMBShareName, err)
-		}
-		if priorSMB != nil {
-			if priorSMB.FSPath != "" && !pathsEqual(priorSMB.FSPath, spec.FSPath) {
-				return p, fmt.Errorf("%w: smb share %q points to %q, want %q", ErrRootMismatch, spec.SMBShareName, priorSMB.FSPath, spec.FSPath)
-			}
-			p.smbExisted = true
-			p.smbPrior = priorSMB
-		}
-		p.lastSMB = spec.SMBShareName
-		if err := b.backend.EnsureSMBShare(ctx, spec.SMBShareName, spec.FSPath, identity); err != nil {
-			return p, fmt.Errorf("dataset: ensure smb share %q: %w", spec.SMBShareName, err)
-		}
-		p.smbCreated = !p.smbExisted
-		if priorSMB != nil && priorSMB.Identity != identity {
-			p.smbChanged = true
+		if err := b.provisionSMB(ctx, rec, p, spec); err != nil {
+			return err
 		}
 	}
 
-	return p, nil
+	return nil
+}
+
+func (b *Binder) provisionBucket(ctx context.Context, rec *BindingRecord, p *ProvisionState, spec policy.DatasetBindingSpec) error {
+	prior, err := b.getBucket(ctx, spec.BucketName)
+	if err != nil {
+		return fmt.Errorf("dataset: get bucket %q: %w", spec.BucketName, err)
+	}
+	if prior != nil {
+		if prior.FSPath == "" || !pathsEqual(prior.FSPath, spec.FSPath) {
+			return fmt.Errorf("%w: bucket %q points to %q, want %q", ErrRootMismatch, spec.BucketName, prior.FSPath, spec.FSPath)
+		}
+		if err := b.verifyPreexistingOwnership("bucket", prior.OwnershipToken, rec.OwnershipMarker); err != nil {
+			return err
+		}
+		p.BucketExisted = true
+		cp := *prior
+		p.BucketPrior = &cp
+		if prior.AccessMode != spec.AccessMode || prior.Identity != spec.Identity {
+			p.BucketChanged = true
+		}
+	} else {
+		p.BucketCreated = true
+	}
+	p.LastBucket = spec.BucketName
+	if err := b.beginProvisionStep(ctx, rec, p, JournalEntry{
+		Step: "bucket", Action: "ensure", Target: spec.BucketName, Status: stepPending, OwnershipToken: rec.OwnershipGeneration,
+	}); err != nil {
+		return err
+	}
+	if err := b.backend.EnsureBucket(ctx, spec.BucketName, spec.FSPath, spec.AccessMode, spec.Identity); err != nil {
+		live, gerr := b.getBucket(ctx, spec.BucketName)
+		if gerr != nil || live == nil || !pathsEqual(live.FSPath, spec.FSPath) ||
+			live.Identity != spec.Identity || live.AccessMode != spec.AccessMode {
+			b.failProvisionStep(ctx, rec, p, "bucket")
+			return fmt.Errorf("dataset: ensure bucket %q: %w", spec.BucketName, err)
+		}
+	}
+	if err := b.stampOwnership(ctx, "bucket", spec.BucketName, rec.OwnershipMarker, rec.OwnershipGeneration); err != nil {
+		b.failProvisionStep(ctx, rec, p, "bucket")
+		return fmt.Errorf("dataset: stamp bucket ownership %q: %w", spec.BucketName, err)
+	}
+	if err := b.persistProvision(ctx, rec, p, "bucket"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *Binder) provisionNFS(ctx context.Context, rec *BindingRecord, p *ProvisionState, spec policy.DatasetBindingSpec) error {
+	prior, err := b.getNFSExport(ctx, spec.NFSExportPath)
+	if err != nil {
+		return fmt.Errorf("dataset: get nfs export %q: %w", spec.NFSExportPath, err)
+	}
+	if prior != nil {
+		if prior.FSPath == "" || !pathsEqual(prior.FSPath, spec.FSPath) {
+			return fmt.Errorf("%w: nfs export %q points to %q, want %q", ErrRootMismatch, spec.NFSExportPath, prior.FSPath, spec.FSPath)
+		}
+		if err := b.verifyPreexistingOwnership("nfs", prior.OwnershipToken, rec.OwnershipMarker); err != nil {
+			return err
+		}
+		p.NFSExisted = true
+		cp := *prior
+		p.NFSPrior = &cp
+		if prior.Identity != spec.Identity || (prior.AccessMode != "" && prior.AccessMode != policy.ModeRW) {
+			p.NFSChanged = true
+		}
+	} else {
+		p.NFSCreated = true
+	}
+	p.LastNFS = spec.NFSExportPath
+	if err := b.beginProvisionStep(ctx, rec, p, JournalEntry{
+		Step: "nfs", Action: "ensure", Target: spec.NFSExportPath, Status: stepPending, OwnershipToken: rec.OwnershipGeneration,
+	}); err != nil {
+		return err
+	}
+	if err := b.backend.EnsureNFSExport(ctx, spec.NFSExportPath, spec.FSPath, spec.Identity); err != nil {
+		live, gerr := b.getNFSExport(ctx, spec.NFSExportPath)
+		if gerr != nil || live == nil || !pathsEqual(live.FSPath, spec.FSPath) || live.Identity != spec.Identity {
+			b.failProvisionStep(ctx, rec, p, "nfs")
+			return fmt.Errorf("dataset: ensure nfs export %q: %w", spec.NFSExportPath, err)
+		}
+	}
+	if err := b.stampOwnership(ctx, "nfs", spec.NFSExportPath, rec.OwnershipMarker, rec.OwnershipGeneration); err != nil {
+		b.failProvisionStep(ctx, rec, p, "nfs")
+		return fmt.Errorf("dataset: stamp nfs export ownership %q: %w", spec.NFSExportPath, err)
+	}
+	if err := b.persistProvision(ctx, rec, p, "nfs"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *Binder) provisionSMB(ctx context.Context, rec *BindingRecord, p *ProvisionState, spec policy.DatasetBindingSpec) error {
+	prior, err := b.getSMBShare(ctx, spec.SMBShareName)
+	if err != nil {
+		return fmt.Errorf("dataset: get smb share %q: %w", spec.SMBShareName, err)
+	}
+	if prior != nil {
+		if prior.FSPath == "" || !pathsEqual(prior.FSPath, spec.FSPath) {
+			return fmt.Errorf("%w: smb share %q points to %q, want %q", ErrRootMismatch, spec.SMBShareName, prior.FSPath, spec.FSPath)
+		}
+		if err := b.verifyPreexistingOwnership("smb", prior.OwnershipToken, rec.OwnershipMarker); err != nil {
+			return err
+		}
+		p.SMBExisted = true
+		cp := *prior
+		p.SMBPrior = &cp
+		if prior.Identity != spec.Identity || (prior.AccessMode != "" && prior.AccessMode != policy.ModeRW) {
+			p.SMBChanged = true
+		}
+	} else {
+		p.SMBCreated = true
+	}
+	p.LastSMB = spec.SMBShareName
+	if err := b.beginProvisionStep(ctx, rec, p, JournalEntry{
+		Step: "smb", Action: "ensure", Target: spec.SMBShareName, Status: stepPending, OwnershipToken: rec.OwnershipGeneration,
+	}); err != nil {
+		return err
+	}
+	if err := b.backend.EnsureSMBShare(ctx, spec.SMBShareName, spec.FSPath, spec.Identity); err != nil {
+		live, gerr := b.getSMBShare(ctx, spec.SMBShareName)
+		if gerr != nil || live == nil || !pathsEqual(live.FSPath, spec.FSPath) || live.Identity != spec.Identity {
+			b.failProvisionStep(ctx, rec, p, "smb")
+			return fmt.Errorf("dataset: ensure smb share %q: %w", spec.SMBShareName, err)
+		}
+	}
+	if err := b.stampOwnership(ctx, "smb", spec.SMBShareName, rec.OwnershipMarker, rec.OwnershipGeneration); err != nil {
+		b.failProvisionStep(ctx, rec, p, "smb")
+		return fmt.Errorf("dataset: stamp smb ownership %q: %w", spec.SMBShareName, err)
+	}
+	if err := b.persistProvision(ctx, rec, p, "smb"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *Binder) verifyPreexistingOwnership(kind, liveMarker, wantMarker string) error {
+	if liveMarker != "" || b.strictOwnership() {
+		if liveMarker == "" || wantMarker == "" || liveMarker != wantMarker {
+			return fmt.Errorf("%w: %w: pre-existing %s resource is not owned by this dataset", ErrRootMismatch, ErrOwnershipUnverified, kind)
+		}
+	}
+	return nil
+}
+
+func (b *Binder) captureProvisionedResources(ctx context.Context, rec *BindingRecord) error {
+	ids := make(map[string]string)
+	for _, proto := range rec.Spec.Protocols {
+		switch proto {
+		case ProtocolS3:
+			st, err := b.getBucket(ctx, rec.Spec.BucketName)
+			if err != nil {
+				return err
+			}
+			if st == nil {
+				return fmt.Errorf("%w: bucket %q disappeared after provisioning", ErrRootMismatch, rec.Spec.BucketName)
+			}
+			if st.ResourceID != "" {
+				ids[proto] = st.ResourceID
+			}
+		case ProtocolNFS:
+			st, err := b.getNFSExport(ctx, rec.Spec.NFSExportPath)
+			if err != nil {
+				return err
+			}
+			if st == nil {
+				return fmt.Errorf("%w: nfs export %q disappeared after provisioning", ErrRootMismatch, rec.Spec.NFSExportPath)
+			}
+			if st.ResourceID != "" {
+				ids[proto] = st.ResourceID
+			}
+		case ProtocolSMB:
+			st, err := b.getSMBShare(ctx, rec.Spec.SMBShareName)
+			if err != nil {
+				return err
+			}
+			if st == nil {
+				return fmt.Errorf("%w: smb share %q disappeared after provisioning", ErrRootMismatch, rec.Spec.SMBShareName)
+			}
+			if st.ResourceID != "" {
+				ids[proto] = st.ResourceID
+			}
+		}
+	}
+	rec.ResourceIDs = ids
+	if err := b.casRecord(ctx, rec, func(next *BindingRecord) {
+		next.ResourceIDs = make(map[string]string, len(ids))
+		for k, v := range ids {
+			next.ResourceIDs[k] = v
+		}
+	}); err != nil {
+		return err
+	}
+	return nil
 }
 
 // rollback removes only resources created in this generation, and restores
-// pre-existing resources whose configuration was changed. Best effort: every
-// step is attempted and errors are joined.
-func (b *Binder) rollback(ctx context.Context, p *provisioned) error {
-	if p == nil {
+// pre-existing resources whose configuration was changed, but only while they
+// still bear this binding's ownership marker and generation. Best effort:
+// every step is attempted and errors are joined.
+func (b *Binder) rollback(ctx context.Context, rec *BindingRecord) error {
+	if rec == nil || rec.Provision == nil {
 		return nil
 	}
+	ctx = normalizeCtx(ctx)
+	p := rec.Provision
 	var errs []error
-	// Use a non-cancelled context if the caller's context was cancelled so
-	// cleanup still has a chance to run.
-	cleanupCtx := context.WithoutCancel(ctx)
 
-	if p.smbCreated {
-		if err := b.backend.DeleteSMBShare(cleanupCtx, p.smbPriorOr(b)); err != nil && !IsNotFound(err) {
+	// SMB share.
+	if p.SMBCreated {
+		if err := b.deleteProtocolConditional(ctx, rec, ProtocolSMB); err != nil && !IsNotFound(err) {
 			errs = append(errs, err)
 		}
-	} else if p.smbChanged && p.smbPrior != nil {
-		if err := b.backend.EnsureSMBShare(cleanupCtx, p.smbPrior.ShareName, p.smbPrior.FSPath, p.smbPrior.Identity); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if p.nfsCreated {
-		if err := b.backend.DeleteNFSExport(cleanupCtx, p.nfsPriorOr(b)); err != nil && !IsNotFound(err) {
-			errs = append(errs, err)
-		}
-	} else if p.nfsChanged && p.nfsPrior != nil {
-		if err := b.backend.EnsureNFSExport(cleanupCtx, p.nfsPrior.ExportPath, p.nfsPrior.FSPath, p.nfsPrior.Identity); err != nil {
+	} else if p.SMBChanged && p.SMBPrior != nil {
+		if err := b.restoreSMB(ctx, rec, rec.Spec.SMBShareName, p.SMBPrior); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if p.bucketCreated {
-		if err := b.backend.DeleteBucket(cleanupCtx, p.bucketPriorOr(b)); err != nil && !IsNotFound(err) {
+	// NFS export.
+	if p.NFSCreated {
+		if err := b.deleteProtocolConditional(ctx, rec, ProtocolNFS); err != nil && !IsNotFound(err) {
 			errs = append(errs, err)
 		}
-	} else if p.bucketChanged && p.bucketPrior != nil {
-		if err := b.backend.EnsureBucket(cleanupCtx, p.bucketPrior.BucketName, p.bucketPrior.FSPath, p.bucketPrior.AccessMode, p.bucketPrior.Identity); err != nil {
+	} else if p.NFSChanged && p.NFSPrior != nil {
+		if err := b.restoreNFS(ctx, rec, rec.Spec.NFSExportPath, p.NFSPrior); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if p.policyCreated {
-		if p.policyPriorOr(b) != "" {
-			if err := b.backend.DetachSnapshotPolicy(cleanupCtx, p.fileID, p.policyPriorOr(b)); err != nil && !IsNotFound(err) {
+	// S3 bucket registration.
+	if p.BucketCreated {
+		if err := b.detachBucketConditional(ctx, rec, rec.Spec.BucketName, true); err != nil && !IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	} else if p.BucketChanged && p.BucketPrior != nil {
+		if err := b.restoreBucket(ctx, rec, rec.Spec.BucketName, p.BucketPrior); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	// Snapshot policy.
+	if rec.FileID != "" && p.PolicyCreated {
+		live, err := b.getSnapshotPolicy(ctx, rec.FileID)
+		if err != nil {
+			errs = append(errs, err)
+		} else if live != nil {
+			if live.PolicyID != rec.Spec.SnapshotPolicyID {
+				errs = append(errs, fmt.Errorf("%w: snapshot policy changed during rollback", ErrRootMismatch))
+			} else if err := b.backend.DetachSnapshotPolicy(ctx, rec.FileID, rec.Spec.SnapshotPolicyID); err != nil && !IsNotFound(err) {
 				errs = append(errs, err)
 			}
 		}
-	} else if p.policyChanged && p.policyPrior != nil {
-		if err := b.backend.AttachSnapshotPolicy(cleanupCtx, p.fileID, p.policyPrior.PolicyID); err != nil {
+	} else if rec.FileID != "" && p.PolicyChanged && p.PolicyPrior != nil {
+		live, err := b.getSnapshotPolicy(ctx, rec.FileID)
+		if err != nil {
+			errs = append(errs, err)
+		} else if live == nil || live.PolicyID != rec.Spec.SnapshotPolicyID {
+			errs = append(errs, fmt.Errorf("%w: snapshot policy changed before rollback restore", ErrRootMismatch))
+		} else if err := b.backend.AttachSnapshotPolicy(ctx, rec.FileID, p.PolicyPrior.PolicyID); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if p.quotaCreated {
-		if err := b.backend.DeleteQuota(cleanupCtx, p.fileID); err != nil && !IsNotFound(err) {
+	// Quota.
+	if rec.FileID != "" && p.QuotaCreated {
+		live, err := b.getQuota(ctx, rec.FileID)
+		if err != nil {
 			errs = append(errs, err)
+		} else if live != nil {
+			if live.LimitBytes != rec.Spec.QuotaBytes {
+				errs = append(errs, fmt.Errorf("%w: quota changed during rollback", ErrRootMismatch))
+			} else if err := b.backend.DeleteQuota(ctx, rec.FileID); err != nil && !IsNotFound(err) {
+				errs = append(errs, err)
+			}
 		}
-	} else if p.quotaChanged && p.quotaPrior != nil {
-		if err := b.backend.EnsureQuota(cleanupCtx, p.fileID, p.quotaPrior.LimitBytes); err != nil {
+	} else if rec.FileID != "" && p.QuotaChanged && p.QuotaPrior != nil {
+		live, err := b.getQuota(ctx, rec.FileID)
+		if err != nil {
+			errs = append(errs, err)
+		} else if live == nil || live.LimitBytes != rec.Spec.QuotaBytes {
+			errs = append(errs, fmt.Errorf("%w: quota changed before rollback restore", ErrRootMismatch))
+		} else if err := b.backend.EnsureQuota(ctx, rec.FileID, p.QuotaPrior.LimitBytes); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if p.dirCreated {
-		if err := b.backend.DeleteDirectory(cleanupCtx, p.fileID); err != nil && !IsNotFound(err) {
+	// Directory.
+	if p.DirCreated {
+		if err := b.deleteDirectoryConditional(ctx, rec); err != nil && !IsNotFound(err) {
 			errs = append(errs, err)
 		}
-	} else if p.dirChanged && p.dirPrior != nil {
-		// Restore the pre-existing directory's previous identity.
-		if p.dirPrior.FileID != "" {
-			if err := b.backend.SetPermissions(cleanupCtx, p.dirPrior.FileID, p.dirPrior.Mode, p.dirPrior.UID, p.dirPrior.GID, p.dirPrior.AuthID); err != nil {
+	} else if p.DirChanged && p.DirPrior != nil {
+		live, err := b.getDirectory(ctx, rec.Spec.FSPath)
+		if err != nil {
+			errs = append(errs, err)
+		} else if live == nil || live.FileID == "" || live.FileID != p.DirPrior.FileID {
+			errs = append(errs, fmt.Errorf("%w: directory replaced before rollback restore", ErrRootMismatch))
+		} else if b.strictOwnership() && (live.OwnershipToken != rec.OwnershipMarker || live.OwnershipGeneration != rec.OwnershipGeneration) {
+			errs = append(errs, fmt.Errorf("%w: directory ownership changed before rollback restore", ErrRootMismatch))
+		} else if err := b.backend.SetPermissions(ctx, p.DirPrior.FileID, p.DirPrior.Mode, p.DirPrior.UID, p.DirPrior.GID, p.DirPrior.AuthID); err != nil {
+			errs = append(errs, err)
+		} else {
+			restoreMarker := p.DirPrior.OwnershipToken
+			if restoreMarker == "" {
+				restoreMarker = rec.OwnershipMarker
+			}
+			restoreGen := p.DirPrior.OwnershipGeneration
+			if restoreGen == "" {
+				restoreGen = rec.OwnershipGeneration
+			}
+			if err := b.stampOwnership(ctx, "directory", rec.Spec.FSPath, restoreMarker, restoreGen); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -1146,61 +2077,74 @@ func (b *Binder) rollback(ctx context.Context, p *provisioned) error {
 	return errors.Join(errs...)
 }
 
-// The rollback helper methods capture the resource name/ID that was used for
-// deletion even when prior state is absent. They are intentionally tiny and
-// only exist to keep rollback readable.
-func (p *provisioned) smbPriorOr(b *Binder) string {
-	if p.smbPrior != nil && p.smbPrior.ShareName != "" {
-		return p.smbPrior.ShareName
+func (b *Binder) ownsLiveProtocol(kind string, liveMarker, liveGeneration string, rec *BindingRecord) error {
+	if b.strictOwnership() || liveMarker != "" {
+		if liveMarker == "" || liveMarker != rec.OwnershipMarker {
+			return fmt.Errorf("%w: %w: %s ownership marker mismatch", ErrRootMismatch, ErrOwnershipUnverified, kind)
+		}
 	}
-	return p.lastSMB
+	if b.strictOwnership() || liveGeneration != "" {
+		if liveGeneration == "" || liveGeneration != rec.OwnershipGeneration {
+			return fmt.Errorf("%w: %w: %s ownership generation mismatch", ErrRootMismatch, ErrOwnershipUnverified, kind)
+		}
+	}
+	return nil
 }
 
-func (p *provisioned) nfsPriorOr(b *Binder) string {
-	if p.nfsPrior != nil && p.nfsPrior.ExportPath != "" {
-		return p.nfsPrior.ExportPath
+func (b *Binder) restoreBucket(ctx context.Context, rec *BindingRecord, name string, prior *BucketState) error {
+	live, err := b.getBucket(ctx, name)
+	if err != nil {
+		return err
 	}
-	return p.lastNFS
+	if live == nil {
+		return nil
+	}
+	if err := b.ownsLiveProtocol("bucket", live.OwnershipToken, live.OwnershipGeneration, rec); err != nil {
+		return err
+	}
+	if err := b.backend.EnsureBucket(ctx, name, prior.FSPath, prior.AccessMode, prior.Identity); err != nil {
+		return err
+	}
+	return b.stampOwnership(ctx, "bucket", name, rec.OwnershipMarker, rec.OwnershipGeneration)
 }
 
-func (p *provisioned) bucketPriorOr(b *Binder) string {
-	if p.bucketPrior != nil && p.bucketPrior.BucketName != "" {
-		return p.bucketPrior.BucketName
+func (b *Binder) restoreNFS(ctx context.Context, rec *BindingRecord, exportPath string, prior *NFSExportState) error {
+	live, err := b.getNFSExport(ctx, exportPath)
+	if err != nil {
+		return err
 	}
-	return p.lastBucket
+	if live == nil {
+		return nil
+	}
+	if err := b.ownsLiveProtocol("nfs", live.OwnershipToken, live.OwnershipGeneration, rec); err != nil {
+		return err
+	}
+	if err := b.backend.EnsureNFSExport(ctx, exportPath, prior.FSPath, prior.Identity); err != nil {
+		return err
+	}
+	return b.stampOwnership(ctx, "nfs", exportPath, rec.OwnershipMarker, rec.OwnershipGeneration)
 }
 
-func (p *provisioned) policyPriorOr(b *Binder) string {
-	if p.policyPrior != nil {
-		return p.policyPrior.PolicyID
+func (b *Binder) restoreSMB(ctx context.Context, rec *BindingRecord, shareName string, prior *SMBShareState) error {
+	live, err := b.getSMBShare(ctx, shareName)
+	if err != nil {
+		return err
 	}
-	return p.lastPolicy
+	if live == nil {
+		return nil
+	}
+	if err := b.ownsLiveProtocol("smb", live.OwnershipToken, live.OwnershipGeneration, rec); err != nil {
+		return err
+	}
+	if err := b.backend.EnsureSMBShare(ctx, shareName, prior.FSPath, prior.Identity); err != nil {
+		return err
+	}
+	return b.stampOwnership(ctx, "smb", shareName, rec.OwnershipMarker, rec.OwnershipGeneration)
 }
-
-// last* fields are populated by provision before each Ensure so rollback can
-// delete newly created resources without a prior-state snapshot.
-// (Declared here to keep the ownership struct grouped with its helpers.)
 
 func (b *Binder) verifyAligned(ctx context.Context, rec *BindingRecord) error {
 	if rec == nil || rec.State != StateActive {
 		return fmt.Errorf("%w: binding record is not active", ErrBindingInProgress)
-	}
-	if rec.FileID == "" {
-		return fmt.Errorf("%w: active binding has no file id", ErrBindingConflict)
-	}
-	wantMode := rec.Spec.Identity.DefaultMode
-	dir, err := b.getDirectory(ctx, rec.Spec.FSPath)
-	if err != nil {
-		return fmt.Errorf("dataset: verify directory %q: %w", rec.Spec.FSPath, err)
-	}
-	if dir == nil {
-		return fmt.Errorf("%w: directory %q is missing", ErrRootMismatch, rec.Spec.FSPath)
-	}
-	if !identityMatches(dir, rec.Spec.Identity, wantMode) {
-		return fmt.Errorf("%w: directory identity drift on %q", ErrInvalidSpec, rec.Spec.FSPath)
-	}
-	if dir.FileID != "" && rec.FileID != "" && dir.FileID != rec.FileID {
-		return fmt.Errorf("%w: directory file id changed for %q", ErrRootMismatch, rec.Spec.FSPath)
 	}
 	active := protocolOrder(rec.ActiveProtocols)
 	want := rec.Spec.Protocols
@@ -1212,44 +2156,7 @@ func (b *Binder) verifyAligned(ctx context.Context, rec *BindingRecord) error {
 			return fmt.Errorf("%w: active protocol set does not match spec", ErrBindingConflict)
 		}
 	}
-	for _, proto := range active {
-		switch proto {
-		case ProtocolS3:
-			bucket, err := b.getBucket(ctx, rec.Spec.BucketName)
-			if err != nil {
-				return err
-			}
-			if bucket == nil {
-				return fmt.Errorf("%w: bucket %q is missing", ErrRootMismatch, rec.Spec.BucketName)
-			}
-			if bucket.FSPath != "" && !pathsEqual(bucket.FSPath, rec.Spec.FSPath) {
-				return fmt.Errorf("%w: bucket %q points to %q", ErrRootMismatch, rec.Spec.BucketName, bucket.FSPath)
-			}
-		case ProtocolNFS:
-			exp, err := b.getNFSExport(ctx, rec.Spec.NFSExportPath)
-			if err != nil {
-				return err
-			}
-			if exp == nil {
-				return fmt.Errorf("%w: nfs export %q is missing", ErrRootMismatch, rec.Spec.NFSExportPath)
-			}
-			if exp.FSPath != "" && !pathsEqual(exp.FSPath, rec.Spec.FSPath) {
-				return fmt.Errorf("%w: nfs export %q points to %q", ErrRootMismatch, rec.Spec.NFSExportPath, exp.FSPath)
-			}
-		case ProtocolSMB:
-			share, err := b.getSMBShare(ctx, rec.Spec.SMBShareName)
-			if err != nil {
-				return err
-			}
-			if share == nil {
-				return fmt.Errorf("%w: smb share %q is missing", ErrRootMismatch, rec.Spec.SMBShareName)
-			}
-			if share.FSPath != "" && !pathsEqual(share.FSPath, rec.Spec.FSPath) {
-				return fmt.Errorf("%w: smb share %q points to %q", ErrRootMismatch, rec.Spec.SMBShareName, share.FSPath)
-			}
-		}
-	}
-	return nil
+	return b.verifyLive(ctx, rec)
 }
 
 // DriftReport summarizes live drift for a bound dataset. The drift booleans
@@ -1265,9 +2172,13 @@ type DriftReport struct {
 	Repaired             bool     `json:"repaired,omitempty"`
 }
 
-// ReconcileDataset inspects live backend state. Root mismatches fail closed:
-// no repair is attempted and ErrRootMismatch is returned.
+// ReconcileDataset inspects live backend state. Drift repair is only allowed
+// for Active bindings; Creating/Deleting records are never repaired (and thus
+// cannot recreate endpoints or undo a partially completed unbind). Root
+// mismatches fail closed: no repair is attempted and ErrRootMismatch is
+// returned.
 func (b *Binder) ReconcileDataset(ctx context.Context, datasetID string, repair ...bool) (*DriftReport, error) {
+	ctx = normalizeCtx(ctx)
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
@@ -1290,6 +2201,9 @@ func (b *Binder) ReconcileDataset(ctx context.Context, datasetID string, repair 
 		return nil, err
 	}
 	report := &DriftReport{DatasetID: datasetID}
+	if rec.State != StateActive {
+		return report, fmt.Errorf("%w: dataset %s is %s; drift repair is restricted to Active", ErrBindingInProgress, datasetID, rec.State)
+	}
 
 	// Inspect directory and identity.
 	dir, err := b.getDirectory(ctx, rec.Spec.FSPath)
@@ -1299,8 +2213,19 @@ func (b *Binder) ReconcileDataset(ctx context.Context, datasetID string, repair 
 	if dir == nil {
 		report.DirectoryDrift = true
 	} else {
-		if rec.FileID != "" && dir.FileID != "" && dir.FileID != rec.FileID {
-			report.DirectoryDrift = true
+		if rec.FileID == "" || dir.FileID == "" || dir.FileID != rec.FileID {
+			report.ProtocolRootMismatch = true
+			return report, fmt.Errorf("%w: dataset %s", ErrRootMismatch, datasetID)
+		}
+		if b.strictOwnership() {
+			if dir.OwnershipToken != rec.OwnershipMarker || dir.OwnershipGeneration != rec.OwnershipGeneration {
+				report.ProtocolRootMismatch = true
+				return report, fmt.Errorf("%w: dataset %s directory ownership mismatch", ErrRootMismatch, datasetID)
+			}
+		} else if (dir.OwnershipToken != "" && dir.OwnershipToken != rec.OwnershipMarker) ||
+			(dir.OwnershipGeneration != "" && dir.OwnershipGeneration != rec.OwnershipGeneration) {
+			report.ProtocolRootMismatch = true
+			return report, fmt.Errorf("%w: dataset %s directory ownership mismatch", ErrRootMismatch, datasetID)
 		}
 		if !identityMatches(dir, rec.Spec.Identity, rec.Spec.Identity.DefaultMode) {
 			report.IdentityDrift = true
@@ -1348,6 +2273,7 @@ func (b *Binder) ReconcileDataset(ctx context.Context, datasetID string, repair 
 		}
 	}
 	missing := make(map[string]bool)
+	protocolDrift := make(map[string]bool)
 
 	for _, proto := range protocols {
 		switch proto {
@@ -1358,8 +2284,13 @@ func (b *Binder) ReconcileDataset(ctx context.Context, datasetID string, repair 
 			}
 			if bucket == nil {
 				missing[proto] = true
-			} else if bucket.FSPath != "" && !pathsEqual(bucket.FSPath, rec.Spec.FSPath) {
+			} else if bucket.FSPath == "" || !pathsEqual(bucket.FSPath, rec.Spec.FSPath) {
 				report.ProtocolRootMismatch = true
+			} else if b.rootIdentityMismatch(rec, proto, bucket.RootFileID, bucket.ResourceID, bucket.OwnershipToken, bucket.OwnershipGeneration) {
+				report.ProtocolRootMismatch = true
+			} else if bucket.Identity != rec.Spec.Identity || !accessModeOK(proto, bucket.AccessMode, rec.Spec.AccessMode, b.strictOwnership()) {
+				report.IdentityDrift = true
+				protocolDrift[proto] = true
 			}
 		case ProtocolNFS:
 			exp, err := b.getNFSExport(ctx, rec.Spec.NFSExportPath)
@@ -1368,8 +2299,13 @@ func (b *Binder) ReconcileDataset(ctx context.Context, datasetID string, repair 
 			}
 			if exp == nil {
 				missing[proto] = true
-			} else if exp.FSPath != "" && !pathsEqual(exp.FSPath, rec.Spec.FSPath) {
+			} else if exp.FSPath == "" || !pathsEqual(exp.FSPath, rec.Spec.FSPath) {
 				report.ProtocolRootMismatch = true
+			} else if b.rootIdentityMismatch(rec, proto, exp.RootFileID, exp.ResourceID, exp.OwnershipToken, exp.OwnershipGeneration) {
+				report.ProtocolRootMismatch = true
+			} else if exp.Identity != rec.Spec.Identity || !accessModeOK(proto, exp.AccessMode, rec.Spec.AccessMode, b.strictOwnership()) {
+				report.IdentityDrift = true
+				protocolDrift[proto] = true
 			}
 		case ProtocolSMB:
 			share, err := b.getSMBShare(ctx, rec.Spec.SMBShareName)
@@ -1378,8 +2314,13 @@ func (b *Binder) ReconcileDataset(ctx context.Context, datasetID string, repair 
 			}
 			if share == nil {
 				missing[proto] = true
-			} else if share.FSPath != "" && !pathsEqual(share.FSPath, rec.Spec.FSPath) {
+			} else if share.FSPath == "" || !pathsEqual(share.FSPath, rec.Spec.FSPath) {
 				report.ProtocolRootMismatch = true
+			} else if b.rootIdentityMismatch(rec, proto, share.RootFileID, share.ResourceID, share.OwnershipToken, share.OwnershipGeneration) {
+				report.ProtocolRootMismatch = true
+			} else if share.Identity != rec.Spec.Identity || !accessModeOK(proto, share.AccessMode, rec.Spec.AccessMode, b.strictOwnership()) {
+				report.IdentityDrift = true
+				protocolDrift[proto] = true
 			}
 		}
 	}
@@ -1402,12 +2343,13 @@ func (b *Binder) ReconcileDataset(ctx context.Context, datasetID string, repair 
 		return report, nil
 	}
 
-	// Safe repairs only. Any failure aborts and reports the error.
+	// Safe repairs only, and only on Active bindings. Any failure aborts and
+	// reports the error.
 	if report.DirectoryDrift {
 		// Missing directory is not a safe repair (would risk recreating over
 		// deleted data). Leave it reported for the caller.
 	} else {
-		if report.IdentityDrift {
+		if report.IdentityDrift && dir != nil && !identityMatches(dir, rec.Spec.Identity, rec.Spec.Identity.DefaultMode) {
 			if err := b.backend.SetPermissions(ctx, rec.FileID, rec.Spec.Identity.DefaultMode, rec.Spec.Identity.UID, rec.Spec.Identity.GID, rec.Spec.Identity.AuthID); err != nil {
 				return report, fmt.Errorf("dataset: repair permissions: %w", err)
 			}
@@ -1431,25 +2373,87 @@ func (b *Binder) ReconcileDataset(ctx context.Context, datasetID string, repair 
 			}
 			report.Repaired = true
 		}
-		for _, proto := range report.MissingProtocols {
+		repairedIDs := make(map[string]string)
+		for _, proto := range []string{ProtocolS3, ProtocolNFS, ProtocolSMB} {
+			if !missing[proto] && !protocolDrift[proto] {
+				continue
+			}
 			switch proto {
 			case ProtocolS3:
 				if err := b.backend.EnsureBucket(ctx, rec.Spec.BucketName, rec.Spec.FSPath, rec.Spec.AccessMode, rec.Spec.Identity); err != nil {
 					return report, fmt.Errorf("dataset: repair bucket %q: %w", rec.Spec.BucketName, err)
 				}
+				if err := b.stampOwnership(ctx, "bucket", rec.Spec.BucketName, rec.OwnershipMarker, rec.OwnershipGeneration); err != nil {
+					return report, fmt.Errorf("dataset: repair bucket ownership %q: %w", rec.Spec.BucketName, err)
+				}
+				if live, err := b.getBucket(ctx, rec.Spec.BucketName); err == nil && live != nil && live.ResourceID != "" {
+					repairedIDs[proto] = live.ResourceID
+				}
 			case ProtocolNFS:
 				if err := b.backend.EnsureNFSExport(ctx, rec.Spec.NFSExportPath, rec.Spec.FSPath, rec.Spec.Identity); err != nil {
 					return report, fmt.Errorf("dataset: repair nfs export %q: %w", rec.Spec.NFSExportPath, err)
+				}
+				if err := b.stampOwnership(ctx, "nfs", rec.Spec.NFSExportPath, rec.OwnershipMarker, rec.OwnershipGeneration); err != nil {
+					return report, fmt.Errorf("dataset: repair nfs export ownership %q: %w", rec.Spec.NFSExportPath, err)
+				}
+				if live, err := b.getNFSExport(ctx, rec.Spec.NFSExportPath); err == nil && live != nil && live.ResourceID != "" {
+					repairedIDs[proto] = live.ResourceID
 				}
 			case ProtocolSMB:
 				if err := b.backend.EnsureSMBShare(ctx, rec.Spec.SMBShareName, rec.Spec.FSPath, rec.Spec.Identity); err != nil {
 					return report, fmt.Errorf("dataset: repair smb share %q: %w", rec.Spec.SMBShareName, err)
 				}
+				if err := b.stampOwnership(ctx, "smb", rec.Spec.SMBShareName, rec.OwnershipMarker, rec.OwnershipGeneration); err != nil {
+					return report, fmt.Errorf("dataset: repair smb share ownership %q: %w", rec.Spec.SMBShareName, err)
+				}
+				if live, err := b.getSMBShare(ctx, rec.Spec.SMBShareName); err == nil && live != nil && live.ResourceID != "" {
+					repairedIDs[proto] = live.ResourceID
+				}
 			}
 			report.Repaired = true
 		}
+		if len(repairedIDs) > 0 {
+			if err := b.casRecord(ctx, rec, func(next *BindingRecord) {
+				if next.ResourceIDs == nil {
+					next.ResourceIDs = map[string]string{}
+				}
+				for k, v := range repairedIDs {
+					next.ResourceIDs[k] = v
+				}
+			}); err != nil {
+				return report, fmt.Errorf("dataset: persist repaired protocol ids: %w", err)
+			}
+		}
 	}
 	return report, nil
+}
+
+func (b *Binder) rootIdentityMismatch(rec *BindingRecord, proto, rootID, resourceID, marker, generation string) bool {
+	strict := b.strictOwnership()
+	if rootID != "" && rec.FileID != "" && rootID != rec.FileID {
+		return true
+	}
+	if strict && rootID != rec.FileID {
+		return true
+	}
+	if saved := rec.ResourceIDs[proto]; saved != "" {
+		if resourceID == "" || resourceID != saved {
+			return true
+		}
+	} else if strict && resourceID != "" {
+		return true
+	}
+	if strict || marker != "" {
+		if marker == "" || rec.OwnershipMarker == "" || marker != rec.OwnershipMarker {
+			return true
+		}
+	}
+	if strict || generation != "" {
+		if generation == "" || rec.OwnershipGeneration == "" || generation != rec.OwnershipGeneration {
+			return true
+		}
+	}
+	return false
 }
 
 // UnbindOptions controls protocol-scoped or full dataset unbind.
@@ -1459,12 +2463,49 @@ type UnbindOptions struct {
 	// any other protocol remains bound.
 	Protocol string
 	// DeleteData allows deletion of the shared directory on full unbind.
-	// It never deletes the directory while another protocol remains active.
+	// It never deletes the directory while another protocol remains active,
+	// and it never deletes an adopted directory unless separate authorization
+	// has been persisted (see AuthorizeAdoptedDataDeletion).
 	DeleteData bool
+	// AuthorizeDeleteAdopted records explicit authorization to delete a
+	// directory that was adopted rather than created by this binding.
+	AuthorizeDeleteAdopted bool
+}
+
+// AuthorizeAdoptedDataDeletion persists explicit authorization to delete an
+// adopted directory. It is intentionally separate from BindDataset so proof
+// of ownership and authorization to destroy adopted data are distinct steps.
+func (b *Binder) AuthorizeAdoptedDataDeletion(ctx context.Context, datasetID string) error {
+	ctx = normalizeCtx(ctx)
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if err := b.checkBackend(); err != nil {
+		return err
+	}
+	if err := validateDatasetID(datasetID); err != nil {
+		return err
+	}
+	unlock := b.lockDataset(datasetID)
+	defer unlock()
+	rec, err := b.store.Get(ctx, datasetID)
+	if err != nil {
+		return err
+	}
+	if !rec.Adopted {
+		return nil
+	}
+	if rec.DeleteAuthorized {
+		return nil
+	}
+	return b.casRecord(ctx, rec, func(next *BindingRecord) {
+		next.DeleteAuthorized = true
+	})
 }
 
 // UnbindDataset detaches a protocol or tears down a dataset binding.
 func (b *Binder) UnbindDataset(ctx context.Context, datasetID string, opts UnbindOptions) error {
+	ctx = normalizeCtx(ctx)
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
@@ -1492,19 +2533,31 @@ func (b *Binder) UnbindDataset(ctx context.Context, datasetID string, opts Unbin
 	if rec.State == StateCreating {
 		return fmt.Errorf("%w: dataset %s state is Creating", ErrBindingInProgress, datasetID)
 	}
+	if rec.State == StateDeleting {
+		// Resume only the persisted operation. DeleteDataIntent and progress
+		// are never changed by a retry's options (except explicit adoption
+		// authorization, which is additive and persisted).
+		if opts.AuthorizeDeleteAdopted && rec.Adopted && !rec.DeleteAuthorized {
+			if err := b.casRecord(ctx, rec, func(next *BindingRecord) {
+				next.DeleteAuthorized = true
+			}); err != nil {
+				return err
+			}
+		}
+		return b.runUnbind(ctx, rec)
+	}
 
 	if proto != "" {
-		return b.unbindProtocol(ctx, rec, proto, opts)
+		return b.beginUnbindProtocol(ctx, rec, proto, opts)
 	}
-	return b.unbindAll(ctx, rec, opts.DeleteData)
+	return b.beginUnbindAll(ctx, rec, opts)
 }
 
-func (b *Binder) unbindProtocol(ctx context.Context, rec *BindingRecord, proto string, opts UnbindOptions) error {
+func (b *Binder) beginUnbindProtocol(ctx context.Context, rec *BindingRecord, proto string, opts UnbindOptions) error {
 	count := rec.ActiveProtocols[proto]
 	if count <= 0 {
 		return fmt.Errorf("%w: dataset %s protocol %s", ErrProtocolNotBound, rec.DatasetID, proto)
 	}
-
 	active := cloneActive(rec.ActiveProtocols)
 	active[proto]--
 	if active[proto] <= 0 {
@@ -1514,152 +2567,338 @@ func (b *Binder) unbindProtocol(ctx context.Context, rec *BindingRecord, proto s
 	// If another reference to the same protocol remains, only update the
 	// refcount and leave the backend protocol binding in place.
 	if active[proto] > 0 {
-		next := rec.Clone()
-		next.ActiveProtocols = active
-		next.Revision = rec.Revision + 1
-		next.UpdatedAt = b.now()
-		return b.store.CompareAndSwap(ctx, rec.DatasetID, rec.Revision, next)
+		return b.casRecord(ctx, rec, func(next *BindingRecord) {
+			next.ActiveProtocols = active
+		})
 	}
 
-	now := b.now()
-	deleting := rec.Clone()
-	deleting.State = StateDeleting
-	deleting.Revision = rec.Revision + 1
-	deleting.UpdatedAt = now
-	if err := b.store.CompareAndSwap(ctx, rec.DatasetID, rec.Revision, deleting); err != nil {
+	lastProtocol := len(active) == 0
+	deleteData := lastProtocol && opts.DeleteData
+	if deleteData && rec.Adopted && !rec.DeleteAuthorized && !opts.AuthorizeDeleteAdopted {
+		return ErrDeleteNotAuthorized
+	}
+	if err := b.casRecord(ctx, rec, func(next *BindingRecord) {
+		next.State = StateDeleting
+		next.DeleteProtocols = []string{proto}
+		next.DeleteProgress = nil
+		next.DeleteSharedSteps = nil
+		next.DeleteDataIntent = deleteData
+		if opts.AuthorizeDeleteAdopted && rec.Adopted {
+			next.DeleteAuthorized = true
+		}
+	}); err != nil {
 		return err
 	}
-
-	if err := b.deleteProtocol(ctx, rec.Spec, proto); err != nil {
-		// Restore Active state so a retry still sees the protocol.
-		restore := deleting.Clone()
-		restore.State = StateActive
-		restore.Revision = deleting.Revision + 1
-		restore.UpdatedAt = b.now()
-		if restoreErr := b.store.CompareAndSwap(ctx, rec.DatasetID, deleting.Revision, restore); restoreErr != nil {
-			return errors.Join(err, restoreErr)
-		}
-		return err
-	}
-
-	if len(active) > 0 {
-		next := deleting.Clone()
-		next.ActiveProtocols = active
-		next.Spec = removeProtocolSpec(rec.Spec, proto)
-		next.State = StateActive
-		next.Revision = deleting.Revision + 1
-		next.UpdatedAt = b.now()
-		if err := b.store.CompareAndSwap(ctx, rec.DatasetID, deleting.Revision, next); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	// Last remaining protocol detached: shared teardown.
-	return b.finishUnbind(ctx, deleting, opts.DeleteData)
+	return b.runUnbind(ctx, rec)
 }
 
-func (b *Binder) unbindAll(ctx context.Context, rec *BindingRecord, deleteData bool) error {
-	now := b.now()
-	deleting := rec.Clone()
-	deleting.State = StateDeleting
-	deleting.Revision = rec.Revision + 1
-	deleting.UpdatedAt = now
-	if err := b.store.CompareAndSwap(ctx, rec.DatasetID, rec.Revision, deleting); err != nil {
-		return err
+func (b *Binder) beginUnbindAll(ctx context.Context, rec *BindingRecord, opts UnbindOptions) error {
+	if opts.DeleteData && rec.Adopted && !rec.DeleteAuthorized && !opts.AuthorizeDeleteAdopted {
+		return ErrDeleteNotAuthorized
 	}
-
 	active := cloneActive(rec.ActiveProtocols)
 	protocols := protocolOrder(active)
 	if len(protocols) == 0 {
 		protocols = append([]string(nil), rec.Spec.Protocols...)
 	}
-	var detachErrs []error
-	remaining := cloneActive(active)
-	for _, proto := range protocols {
-		if err := b.deleteProtocol(ctx, rec.Spec, proto); err != nil {
-			detachErrs = append(detachErrs, fmt.Errorf("dataset: detach %s: %w", proto, err))
-			continue
+	if err := b.casRecord(ctx, rec, func(next *BindingRecord) {
+		next.State = StateDeleting
+		next.DeleteProtocols = protocols
+		next.DeleteProgress = nil
+		next.DeleteSharedSteps = nil
+		next.DeleteDataIntent = opts.DeleteData
+		if opts.AuthorizeDeleteAdopted && rec.Adopted {
+			next.DeleteAuthorized = true
 		}
-		remaining[proto] = 0
-		delete(remaining, proto)
+	}); err != nil {
+		return err
 	}
-	if len(detachErrs) > 0 {
-		// Persist which protocols were successfully detached so a retry only
-		// attempts the remainder, and keep shared resources intact.
-		next := deleting.Clone()
-		next.ActiveProtocols = remaining
-		next.Revision = deleting.Revision + 1
-		next.UpdatedAt = b.now()
-		if casErr := b.store.CompareAndSwap(ctx, rec.DatasetID, deleting.Revision, next); casErr != nil {
-			detachErrs = append(detachErrs, casErr)
-			return errors.Join(detachErrs...)
-		}
-		return errors.Join(detachErrs...)
-	}
-
-	deleting.ActiveProtocols = map[string]int{}
-	return b.finishUnbind(ctx, deleting, deleteData)
+	return b.runUnbind(ctx, rec)
 }
 
-func (b *Binder) finishUnbind(ctx context.Context, deleting *BindingRecord, deleteData bool) error {
+func (b *Binder) runUnbind(ctx context.Context, rec *BindingRecord) error {
 	var errs []error
-	spec := deleting.Spec
-	// Detach snapshot policy.
-	if spec.SnapshotPolicyID != "" {
-		if err := b.backend.DetachSnapshotPolicy(ctx, deleting.FileID, spec.SnapshotPolicyID); err != nil && !IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("dataset: detach snapshot policy: %w", err))
+
+	// Phase 1: detach every persisted target protocol exactly once.
+	for _, proto := range rec.DeleteProtocols {
+		if hasStep(rec.DeleteProgress, proto) {
+			continue
+		}
+		var err error
+		switch proto {
+		case ProtocolS3:
+			err = b.detachBucketConditional(ctx, rec, rec.Spec.BucketName, false)
+		default:
+			err = b.deleteProtocolConditional(ctx, rec, proto)
+		}
+		if err != nil && !IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("dataset: detach %s: %w", proto, err))
+			// Preserve persisted progress and binding state; do not finish
+			// shared cleanup or touch replacement resources.
+			return errors.Join(errs...)
+		}
+		if err := b.casRecord(ctx, rec, func(next *BindingRecord) {
+			next.DeleteProgress = appendUnique(next.DeleteProgress, proto)
+		}); err != nil {
+			return errors.Join(append(errs, err)...)
 		}
 	}
-	// Delete directory quota.
-	if deleting.FileID != "" {
-		if err := b.backend.DeleteQuota(ctx, deleting.FileID); err != nil && !IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("dataset: delete quota: %w", err))
+
+	// Protocol-scoped unbind that leaves other protocols active returns the
+	// record to Active without shared teardown.
+	remaining := cloneActive(rec.ActiveProtocols)
+	for _, proto := range rec.DeleteProtocols {
+		if remaining[proto] <= 1 {
+			delete(remaining, proto)
+		} else {
+			remaining[proto]--
 		}
 	}
-	if len(errs) > 0 {
-		// Keep record in Deleting state so cleanup can be retried.
-		return errors.Join(errs...)
+	if len(remaining) > 0 {
+		spec := rec.Spec
+		for _, proto := range rec.DeleteProtocols {
+			spec = removeProtocolSpec(spec, proto)
+		}
+		if err := b.casRecord(ctx, rec, func(next *BindingRecord) {
+			next.State = StateActive
+			next.ActiveProtocols = remaining
+			next.Spec = spec
+			next.DeleteProtocols = nil
+			next.DeleteProgress = nil
+			next.DeleteSharedSteps = nil
+			next.DeleteDataIntent = false
+		}); err != nil {
+			return err
+		}
+		return nil
 	}
-	if deleteData && deleting.FileID != "" {
-		if err := b.backend.DeleteDirectory(ctx, deleting.FileID); err != nil && !IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("dataset: delete directory: %w", err))
+
+	// Phase 2: persisted shared teardown steps.
+	steps := []string{"snapshot_policy", "quota"}
+	if rec.DeleteDataIntent {
+		steps = append(steps, "directory")
+	}
+	for _, step := range steps {
+		if hasStep(rec.DeleteSharedSteps, step) {
+			continue
+		}
+		if err := b.verifySharedRootSafe(ctx, rec, step); err != nil {
+			return err
+		}
+		switch step {
+		case "snapshot_policy":
+			if rec.Spec.SnapshotPolicyID != "" && rec.FileID != "" {
+				err := b.backend.DetachSnapshotPolicy(ctx, rec.FileID, rec.Spec.SnapshotPolicyID)
+				if err != nil && !IsNotFound(err) {
+					// Resolve ambiguous detach by read-back.
+					live, gerr := b.getSnapshotPolicy(ctx, rec.FileID)
+					if gerr != nil || live != nil {
+						return fmt.Errorf("dataset: detach snapshot policy: %w", err)
+					}
+				}
+			}
+		case "quota":
+			if rec.FileID != "" {
+				err := b.backend.DeleteQuota(ctx, rec.FileID)
+				if err != nil && !IsNotFound(err) {
+					live, gerr := b.getQuota(ctx, rec.FileID)
+					if gerr != nil || live != nil {
+						return fmt.Errorf("dataset: delete quota: %w", err)
+					}
+				}
+			}
+		case "directory":
+			if rec.Adopted && !rec.DeleteAuthorized {
+				return ErrDeleteNotAuthorized
+			}
+			if rec.FileID != "" {
+				if err := b.deleteDirectoryConditional(ctx, rec); err != nil && !IsNotFound(err) {
+					return fmt.Errorf("dataset: delete directory: %w", err)
+				}
+			}
+		}
+		if err := b.casRecord(ctx, rec, func(next *BindingRecord) {
+			next.DeleteSharedSteps = appendUnique(next.DeleteSharedSteps, step)
+		}); err != nil {
+			return err
 		}
 	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	if err := b.store.Delete(ctx, deleting.DatasetID, deleting.Revision); err != nil && !errors.Is(err, ErrBindingNotFound) {
+
+	if err := b.deleteRecordCommitted(ctx, rec.DatasetID, rec.Revision); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (b *Binder) deleteProtocol(ctx context.Context, spec policy.DatasetBindingSpec, proto string) error {
+func (b *Binder) verifySharedRootSafe(ctx context.Context, rec *BindingRecord, step string) error {
+	if rec.FileID == "" && step == "directory" {
+		return fmt.Errorf("%w: %w: binding has no root file id", ErrRootMismatch, ErrOwnershipUnverified)
+	}
+	live, err := b.getDirectory(ctx, rec.Spec.FSPath)
+	if err != nil {
+		return err
+	}
+	if live == nil {
+		// Directory is already gone; metadata cleanup by recorded file ID is
+		// harmless and conditional directory delete will treat absent as ok.
+		return nil
+	}
+	if live.FileID == "" || live.FileID != rec.FileID {
+		return fmt.Errorf("%w: %w: directory %q was replaced before %s cleanup", ErrRootMismatch, ErrOwnershipUnverified, rec.Spec.FSPath, step)
+	}
+	if b.strictOwnership() || live.OwnershipToken != "" {
+		if live.OwnershipToken == "" || live.OwnershipToken != rec.OwnershipMarker {
+			return fmt.Errorf("%w: %w: directory ownership marker changed before %s cleanup", ErrRootMismatch, ErrOwnershipUnverified, step)
+		}
+	}
+	if b.strictOwnership() || live.OwnershipGeneration != "" {
+		if live.OwnershipGeneration == "" || live.OwnershipGeneration != rec.OwnershipGeneration {
+			return fmt.Errorf("%w: %w: directory ownership generation changed before %s cleanup", ErrRootMismatch, ErrOwnershipUnverified, step)
+		}
+	}
+	return nil
+}
+
+func (b *Binder) deleteProtocolConditional(ctx context.Context, rec *BindingRecord, proto string) error {
 	switch proto {
 	case ProtocolS3:
-		if spec.BucketName == "" {
-			return nil
-		}
-		if err := b.backend.DeleteBucket(ctx, spec.BucketName); err != nil && !IsNotFound(err) {
-			return err
-		}
+		return b.detachBucketConditional(ctx, rec, rec.Spec.BucketName, false)
 	case ProtocolNFS:
-		if spec.NFSExportPath == "" {
+		if rec.Spec.NFSExportPath == "" {
 			return nil
 		}
-		if err := b.backend.DeleteNFSExport(ctx, spec.NFSExportPath); err != nil && !IsNotFound(err) {
-			return err
-		}
+		return b.deleteNFSExportConditional(ctx, rec, rec.Spec.NFSExportPath)
 	case ProtocolSMB:
-		if spec.SMBShareName == "" {
+		if rec.Spec.SMBShareName == "" {
 			return nil
 		}
-		if err := b.backend.DeleteSMBShare(ctx, spec.SMBShareName); err != nil && !IsNotFound(err) {
-			return err
-		}
+		return b.deleteSMBShareConditional(ctx, rec, rec.Spec.SMBShareName)
 	default:
 		return fmt.Errorf("%w: unsupported protocol %q", ErrInvalidSpec, proto)
+	}
+}
+
+func (b *Binder) deleteNFSExportConditional(ctx context.Context, rec *BindingRecord, exportPath string) error {
+	if cd, ok := b.backend.(ConditionalDeleteBackend); ok {
+		err := cd.DeleteNFSExportConditional(ctx, exportPath, rec.OwnershipMarker, rec.OwnershipGeneration, rec.ResourceIDs[ProtocolNFS], rec.FileID)
+		if err == nil || IsNotFound(err) {
+			return nil
+		}
+		// Confirm absent after ambiguous conditional failure.
+		live, gerr := b.getNFSExport(ctx, exportPath)
+		if gerr == nil && live == nil {
+			return nil
+		}
+		return err
+	}
+	live, err := b.getNFSExport(ctx, exportPath)
+	if err != nil {
+		return err
+	}
+	if live == nil {
+		return nil
+	}
+	tmp := &BindingRecord{FileID: rec.FileID, Spec: rec.Spec, OwnershipMarker: rec.OwnershipMarker, OwnershipGeneration: rec.OwnershipGeneration, ResourceIDs: rec.ResourceIDs}
+	if err := b.verifyProtocolLive(ctx, tmp, ProtocolNFS, live); err != nil {
+		return err
+	}
+	if err := b.backend.DeleteNFSExport(ctx, exportPath); err != nil && !IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+func (b *Binder) deleteSMBShareConditional(ctx context.Context, rec *BindingRecord, shareName string) error {
+	if cd, ok := b.backend.(ConditionalDeleteBackend); ok {
+		err := cd.DeleteSMBShareConditional(ctx, shareName, rec.OwnershipMarker, rec.OwnershipGeneration, rec.ResourceIDs[ProtocolSMB], rec.FileID)
+		if err == nil || IsNotFound(err) {
+			return nil
+		}
+		live, gerr := b.getSMBShare(ctx, shareName)
+		if gerr == nil && live == nil {
+			return nil
+		}
+		return err
+	}
+	live, err := b.getSMBShare(ctx, shareName)
+	if err != nil {
+		return err
+	}
+	if live == nil {
+		return nil
+	}
+	tmp := &BindingRecord{FileID: rec.FileID, Spec: rec.Spec, OwnershipMarker: rec.OwnershipMarker, OwnershipGeneration: rec.OwnershipGeneration, ResourceIDs: rec.ResourceIDs}
+	if err := b.verifyProtocolLive(ctx, tmp, ProtocolSMB, live); err != nil {
+		return err
+	}
+	if err := b.backend.DeleteSMBShare(ctx, shareName); err != nil && !IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+func (b *Binder) detachBucketConditional(ctx context.Context, rec *BindingRecord, bucketName string, rollback bool) error {
+	if bucketName == "" {
+		return nil
+	}
+	if cd, ok := b.backend.(ConditionalDeleteBackend); ok {
+		var err error
+		if rollback {
+			err = cd.DeleteBucketConditional(ctx, bucketName, rec.OwnershipMarker, rec.OwnershipGeneration, rec.ResourceIDs[ProtocolS3], rec.FileID)
+		} else {
+			// Bucket detach is registration-only: never delete shared data.
+			err = cd.DetachBucketConditional(ctx, bucketName, rec.OwnershipMarker, rec.OwnershipGeneration, rec.ResourceIDs[ProtocolS3], rec.FileID)
+		}
+		if err == nil || IsNotFound(err) {
+			return nil
+		}
+		live, gerr := b.getBucket(ctx, bucketName)
+		if gerr == nil && live == nil {
+			return nil
+		}
+		return err
+	}
+	live, err := b.getBucket(ctx, bucketName)
+	if err != nil {
+		return err
+	}
+	if live == nil {
+		return nil
+	}
+	tmp := &BindingRecord{FileID: rec.FileID, Spec: rec.Spec, OwnershipMarker: rec.OwnershipMarker, OwnershipGeneration: rec.OwnershipGeneration, ResourceIDs: rec.ResourceIDs}
+	if err := b.verifyProtocolLive(ctx, tmp, ProtocolS3, live); err != nil {
+		return err
+	}
+	if err := b.backend.DeleteBucket(ctx, bucketName); err != nil && !IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+func (b *Binder) deleteDirectoryConditional(ctx context.Context, rec *BindingRecord) error {
+	if cd, ok := b.backend.(ConditionalDeleteBackend); ok {
+		err := cd.DeleteDirectoryConditional(ctx, rec.FileID, rec.OwnershipMarker, rec.OwnershipGeneration)
+		if err == nil || IsNotFound(err) {
+			return nil
+		}
+		live, gerr := b.getDirectory(ctx, rec.Spec.FSPath)
+		if gerr == nil && live == nil {
+			return nil
+		}
+		return err
+	}
+	live, err := b.getDirectory(ctx, rec.Spec.FSPath)
+	if err != nil {
+		return err
+	}
+	if live == nil {
+		return nil
+	}
+	if err := b.verifyDirectoryLive(ctx, rec, live); err != nil {
+		return err
+	}
+	if err := b.backend.DeleteDirectory(ctx, rec.FileID); err != nil && !IsNotFound(err) {
+		return err
 	}
 	return nil
 }
