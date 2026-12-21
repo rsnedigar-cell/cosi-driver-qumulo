@@ -3,6 +3,7 @@ package csidriver
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -29,21 +30,29 @@ const (
 //
 // LoadCheckpoint returns (nil, nil) when restoreID has no checkpoint yet.
 // SaveCheckpoint treats cp.Revision as the revision being replaced (zero for a
-// new checkpoint). On success the store advances cp.Revision to the persisted
-// revision; on a stale revision it returns an error wrapping
-// ErrCheckpointConflict without modifying stored state.
+// new checkpoint, which must also carry an empty Generation). On creation the
+// store assigns a unique Generation. Updates require both the stored Generation
+// and Revision to match. On success the store advances cp.Revision (and
+// cp.Generation on creation) to the persisted values; on a stale or mismatched
+// write it returns an error wrapping ErrCheckpointConflict without modifying
+// stored state.
+//
+// DeleteCheckpoint accepts either the legacy (ctx, restoreID) form or the
+// guarded (ctx, restoreID, generation, revision) form (or a *RestoreCheckpoint
+// carrying the expected generation and revision). Guarded deletes require both
+// values to match the stored checkpoint.
 type CheckpointStore interface {
 	LoadCheckpoint(ctx context.Context, restoreID string) (*RestoreCheckpoint, error)
 	SaveCheckpoint(ctx context.Context, cp *RestoreCheckpoint) error
-	DeleteCheckpoint(ctx context.Context, restoreID string) error
+	DeleteCheckpoint(ctx context.Context, args ...any) error
 }
 
 // CheckpointedEntry is one directory entry returned by ListEntries. Type uses
 // the Core FS_FILE_TYPE_* values (the common "file" and "directory" aliases
-// are accepted too). SHA256, when set, is the lowercase/uppercase hex SHA-256
-// digest of the snapshot file contents; when absent the engine computes the
-// expected digest from the snapshot before comparing CopyFile's streaming
-// digest.
+// are accepted too). SHA256, when set, must be a valid 64-character lowercase
+// hex SHA-256 digest of the snapshot file contents; when absent the engine
+// computes the expected digest from the snapshot before comparing CopyFile's
+// destination-confirmed streaming digest.
 type CheckpointedEntry struct {
 	Name   string
 	Type   string
@@ -55,18 +64,41 @@ type CheckpointedEntry struct {
 	SHA256 string
 }
 
+// CheckpointedDestStat is the destination metadata observed for a file,
+// including its actual parent/name/type and a change version (changeVersion,
+// ETag, or equivalent) that changes whenever content, metadata, or placement
+// changes.
+type CheckpointedDestStat struct {
+	FileID   string
+	ParentID string
+	Name     string
+	Type     string
+	Size     int64
+	Mode     string
+	Owner    string
+	Group    string
+	Version  string
+}
+
 // CheckpointedRestoreIO is the narrow filesystem surface of the checkpointed
 // restore engine. All destination objects are addressed by ID, never by path.
+//
 // EnsureDir must be idempotent: resuming a checkpoint may ask to ensure a
 // directory that was created before the process stopped, and must return its
-// existing destination ID. CopyFile creates the destination file from srcFile
-// under destParentID and streams a SHA-256 digest of the bytes copied.
+// existing destination ID. CopyFile copies srcFile into a new owned temporary
+// file under destParentID and never publishes the final name; it streams a
+// destination-confirmed SHA-256 digest of the bytes copied. CommitFile
+// atomically renames that verified temporary file to parent/name, replacing an
+// uncheckpointed destination file if one exists. RemoveFile discards an owned
+// temporary file.
 type CheckpointedRestoreIO interface {
 	ListEntries(ctx context.Context, snapshotID, dirID string) ([]CheckpointedEntry, error)
 	EnsureDir(ctx context.Context, parentID, name, mode, owner, group string) (string, error)
-	CopyFile(ctx context.Context, snapshotID string, srcFile CheckpointedEntry, destParentID string) (destFileID string, bytesCopied int64, streamSHA256 string, err error)
+	CopyFile(ctx context.Context, snapshotID string, srcFile CheckpointedEntry, destParentID string) (tempFileID string, bytesCopied int64, streamSHA256 string, err error)
+	CommitFile(ctx context.Context, tempFileID, destParentID, name string) (destFileID string, err error)
+	RemoveFile(ctx context.Context, fileID string) error
 	ReadRange(ctx context.Context, snapshotID, fileID string, offset, length int64) ([]byte, error)
-	StatDest(ctx context.Context, fileID string) (size int64, mode, owner, group string, err error)
+	StatDest(ctx context.Context, fileID string) (CheckpointedDestStat, error)
 	VerifyPOSIXACL(ctx context.Context, fileID, mode, owner, group string) error
 }
 
@@ -156,7 +188,21 @@ func cloneRestoreCheckpoint(cp *RestoreCheckpoint) *RestoreCheckpoint {
 			out.CompletedFiles[k] = v
 		}
 	}
+	if cp.CompletedFileInfo != nil {
+		out.CompletedFileInfo = make(map[string]CheckpointedCompletedFile, len(cp.CompletedFileInfo))
+		for k, v := range cp.CompletedFileInfo {
+			out.CompletedFileInfo[k] = v
+		}
+	}
 	return &out
+}
+
+func newCheckpointGeneration() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate checkpoint generation: %w", err)
+	}
+	return hex.EncodeToString(raw[:]), nil
 }
 
 func (m *MemoryCheckpointStore) LoadCheckpoint(ctx context.Context, restoreID string) (*RestoreCheckpoint, error) {
@@ -185,34 +231,108 @@ func (m *MemoryCheckpointStore) SaveCheckpoint(ctx context.Context, cp *RestoreC
 		m.checkpoints = map[string]*RestoreCheckpoint{}
 	}
 	existing, ok := m.checkpoints[cp.RestoreID]
-	var nextRevision int64
 	if !ok {
-		if cp.Revision > 1 {
+		// Initial creation must be unconditional: Revision must be zero and
+		// no caller-supplied Generation is accepted, so a stale writer can
+		// never resurrect a deleted checkpoint under its old identity.
+		if cp.Revision != 0 || cp.Generation != "" {
 			return ErrCheckpointConflict
 		}
-		nextRevision = cp.Revision
-		if nextRevision <= 0 {
-			nextRevision = 1
+		gen, err := newCheckpointGeneration()
+		if err != nil {
+			return err
 		}
-	} else {
-		if cp.Revision != existing.Revision {
-			return ErrCheckpointConflict
-		}
-		nextRevision = existing.Revision + 1
+		stored := cloneRestoreCheckpoint(cp)
+		stored.Generation = gen
+		stored.Revision = 1
+		m.checkpoints[cp.RestoreID] = stored
+		cp.Generation = gen
+		cp.Revision = 1
+		return nil
 	}
+	if cp.Generation == "" || cp.Generation != existing.Generation || cp.Revision != existing.Revision {
+		return ErrCheckpointConflict
+	}
+	nextRevision := existing.Revision + 1
 	stored := cloneRestoreCheckpoint(cp)
+	stored.Generation = existing.Generation
 	stored.Revision = nextRevision
 	m.checkpoints[cp.RestoreID] = stored
+	cp.Generation = existing.Generation
 	cp.Revision = nextRevision
 	return nil
 }
 
-func (m *MemoryCheckpointStore) DeleteCheckpoint(ctx context.Context, restoreID string) error {
+func checkpointDeleteArgs(args []any) (restoreID, generation string, revision int64, guarded bool, err error) {
+	if len(args) == 0 {
+		return "", "", 0, false, fmt.Errorf("%w: delete checkpoint requires a restore ID", errRestoreIncomplete)
+	}
+	if id, ok := args[0].(string); ok {
+		restoreID = id
+		args = args[1:]
+	} else if cp, ok := args[0].(*RestoreCheckpoint); ok && cp != nil {
+		restoreID = cp.RestoreID
+		generation, revision, guarded = cp.Generation, cp.Revision, true
+		args = args[1:]
+	} else if cp, ok := args[0].(RestoreCheckpoint); ok {
+		restoreID = cp.RestoreID
+		generation, revision, guarded = cp.Generation, cp.Revision, true
+		args = args[1:]
+	} else {
+		return "", "", 0, false, fmt.Errorf("%w: invalid delete checkpoint identity", errRestoreIncomplete)
+	}
+	if restoreID == "" {
+		return "", "", 0, false, fmt.Errorf("%w: delete checkpoint requires a restore ID", errRestoreIncomplete)
+	}
+	switch len(args) {
+	case 0:
+		return restoreID, generation, revision, guarded, nil
+	case 1:
+		cp, ok := args[0].(*RestoreCheckpoint)
+		if !ok || cp == nil {
+			if val, ok := args[0].(RestoreCheckpoint); ok {
+				cp = &val
+			} else {
+				return "", "", 0, false, fmt.Errorf("%w: invalid delete checkpoint guard", errRestoreIncomplete)
+			}
+		}
+		return restoreID, cp.Generation, cp.Revision, true, nil
+	case 2:
+		gen, ok := args[0].(string)
+		if !ok {
+			return "", "", 0, false, fmt.Errorf("%w: invalid delete checkpoint generation", errRestoreIncomplete)
+		}
+		switch v := args[1].(type) {
+		case int64:
+			return restoreID, gen, v, true, nil
+		case int:
+			return restoreID, gen, int64(v), true, nil
+		case int32:
+			return restoreID, gen, int64(v), true, nil
+		default:
+			return "", "", 0, false, fmt.Errorf("%w: invalid delete checkpoint revision", errRestoreIncomplete)
+		}
+	default:
+		return "", "", 0, false, fmt.Errorf("%w: invalid delete checkpoint guard", errRestoreIncomplete)
+	}
+}
+
+func (m *MemoryCheckpointStore) DeleteCheckpoint(ctx context.Context, args ...any) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	restoreID, generation, revision, guarded, err := checkpointDeleteArgs(args)
+	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if guarded {
+		existing, ok := m.checkpoints[restoreID]
+		if !ok || existing.Generation != generation || existing.Revision != revision {
+			return ErrCheckpointConflict
+		}
+	}
 	delete(m.checkpoints, restoreID)
 	return nil
 }
@@ -275,6 +395,7 @@ func (e *CheckpointedRestoreEngine) Restore(ctx context.Context, req Checkpointe
 		return nil, fmt.Errorf("load restore checkpoint: %w", err)
 	}
 	resumed := existing != nil
+	repairedVerifyMode := false
 	cp := cloneRestoreCheckpoint(existing)
 	if cp == nil {
 		cp = &RestoreCheckpoint{
@@ -294,12 +415,19 @@ func (e *CheckpointedRestoreEngine) Restore(ctx context.Context, req Checkpointe
 			cp.SourceDirID != req.SourceDirID || cp.DestDirID != req.DestDirID {
 			return nil, fmt.Errorf("%w: restore checkpoint identity does not match request", errRestoreIncomplete)
 		}
+		if !validFileIDToken(cp.Generation) {
+			return nil, fmt.Errorf("%w: restore checkpoint has no usable generation", errRestoreIncomplete)
+		}
 		if cp.VerifyMode == "" {
+			// A checkpoint without a recorded mode cannot claim that prior
+			// completed files were verified; adopt the requested mode and
+			// re-run the selected verifier for every resumed completed file.
 			cp.VerifyMode = cfg.VerifyMode
+			repairedVerifyMode = true
 		} else if cp.VerifyMode != cfg.VerifyMode {
 			return nil, fmt.Errorf("%w: restore checkpoint verify mode %q differs from requested %q", errRestoreIncomplete, cp.VerifyMode, cfg.VerifyMode)
 		}
-		if cp.Revision < 0 || cp.FilesRestored < 0 || cp.BytesRestored < 0 {
+		if cp.Revision <= 0 || cp.FilesRestored < 0 || cp.BytesRestored < 0 {
 			return nil, fmt.Errorf("%w: restore checkpoint has invalid counters", errRestoreIncomplete)
 		}
 		if cp.CompletedFiles == nil {
@@ -308,6 +436,24 @@ func (e *CheckpointedRestoreEngine) Restore(ctx context.Context, req Checkpointe
 		for src, dst := range cp.CompletedFiles {
 			if !validFileIDToken(src) || !validFileIDToken(dst) {
 				return nil, fmt.Errorf("%w: restore checkpoint has invalid completed file entry", errRestoreIncomplete)
+			}
+			if binding, ok := cp.CompletedFileInfo[src]; ok {
+				if binding.FileID != dst || !validFileIDToken(binding.FileID) || !validFileIDToken(binding.ParentID) ||
+					!restorableName(binding.Name) || binding.Size < 0 {
+					return nil, fmt.Errorf("%w: restore checkpoint has invalid completed file binding", errRestoreIncomplete)
+				}
+				file, dir := checkpointEntryKind(binding.Type)
+				if !file || dir {
+					return nil, fmt.Errorf("%w: restore checkpoint binding for %s has invalid type %q", errRestoreIncomplete, src, binding.Type)
+				}
+				if binding.SHA256 != "" && !isLowerHex(binding.SHA256, 64) {
+					return nil, fmt.Errorf("%w: restore checkpoint binding for %s has malformed SHA-256 digest", errRestoreIncomplete, src)
+				}
+			}
+		}
+		for src := range cp.CompletedFileInfo {
+			if _, ok := cp.CompletedFiles[src]; !ok {
+				return nil, fmt.Errorf("%w: restore checkpoint has binding for incomplete file", errRestoreIncomplete)
 			}
 		}
 	}
@@ -320,12 +466,17 @@ func (e *CheckpointedRestoreEngine) Restore(ctx context.Context, req Checkpointe
 		cfg:               cfg,
 		req:               req,
 		cp:                cp,
-		dirty:             !resumed,
+		dirty:             !resumed || repairedVerifyMode,
 		cancel:            cancel,
 		sem:               make(chan struct{}, cfg.MaxWorkers),
 		seenSourceEntries: map[string]string{},
 	}
-
+	if !resumed {
+		cp.VerifyMode = cfg.VerifyMode
+	}
+	if err := r.checkGate(runCtx); err != nil {
+		return nil, err
+	}
 	walkErr := r.walk(runCtx, req.SourceDirID, req.DestDirID, checkpointDestPath(req))
 	if walkErr != nil {
 		r.fail(walkErr)
@@ -402,6 +553,9 @@ func (r *checkpointedRestoreRun) firstError() error {
 }
 
 func (r *checkpointedRestoreRun) checkGate(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.cfg.Gate == nil {
 		return nil
 	}
@@ -415,9 +569,21 @@ func (r *checkpointedRestoreRun) checkGate(ctx context.Context) error {
 	}
 	if err := r.cfg.Gate(); err != nil {
 		r.gateErr = fmt.Errorf("restore gate: %w", err)
+		if r.cancel != nil {
+			r.cancel()
+		}
 		return r.gateErr
 	}
 	return nil
+}
+
+// beforeMutation enforces ownership and cancellation immediately before every
+// backend mutation.
+func (r *checkpointedRestoreRun) beforeMutation(ctx context.Context) error {
+	if err := r.checkGate(ctx); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // saveCheckpointLocked persists the checkpoint via optimistic CAS. The caller
@@ -426,9 +592,16 @@ func (r *checkpointedRestoreRun) saveCheckpointLocked(ctx context.Context) error
 	snapshot := cloneRestoreCheckpoint(r.cp)
 	snapshot.UpdatedAt = time.Now().UTC()
 	r.cp.UpdatedAt = snapshot.UpdatedAt
+	if err := r.beforeMutation(ctx); err != nil {
+		return err
+	}
 	if err := r.store.SaveCheckpoint(ctx, snapshot); err != nil {
 		return fmt.Errorf("save restore checkpoint: %w", err)
 	}
+	if snapshot.Generation == "" || snapshot.Revision <= 0 {
+		return fmt.Errorf("%w: checkpoint store did not assign generation and revision", errRestoreIncomplete)
+	}
+	r.cp.Generation = snapshot.Generation
 	r.cp.Revision = snapshot.Revision
 	r.dirty = false
 	r.sinceCheckpoint = 0
@@ -474,10 +647,7 @@ func (r *checkpointedRestoreRun) walk(ctx context.Context, srcDirID, destDirID, 
 			if !validFileIDToken(entry.ID) {
 				return fmt.Errorf("%w: directory %s has no usable file ID", errRestoreIncomplete, fullPath)
 			}
-			if err := r.checkGate(ctx); err != nil {
-				return err
-			}
-			if err := ctx.Err(); err != nil {
+			if err := r.beforeMutation(ctx); err != nil {
 				return err
 			}
 			childDestID, err := r.io.EnsureDir(ctx, destDirID, entry.Name, entry.Mode, entry.Owner, entry.Group)
@@ -506,7 +676,7 @@ func (r *checkpointedRestoreRun) walk(ctx context.Context, srcDirID, destDirID, 
 			destFileID, completed := r.cp.CompletedFiles[entry.ID]
 			r.cpMu.Unlock()
 			if completed {
-				if err := r.verifyResumedFile(ctx, entry, destFileID, fullPath); err != nil {
+				if err := r.verifyResumedFile(ctx, entry, destFileID, destDirID, fullPath); err != nil {
 					return err
 				}
 				r.cpMu.Lock()
@@ -524,33 +694,103 @@ func (r *checkpointedRestoreRun) walk(ctx context.Context, srcDirID, destDirID, 
 	return nil
 }
 
-func (r *checkpointedRestoreRun) verifyResumedFile(ctx context.Context, entry CheckpointedEntry, destFileID, fullPath string) error {
-	if !validFileIDToken(destFileID) {
+func (r *checkpointedRestoreRun) verifyResumedFile(ctx context.Context, entry CheckpointedEntry, destFileID, parentDestID, fullPath string) error {
+	if !validFileIDToken(destFileID) || !validFileIDToken(parentDestID) {
 		return fmt.Errorf("%w: completed file %s has no usable file ID", errRestoreIncomplete, fullPath)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	size, mode, owner, group, err := r.io.StatDest(ctx, destFileID)
+	stat, err := r.io.StatDest(ctx, destFileID)
 	if err != nil {
 		return fmt.Errorf("%w: completed file %s no longer exists or cannot be verified: %w", errRestoreIncomplete, fullPath, err)
 	}
-	if size != entry.Size || mode != entry.Mode || owner != entry.Owner || group != entry.Group {
-		return fmt.Errorf("%w: completed file %s changed since checkpoint (size %d vs %d, mode %q vs %q)", errRestoreIncomplete, fullPath, size, entry.Size, mode, entry.Mode)
+	if stat.FileID != "" && stat.FileID != destFileID {
+		return fmt.Errorf("%w: completed file %s identity changed", errRestoreIncomplete, fullPath)
 	}
+	file, dir := checkpointEntryKind(stat.Type)
+	if !file || dir {
+		return fmt.Errorf("%w: completed file %s is no longer a regular file (type %q)", errRestoreIncomplete, fullPath, stat.Type)
+	}
+	if stat.ParentID != parentDestID || stat.Name != entry.Name {
+		return fmt.Errorf("%w: completed file %s moved since checkpoint (parent %s->%s, name %q->%q)", errRestoreIncomplete, fullPath, parentDestID, stat.ParentID, entry.Name, stat.Name)
+	}
+	if stat.Size != entry.Size || stat.Mode != entry.Mode || stat.Owner != entry.Owner || stat.Group != entry.Group {
+		return fmt.Errorf("%w: completed file %s changed since checkpoint (size %d vs %d, mode %q vs %q)", errRestoreIncomplete, fullPath, stat.Size, entry.Size, stat.Mode, entry.Mode)
+	}
+
+	r.cpMu.Lock()
+	binding, hasBinding := r.cp.CompletedFileInfo[entry.ID]
+	r.cpMu.Unlock()
+	if hasBinding {
+		bindingFile, bindingDir := checkpointEntryKind(binding.Type)
+		if !bindingFile || bindingDir || binding.FileID != destFileID ||
+			binding.ParentID != stat.ParentID || binding.Name != stat.Name ||
+			binding.Size != entry.Size || binding.Mode != entry.Mode ||
+			binding.Owner != entry.Owner || binding.Group != entry.Group {
+			return fmt.Errorf("%w: completed file %s binding does not match destination", errRestoreIncomplete, fullPath)
+		}
+	}
+
 	if err := r.io.VerifyPOSIXACL(ctx, destFileID, entry.Mode, entry.Owner, entry.Group); err != nil {
 		return fmt.Errorf("verify POSIX ACL for completed file %s: %w", fullPath, err)
+	}
+	// A missing binding or version, or a version that differs from the one
+	// recorded at completion, cannot prove the bytes are unchanged. Re-run the
+	// selected verifier unconditionally so silent same-size corruption is also
+	// caught even if a backend reports an unchanged version.
+	verifiedSHA := ""
+	switch r.cfg.VerifyMode {
+	case VerifyModeSampled:
+		err = r.verifySampled(ctx, entry, destFileID, fullPath)
+	case VerifyModeChecksum:
+		verifiedSHA, err = r.verifyResumedChecksum(ctx, entry, destFileID, binding, hasBinding, fullPath)
+	case VerifyModeFull:
+		err = r.verifyFull(ctx, entry, destFileID, fullPath)
+	default:
+		err = fmt.Errorf("%w: unsupported restore verify mode %q", errRestoreIncomplete, r.cfg.VerifyMode)
+	}
+	if err != nil {
+		return err
+	}
+
+	updated := CheckpointedCompletedFile{
+		FileID:   destFileID,
+		ParentID: stat.ParentID,
+		Name:     stat.Name,
+		Type:     stat.Type,
+		Size:     stat.Size,
+		Mode:     stat.Mode,
+		Owner:    stat.Owner,
+		Group:    stat.Group,
+		Version:  stat.Version,
+		SHA256:   verifiedSHA,
+	}
+	r.cpMu.Lock()
+	defer r.cpMu.Unlock()
+	if _, ok := r.cp.CompletedFiles[entry.ID]; !ok {
+		return fmt.Errorf("%w: completed file %s disappeared from checkpoint", errRestoreIncomplete, fullPath)
+	}
+	if existing, ok := r.cp.CompletedFileInfo[entry.ID]; !ok || existing != updated {
+		if r.cp.CompletedFileInfo == nil {
+			r.cp.CompletedFileInfo = map[string]CheckpointedCompletedFile{}
+		}
+		r.cp.CompletedFileInfo[entry.ID] = updated
+		r.dirty = true
 	}
 	return nil
 }
 
 func (r *checkpointedRestoreRun) submitFile(ctx context.Context, parentDestID, fullPath string, entry CheckpointedEntry) error {
+	if err := r.beforeMutation(ctx); err != nil {
+		return err
+	}
 	select {
 	case r.sem <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := r.beforeMutation(ctx); err != nil {
 		<-r.sem
 		return err
 	}
@@ -566,42 +806,58 @@ func (r *checkpointedRestoreRun) submitFile(ctx context.Context, parentDestID, f
 }
 
 func (r *checkpointedRestoreRun) processFile(ctx context.Context, parentDestID, fullPath string, entry CheckpointedEntry) error {
-	if err := ctx.Err(); err != nil {
+	if err := r.beforeMutation(ctx); err != nil {
 		return err
 	}
-	if err := r.checkGate(ctx); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	destFileID, bytesCopied, streamSHA256, err := r.io.CopyFile(ctx, r.req.SnapshotID, entry, parentDestID)
+	tempFileID, bytesCopied, streamSHA256, err := r.io.CopyFile(ctx, r.req.SnapshotID, entry, parentDestID)
 	if err != nil {
 		return fmt.Errorf("copy restored file %s: %w", fullPath, err)
 	}
-	if !validFileIDToken(destFileID) {
+	if !validFileIDToken(tempFileID) {
 		return fmt.Errorf("%w: copy of %s returned no usable file ID", errRestoreIncomplete, fullPath)
 	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if err := r.beforeMutation(ctx); err != nil {
+			// Ownership is gone; do not perform further destination writes.
+			return
+		}
+		_ = r.io.RemoveFile(ctx, tempFileID)
+	}()
 	if bytesCopied != entry.Size {
 		return fmt.Errorf("%w: copy of %s transferred %d bytes, snapshot has %d", errRestoreIncomplete, fullPath, bytesCopied, entry.Size)
 	}
-	size, mode, owner, group, err := r.io.StatDest(ctx, destFileID)
+	tempStat, err := r.io.StatDest(ctx, tempFileID)
 	if err != nil {
 		return fmt.Errorf("%w: stat restored file %s: %w", errRestoreIncomplete, fullPath, err)
 	}
-	if size != entry.Size || mode != entry.Mode || owner != entry.Owner || group != entry.Group {
+	if tempStat.FileID != "" && tempStat.FileID != tempFileID {
+		return fmt.Errorf("%w: staged copy of %s has unexpected identity", errRestoreIncomplete, fullPath)
+	}
+	file, dir := checkpointEntryKind(tempStat.Type)
+	if !file || dir || tempStat.ParentID != parentDestID {
+		return fmt.Errorf("%w: staged copy of %s has invalid placement or type", errRestoreIncomplete, fullPath)
+	}
+	if tempStat.Size != entry.Size || tempStat.Mode != entry.Mode || tempStat.Owner != entry.Owner || tempStat.Group != entry.Group {
 		return fmt.Errorf("%w: restored metadata or size differs for %s", errRestoreIncomplete, fullPath)
 	}
-	if err := r.io.VerifyPOSIXACL(ctx, destFileID, entry.Mode, entry.Owner, entry.Group); err != nil {
+	if err := r.io.VerifyPOSIXACL(ctx, tempFileID, entry.Mode, entry.Owner, entry.Group); err != nil {
 		return fmt.Errorf("verify POSIX ACL for %s: %w", fullPath, err)
 	}
+	verifiedSHA := ""
 	switch r.cfg.VerifyMode {
 	case VerifyModeSampled:
-		err = r.verifySampled(ctx, entry, destFileID, fullPath)
+		err = r.verifySampled(ctx, entry, tempFileID, fullPath)
 	case VerifyModeChecksum:
-		err = r.verifyChecksum(ctx, entry, destFileID, streamSHA256, fullPath)
+		err = r.verifyChecksum(ctx, entry, tempFileID, streamSHA256, fullPath)
+		if err == nil {
+			verifiedSHA = streamSHA256
+		}
 	case VerifyModeFull:
-		err = r.verifyFull(ctx, entry, destFileID, fullPath)
+		err = r.verifyFull(ctx, entry, tempFileID, fullPath)
 	default:
 		err = fmt.Errorf("%w: unsupported restore verify mode %q", errRestoreIncomplete, r.cfg.VerifyMode)
 	}
@@ -609,15 +865,59 @@ func (r *checkpointedRestoreRun) processFile(ctx context.Context, parentDestID, 
 		return err
 	}
 
+	if err := r.beforeMutation(ctx); err != nil {
+		return err
+	}
+	destFileID, err := r.io.CommitFile(ctx, tempFileID, parentDestID, entry.Name)
+	if err != nil {
+		return fmt.Errorf("commit restored file %s: %w", fullPath, err)
+	}
+	committed = true
+	if !validFileIDToken(destFileID) {
+		return fmt.Errorf("%w: commit of %s returned no usable file ID", errRestoreIncomplete, fullPath)
+	}
+	finalStat, err := r.io.StatDest(ctx, destFileID)
+	if err != nil {
+		return fmt.Errorf("%w: stat committed file %s: %w", errRestoreIncomplete, fullPath, err)
+	}
+	if finalStat.FileID != "" && finalStat.FileID != destFileID {
+		return fmt.Errorf("%w: committed file %s identity mismatch", errRestoreIncomplete, fullPath)
+	}
+	file, dir = checkpointEntryKind(finalStat.Type)
+	if !file || dir || finalStat.ParentID != parentDestID || finalStat.Name != entry.Name {
+		return fmt.Errorf("%w: committed file %s has invalid placement or type", errRestoreIncomplete, fullPath)
+	}
+	if finalStat.Size != entry.Size || finalStat.Mode != entry.Mode || finalStat.Owner != entry.Owner || finalStat.Group != entry.Group {
+		return fmt.Errorf("%w: committed metadata or size differs for %s", errRestoreIncomplete, fullPath)
+	}
+	if err := r.io.VerifyPOSIXACL(ctx, destFileID, entry.Mode, entry.Owner, entry.Group); err != nil {
+		return fmt.Errorf("verify POSIX ACL for committed file %s: %w", fullPath, err)
+	}
+
 	r.cpMu.Lock()
 	defer r.cpMu.Unlock()
 	if r.cp.CompletedFiles == nil {
 		r.cp.CompletedFiles = map[string]string{}
 	}
+	if r.cp.CompletedFileInfo == nil {
+		r.cp.CompletedFileInfo = map[string]CheckpointedCompletedFile{}
+	}
 	if _, exists := r.cp.CompletedFiles[entry.ID]; exists {
 		return fmt.Errorf("%w: snapshot file %s was completed twice", errRestoreIncomplete, fullPath)
 	}
 	r.cp.CompletedFiles[entry.ID] = destFileID
+	r.cp.CompletedFileInfo[entry.ID] = CheckpointedCompletedFile{
+		FileID:   destFileID,
+		ParentID: finalStat.ParentID,
+		Name:     finalStat.Name,
+		Type:     finalStat.Type,
+		Size:     finalStat.Size,
+		Mode:     finalStat.Mode,
+		Owner:    finalStat.Owner,
+		Group:    finalStat.Group,
+		Version:  finalStat.Version,
+		SHA256:   verifiedSHA,
+	}
 	r.cp.FilesRestored++
 	r.cp.BytesRestored += entry.Size
 	r.cp.UpdatedAt = time.Now().UTC()
@@ -703,41 +1003,105 @@ func (r *checkpointedRestoreRun) verifySampled(ctx context.Context, entry Checkp
 	return nil
 }
 
+func (r *checkpointedRestoreRun) expectedSourceSHA256(ctx context.Context, entry CheckpointedEntry, fullPath string) (string, error) {
+	if entry.SHA256 != "" {
+		if !isLowerHex(entry.SHA256, 64) {
+			return "", fmt.Errorf("%w: snapshot SHA-256 digest for %s is not 64-character lowercase hex", errRestoreIncomplete, fullPath)
+		}
+		return entry.SHA256, nil
+	}
+	// No digest in the listing metadata: hash the snapshot source in bounded
+	// chunks. This never reads the restored destination back.
+	h := sha256.New()
+	chunk := r.cfg.SampleChunkBytes
+	if chunk <= 0 {
+		chunk = DefaultSampleChunkBytes
+	}
+	for off := int64(0); off < entry.Size; {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n := min(chunk, entry.Size-off)
+		data, err := r.io.ReadRange(ctx, r.req.SnapshotID, entry.ID, off, n)
+		if err != nil {
+			return "", fmt.Errorf("read snapshot range for checksum of %s: %w", fullPath, err)
+		}
+		if int64(len(data)) != n {
+			return "", fmt.Errorf("%w: snapshot checksum read for %s was short at offset %d", errRestoreIncomplete, fullPath, off)
+		}
+		h.Write(data)
+		off += n
+	}
+	expected := hex.EncodeToString(h.Sum(nil))
+	if !isLowerHex(expected, 64) {
+		return "", fmt.Errorf("%w: computed snapshot SHA-256 digest for %s is malformed", errRestoreIncomplete, fullPath)
+	}
+	return expected, nil
+}
+
 func (r *checkpointedRestoreRun) verifyChecksum(ctx context.Context, entry CheckpointedEntry, destFileID, streamSHA256, fullPath string) error {
-	streamSHA256 = strings.TrimSpace(streamSHA256)
-	if streamSHA256 == "" {
-		return fmt.Errorf("%w: copy of %s returned no streaming SHA-256 digest", errRestoreIncomplete, fullPath)
+	if !isLowerHex(streamSHA256, 64) {
+		return fmt.Errorf("%w: copy of %s returned a missing or malformed destination SHA-256 digest", errRestoreIncomplete, fullPath)
 	}
-	expected := strings.TrimSpace(entry.SHA256)
-	if expected == "" {
-		// No digest in the listing metadata: hash the snapshot source in
-		// bounded chunks. This never reads the restored destination back.
-		h := sha256.New()
-		chunk := r.cfg.SampleChunkBytes
-		if chunk <= 0 {
-			chunk = DefaultSampleChunkBytes
-		}
-		for off := int64(0); off < entry.Size; {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			n := min(chunk, entry.Size-off)
-			data, err := r.io.ReadRange(ctx, r.req.SnapshotID, entry.ID, off, n)
-			if err != nil {
-				return fmt.Errorf("read snapshot range for checksum of %s: %w", fullPath, err)
-			}
-			if int64(len(data)) != n {
-				return fmt.Errorf("%w: snapshot checksum read for %s was short at offset %d", errRestoreIncomplete, fullPath, off)
-			}
-			h.Write(data)
-			off += n
-		}
-		expected = hex.EncodeToString(h.Sum(nil))
+	expected, err := r.expectedSourceSHA256(ctx, entry, fullPath)
+	if err != nil {
+		return err
 	}
-	if !strings.EqualFold(streamSHA256, expected) {
+	if streamSHA256 != expected {
 		return fmt.Errorf("%w: restored checksum differs for %s", errRestoreIncomplete, fullPath)
 	}
 	return nil
+}
+
+func (r *checkpointedRestoreRun) hashDestSHA256(ctx context.Context, entry CheckpointedEntry, destFileID, fullPath string) (string, error) {
+	h := sha256.New()
+	chunk := r.cfg.SampleChunkBytes
+	if chunk <= 0 {
+		chunk = DefaultSampleChunkBytes
+	}
+	for off := int64(0); off < entry.Size; {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n := min(chunk, entry.Size-off)
+		data, err := r.io.ReadRange(ctx, "", destFileID, off, n)
+		if err != nil {
+			return "", fmt.Errorf("read restored range for checksum of %s: %w", fullPath, err)
+		}
+		if int64(len(data)) != n {
+			return "", fmt.Errorf("%w: restored checksum read for %s was short at offset %d", errRestoreIncomplete, fullPath, off)
+		}
+		h.Write(data)
+		off += n
+	}
+	digest := hex.EncodeToString(h.Sum(nil))
+	if !isLowerHex(digest, 64) {
+		return "", fmt.Errorf("%w: computed destination SHA-256 digest for %s is malformed", errRestoreIncomplete, fullPath)
+	}
+	return digest, nil
+}
+
+func (r *checkpointedRestoreRun) verifyResumedChecksum(ctx context.Context, entry CheckpointedEntry, destFileID string, binding CheckpointedCompletedFile, hasBinding bool, fullPath string) (string, error) {
+	expected, err := r.expectedSourceSHA256(ctx, entry, fullPath)
+	if err != nil {
+		return "", err
+	}
+	actual, err := r.hashDestSHA256(ctx, entry, destFileID, fullPath)
+	if err != nil {
+		return "", err
+	}
+	if actual != expected {
+		return "", fmt.Errorf("%w: resumed destination checksum differs for %s", errRestoreIncomplete, fullPath)
+	}
+	if hasBinding && binding.SHA256 != "" {
+		if !isLowerHex(binding.SHA256, 64) {
+			return "", fmt.Errorf("%w: checkpoint SHA-256 digest for %s is not 64-character lowercase hex", errRestoreIncomplete, fullPath)
+		}
+		if binding.SHA256 != expected {
+			return "", fmt.Errorf("%w: checkpoint SHA-256 digest differs for %s", errRestoreIncomplete, fullPath)
+		}
+	}
+	return actual, nil
 }
 
 func (r *checkpointedRestoreRun) verifyFull(ctx context.Context, entry CheckpointedEntry, destFileID, fullPath string) error {

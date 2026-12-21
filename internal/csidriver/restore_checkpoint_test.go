@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,6 +37,8 @@ type checkpointTestDestFile struct {
 	data               []byte
 	mode, owner, group string
 	aclOK              bool
+	version            string
+	staged             bool
 }
 
 // checkpointTestFS is a concurrency-safe CheckpointedRestoreIO fake. Snapshot
@@ -50,25 +53,28 @@ type checkpointTestFS struct {
 	destFiles    map[string]*checkpointTestDestFile
 	destChildren map[string]map[string]string
 	nextID       int
+	nextVersion  int
 
 	copyCalls        map[string]int
 	copyOrder        []string
 	totalCopiedBytes int64
 	activeCopies     int
 	maxActiveCopies  int
+	commitCalls      int
 
 	snapshotReads     []checkpointTestRead
 	destReads         []checkpointTestRead
 	snapshotReadBytes int64
 	destReadBytes     int64
 
-	failCopy      map[string]error
-	corruptCopy   map[string]func([]byte) []byte
-	blockOn       map[string]<-chan struct{}
-	blockStarted  chan string
-	probeWant     int
-	probeReady    chan struct{}
-	probeAchieved bool
+	failCopy           map[string]error
+	corruptCopy        map[string]func([]byte) []byte
+	copyDigestOverride map[string]string
+	blockOn            map[string]<-chan struct{}
+	blockStarted       chan string
+	probeWant          int
+	probeReady         chan struct{}
+	probeAchieved      bool
 
 	failAllACL       bool
 	destModeOverride string
@@ -76,16 +82,18 @@ type checkpointTestFS struct {
 
 func newCheckpointTestFS() *checkpointTestFS {
 	return &checkpointTestFS{
-		entries:      map[string][]CheckpointedEntry{},
-		data:         map[string][]byte{},
-		destDirs:     map[string]*checkpointTestDestDir{"dst-root": {name: "/", mode: "0755", owner: "1000", group: "1000"}},
-		destFiles:    map[string]*checkpointTestDestFile{},
-		destChildren: map[string]map[string]string{"dst-root": {}},
-		nextID:       1,
-		copyCalls:    map[string]int{},
-		failCopy:     map[string]error{},
-		corruptCopy:  map[string]func([]byte) []byte{},
-		blockOn:      map[string]<-chan struct{}{},
+		entries:            map[string][]CheckpointedEntry{},
+		data:               map[string][]byte{},
+		destDirs:           map[string]*checkpointTestDestDir{"dst-root": {name: "/", mode: "0755", owner: "1000", group: "1000"}},
+		destFiles:          map[string]*checkpointTestDestFile{},
+		destChildren:       map[string]map[string]string{"dst-root": {}},
+		nextID:             1,
+		nextVersion:        1,
+		copyCalls:          map[string]int{},
+		failCopy:           map[string]error{},
+		corruptCopy:        map[string]func([]byte) []byte{},
+		copyDigestOverride: map[string]string{},
+		blockOn:            map[string]<-chan struct{}{},
 	}
 }
 
@@ -137,6 +145,18 @@ func (f *checkpointTestFS) setCorruptCopy(id string, fn func([]byte) []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.corruptCopy[id] = fn
+}
+
+func (f *checkpointTestFS) setCopyDigestOverride(id, digest string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.copyDigestOverride[id] = digest
+}
+
+func (f *checkpointTestFS) nextVersionLocked() string {
+	version := fmt.Sprintf("v%d", f.nextVersion)
+	f.nextVersion++
+	return version
 }
 
 func (f *checkpointTestFS) setBlockCopy(id string, release <-chan struct{}) {
@@ -279,10 +299,6 @@ func (f *checkpointTestFS) CopyFile(ctx context.Context, snapshotID string, srcF
 	if _, ok := f.destDirs[destParentID]; !ok {
 		return "", 0, "", fmt.Errorf("unknown destination parent %s", destParentID)
 	}
-	children := f.destChildren[destParentID]
-	if _, exists := children[srcFile.Name]; exists {
-		return "", 0, "", fmt.Errorf("destination %s already exists", srcFile.Name)
-	}
 	data, ok := f.data[srcFile.ID]
 	if !ok {
 		return "", 0, "", fmt.Errorf("unknown source file %s", srcFile.ID)
@@ -291,19 +307,81 @@ func (f *checkpointTestFS) CopyFile(ctx context.Context, snapshotID string, srcF
 	if fn := f.corruptCopy[srcFile.ID]; fn != nil {
 		data = fn(data)
 	}
-	id := fmt.Sprintf("dst-file-%d", f.nextID)
+	seq := f.nextID
 	f.nextID++
+	id := fmt.Sprintf("dst-tmp-%d", seq)
 	mode := srcFile.Mode
 	if f.destModeOverride != "" {
 		mode = f.destModeOverride
 	}
+	// Copies land in an owned temporary file. The final name is only
+	// published atomically by CommitFile after verification, so a crash
+	// before checkpointing never strands a retry on an existing destination.
 	f.destFiles[id] = &checkpointTestDestFile{
-		parent: destParentID, name: srcFile.Name, data: data,
+		parent: destParentID, name: fmt.Sprintf(".csi-restore-tmp-%d", seq), data: data,
 		mode: mode, owner: srcFile.Owner, group: srcFile.Group, aclOK: true,
+		version: f.nextVersionLocked(), staged: true,
 	}
-	children[srcFile.Name] = id
 	f.totalCopiedBytes += int64(len(data))
-	return id, int64(len(data)), checkpointTestDigest(data), nil
+	digest := checkpointTestDigest(data)
+	if override, ok := f.copyDigestOverride[srcFile.ID]; ok {
+		digest = override
+	}
+	return id, int64(len(data)), digest, nil
+}
+
+func (f *checkpointTestFS) CommitFile(ctx context.Context, tempFileID, destParentID, name string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	children := f.destChildren[destParentID]
+	if _, ok := f.destDirs[destParentID]; !ok {
+		return "", fmt.Errorf("unknown destination parent %s", destParentID)
+	}
+	file, ok := f.destFiles[tempFileID]
+	if !ok || !file.staged {
+		return "", fmt.Errorf("unknown staged destination file %s", tempFileID)
+	}
+	if existing, exists := children[name]; exists {
+		if _, isDir := f.destDirs[existing]; isDir {
+			return "", fmt.Errorf("destination %s is a directory", name)
+		}
+		if _, isFile := f.destFiles[existing]; !isFile {
+			return "", fmt.Errorf("destination %s has unknown object %s", name, existing)
+		}
+		// Atomic replacement of an uncheckpointed destination file.
+		delete(f.destFiles, existing)
+	}
+	if children == nil {
+		children = map[string]string{}
+		f.destChildren[destParentID] = children
+	}
+	file.parent = destParentID
+	file.name = name
+	file.staged = false
+	file.version = f.nextVersionLocked()
+	children[name] = tempFileID
+	f.commitCalls++
+	return tempFileID, nil
+}
+
+func (f *checkpointTestFS) RemoveFile(ctx context.Context, fileID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	file, ok := f.destFiles[fileID]
+	if !ok {
+		return nil
+	}
+	if !file.staged {
+		return fmt.Errorf("refusing to remove committed destination file %s", fileID)
+	}
+	delete(f.destFiles, fileID)
+	return nil
 }
 
 func (f *checkpointTestFS) ReadRange(ctx context.Context, snapshotID, fileID string, offset, length int64) ([]byte, error) {
@@ -348,17 +426,40 @@ func (f *checkpointTestFS) ReadRange(ctx context.Context, snapshotID, fileID str
 	return out, nil
 }
 
-func (f *checkpointTestFS) StatDest(ctx context.Context, fileID string) (int64, string, string, string, error) {
+func (f *checkpointTestFS) StatDest(ctx context.Context, fileID string) (CheckpointedDestStat, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, "", "", "", err
+		return CheckpointedDestStat{}, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	file, ok := f.destFiles[fileID]
 	if !ok {
-		return 0, "", "", "", fmt.Errorf("destination file %s not found", fileID)
+		return CheckpointedDestStat{}, fmt.Errorf("destination file %s not found", fileID)
 	}
-	return int64(len(file.data)), file.mode, file.owner, file.group, nil
+	parentID, name := file.parent, file.name
+	if !file.staged {
+		found := false
+		for candidateParent, children := range f.destChildren {
+			for candidateName, id := range children {
+				if id == fileID {
+					parentID, name = candidateParent, candidateName
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			return CheckpointedDestStat{}, fmt.Errorf("destination file %s is not linked in a directory", fileID)
+		}
+	}
+	return CheckpointedDestStat{
+		FileID: fileID, ParentID: parentID, Name: name, Type: restoreFileTypeFile,
+		Size: int64(len(file.data)), Mode: file.mode, Owner: file.owner, Group: file.group,
+		Version: file.version,
+	}, nil
 }
 
 func (f *checkpointTestFS) VerifyPOSIXACL(ctx context.Context, fileID, mode, owner, group string) error {
@@ -431,6 +532,79 @@ func (f *checkpointTestFS) destFileData(fileID string) []byte {
 		return nil
 	}
 	return append([]byte(nil), file.data...)
+}
+
+func (f *checkpointTestFS) mutateDestFile(fileID string, mutate func(file *checkpointTestDestFile), bumpVersion bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	file, ok := f.destFiles[fileID]
+	if !ok {
+		return fmt.Errorf("destination file %s not found", fileID)
+	}
+	mutate(file)
+	if bumpVersion {
+		file.version = f.nextVersionLocked()
+	}
+	return nil
+}
+
+func (f *checkpointTestFS) moveDestFile(fileID, newParentID, newName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	file, ok := f.destFiles[fileID]
+	if !ok {
+		return fmt.Errorf("destination file %s not found", fileID)
+	}
+	if _, ok := f.destDirs[newParentID]; !ok {
+		return fmt.Errorf("unknown destination parent %s", newParentID)
+	}
+	oldParent, oldName, found := "", "", false
+	for parentID, children := range f.destChildren {
+		for name, id := range children {
+			if id == fileID {
+				oldParent, oldName, found = parentID, name, true
+				break
+			}
+		}
+		if found {
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("destination file %s is not linked in a directory", fileID)
+	}
+	if existing, exists := f.destChildren[newParentID][newName]; exists && existing != fileID {
+		return fmt.Errorf("destination %s already exists", newName)
+	}
+	delete(f.destChildren[oldParent], oldName)
+	children := f.destChildren[newParentID]
+	if children == nil {
+		children = map[string]string{}
+		f.destChildren[newParentID] = children
+	}
+	children[newName] = fileID
+	file.parent = newParentID
+	file.name = newName
+	file.version = f.nextVersionLocked()
+	return nil
+}
+
+func (f *checkpointTestFS) stagedFileCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	count := 0
+	for _, file := range f.destFiles {
+		if file.staged {
+			count++
+		}
+	}
+	return count
+}
+
+func (f *checkpointTestFS) commitCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.commitCalls
 }
 
 func checkpointTestBytes(size int, seed int) []byte {
@@ -986,7 +1160,7 @@ func TestCheckpointedRestoreCheckpointCAS(t *testing.T) {
 		t.Fatalf("final revision = %d, want 2", final.Revision)
 	}
 
-	if err := store.DeleteCheckpoint(ctx, base.RestoreID); err != nil {
+	if err := store.DeleteCheckpoint(ctx, base.RestoreID, final.Generation, final.Revision); err != nil {
 		t.Fatalf("DeleteCheckpoint: %v", err)
 	}
 	if gone, err := store.LoadCheckpoint(ctx, base.RestoreID); err != nil || gone != nil {
@@ -1043,13 +1217,8 @@ func TestCheckpointedRestoreGateAbort(t *testing.T) {
 		fs.addFile("src-root", "src-2", "two.bin", checkpointTestBytes(256, 52), false)
 		fs.addFile("src-root", "src-3", "three.bin", checkpointTestBytes(256, 53), false)
 		gateErr := errors.New("fence closed")
-		var mu sync.Mutex
-		calls := 0
 		gate := func() error {
-			mu.Lock()
-			defer mu.Unlock()
-			calls++
-			if calls == 2 {
+			if fs.copyCount("src-1") >= 1 {
 				return gateErr
 			}
 			return nil
@@ -1250,6 +1419,475 @@ func TestCheckpointedRestoreContextCancellation(t *testing.T) {
 				t.Fatalf("goroutine leak after cancellation: baseline=%d now=%d", baseline, now)
 			}
 			time.Sleep(5 * time.Millisecond)
+		}
+	})
+}
+
+func TestCheckpointedRestoreResumeAfterUncheckpointedCommit(t *testing.T) {
+	fs := newCheckpointTestFS()
+	data1 := checkpointTestBytes(4096, 101)
+	data2 := checkpointTestBytes(2048, 102)
+	fs.addFile("src-root", "src-f1", "f1.bin", data1, false)
+	fs.addFile("src-root", "src-f2", "f2.bin", data2, false)
+
+	errCrash := errors.New("simulated crash before checkpoint")
+	fs.setFailCopy("src-f2", errCrash)
+	ctx := context.Background()
+	store := NewMemoryCheckpointStore()
+	req := CheckpointedRestoreRequest{
+		RestoreID: "restore-uncheckpointed", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+	}
+	engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+		MaxWorkers: 1, SampleChunkBytes: 256, CheckpointEveryN: 10,
+	})
+	if _, err := engine.Restore(ctx, req); !errors.Is(err, errCrash) {
+		t.Fatalf("first Restore err=%v, want %v", err, errCrash)
+	}
+	if cp, err := store.LoadCheckpoint(ctx, req.RestoreID); err != nil || cp != nil {
+		t.Fatalf("expected no checkpoint before crash commit threshold, got cp=%+v err=%v", cp, err)
+	}
+	// f1 was committed to its final name before the process died without a
+	// checkpoint. The retry must reconcile that destination, not strand on
+	// an already-exists error.
+	destID, ok := fs.destChild("dst-root", "f1.bin")
+	if !ok || !bytes.Equal(fs.destFileData(destID), data1) {
+		t.Fatalf("uncheckpointed destination f1 missing or corrupt after crash")
+	}
+	if fs.copyCount("src-f1") != 1 || fs.commitCount() != 1 {
+		t.Fatalf("unexpected pre-crash counters copy=%d commit=%d", fs.copyCount("src-f1"), fs.commitCount())
+	}
+
+	fs.clearFailCopy("src-f2")
+	resumeEngine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+		MaxWorkers: 1, SampleChunkBytes: 256, CheckpointEveryN: 1,
+	})
+	res, err := resumeEngine.Restore(ctx, req)
+	if err != nil {
+		t.Fatalf("resumed Restore after uncheckpointed commit: %v", err)
+	}
+	if res.FilesRestored != 2 || res.BytesRestored != int64(len(data1)+len(data2)) ||
+		len(res.CompletedFiles) != 2 || res.Revision < 1 {
+		t.Fatalf("unexpected resumed result: %+v", res)
+	}
+	if fs.copyCount("src-f1") != 2 {
+		t.Fatalf("retried uncheckpointed file copy count=%d, want 2", fs.copyCount("src-f1"))
+	}
+	if fs.stagedFileCount() != 0 {
+		t.Fatalf("%d temporary files leaked after successful resume", fs.stagedFileCount())
+	}
+	for name, want := range map[string][]byte{"f1.bin": data1, "f2.bin": data2} {
+		id, ok := fs.destChild("dst-root", name)
+		if !ok {
+			t.Fatalf("destination %s missing after resume", name)
+		}
+		if got := fs.destFileData(id); !bytes.Equal(got, want) {
+			t.Fatalf("destination %s content mismatch after resume", name)
+		}
+	}
+}
+
+func TestCheckpointedRestoreCheckpointGenerationCAS(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryCheckpointStore()
+
+	t.Run("initial creation requires revision zero and store generation", func(t *testing.T) {
+		badRev := &RestoreCheckpoint{
+			RestoreID: "gen-missing", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", VerifyMode: VerifyModeSampled,
+			Revision: 1,
+		}
+		if err := store.SaveCheckpoint(ctx, badRev); !errors.Is(err, ErrCheckpointConflict) {
+			t.Fatalf("SaveCheckpoint with missing key and revision>0 err=%v, want ErrCheckpointConflict", err)
+		}
+		if cp, err := store.LoadCheckpoint(ctx, "gen-missing"); err != nil || cp != nil {
+			t.Fatalf("rejected initial save left state: cp=%+v err=%v", cp, err)
+		}
+		badGen := &RestoreCheckpoint{
+			RestoreID: "gen-missing", Generation: "deadbeef", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", VerifyMode: VerifyModeSampled,
+		}
+		if err := store.SaveCheckpoint(ctx, badGen); !errors.Is(err, ErrCheckpointConflict) {
+			t.Fatalf("SaveCheckpoint with caller generation err=%v, want ErrCheckpointConflict", err)
+		}
+	})
+
+	cp1 := &RestoreCheckpoint{
+		RestoreID: "gen-cas", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", VerifyMode: VerifyModeSampled,
+		CompletedFiles: map[string]string{},
+	}
+	if err := store.SaveCheckpoint(ctx, cp1); err != nil {
+		t.Fatalf("initial SaveCheckpoint: %v", err)
+	}
+	if cp1.Generation == "" || cp1.Revision != 1 {
+		t.Fatalf("creation generation=%q revision=%d", cp1.Generation, cp1.Revision)
+	}
+	gen1 := cp1.Generation
+	loaded1, err := store.LoadCheckpoint(ctx, cp1.RestoreID)
+	if err != nil || loaded1 == nil || loaded1.Generation != gen1 || loaded1.Revision != 1 {
+		t.Fatalf("LoadCheckpoint after create: cp=%+v err=%v", loaded1, err)
+	}
+	stale := cloneRestoreCheckpoint(loaded1)
+	stale.FilesRestored = 99
+
+	if err := store.DeleteCheckpoint(ctx, cp1.RestoreID, "wrong-generation", 1); !errors.Is(err, ErrCheckpointConflict) {
+		t.Fatalf("DeleteCheckpoint with wrong generation err=%v", err)
+	}
+	if err := store.DeleteCheckpoint(ctx, cp1.RestoreID, gen1, 2); !errors.Is(err, ErrCheckpointConflict) {
+		t.Fatalf("DeleteCheckpoint with wrong revision err=%v", err)
+	}
+	if err := store.DeleteCheckpoint(ctx, cp1.RestoreID, gen1, 1); err != nil {
+		t.Fatalf("guarded DeleteCheckpoint: %v", err)
+	}
+	if cp, err := store.LoadCheckpoint(ctx, cp1.RestoreID); err != nil || cp != nil {
+		t.Fatalf("checkpoint survived delete: cp=%+v err=%v", cp, err)
+	}
+
+	// A stale writer cannot resurrect the deleted checkpoint with its old
+	// revision or old generation.
+	if err := store.SaveCheckpoint(ctx, stale); !errors.Is(err, ErrCheckpointConflict) {
+		t.Fatalf("stale SaveCheckpoint after delete err=%v, want ErrCheckpointConflict", err)
+	}
+	resetStale := cloneRestoreCheckpoint(stale)
+	resetStale.Revision = 0
+	if err := store.SaveCheckpoint(ctx, resetStale); !errors.Is(err, ErrCheckpointConflict) {
+		t.Fatalf("stale zero-revision SaveCheckpoint after delete err=%v, want ErrCheckpointConflict", err)
+	}
+	if cp, err := store.LoadCheckpoint(ctx, cp1.RestoreID); err != nil || cp != nil {
+		t.Fatalf("stale save resurrected deleted checkpoint: cp=%+v err=%v", cp, err)
+	}
+
+	cp2 := &RestoreCheckpoint{
+		RestoreID: "gen-cas", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", VerifyMode: VerifyModeSampled,
+		CompletedFiles: map[string]string{},
+	}
+	if err := store.SaveCheckpoint(ctx, cp2); err != nil {
+		t.Fatalf("recreate SaveCheckpoint: %v", err)
+	}
+	gen2 := cp2.Generation
+	if gen2 == "" || gen2 == gen1 || cp2.Revision != 1 {
+		t.Fatalf("recreated checkpoint generation=%q revision=%d (old generation %q)", gen2, cp2.Revision, gen1)
+	}
+
+	// Old-generation writers are rejected even when their revision matches
+	// the recreated checkpoint's revision.
+	if err := store.SaveCheckpoint(ctx, stale); !errors.Is(err, ErrCheckpointConflict) {
+		t.Fatalf("stale SaveCheckpoint after recreate err=%v, want ErrCheckpointConflict", err)
+	}
+	if err := store.DeleteCheckpoint(ctx, cp1.RestoreID, gen1, 1); !errors.Is(err, ErrCheckpointConflict) {
+		t.Fatalf("stale DeleteCheckpoint after recreate err=%v, want ErrCheckpointConflict", err)
+	}
+	after, err := store.LoadCheckpoint(ctx, cp1.RestoreID)
+	if err != nil || after == nil || after.Generation != gen2 || after.FilesRestored != 0 {
+		t.Fatalf("stale writer modified recreated checkpoint: cp=%+v err=%v", after, err)
+	}
+}
+
+func TestCheckpointedRestoreResumeVerifiesBoundDestination(t *testing.T) {
+	data := checkpointTestBytes(8192, 111)
+	req := CheckpointedRestoreRequest{
+		RestoreID: "restore-bound", SnapshotID: "snap-1",
+		SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+	}
+	setup := func(t *testing.T, mode RestoreVerifyMode, withDigest bool) (*checkpointTestFS, *MemoryCheckpointStore, CheckpointedRestoreRequest) {
+		t.Helper()
+		fs := newCheckpointTestFS()
+		fs.addFile("src-root", "src-f", "f.bin", data, withDigest)
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 256, VerifyMode: mode, CheckpointEveryN: 1,
+		})
+		if _, err := engine.Restore(context.Background(), req); err != nil {
+			t.Fatalf("initial Restore: %v", err)
+		}
+		cp, err := store.LoadCheckpoint(context.Background(), req.RestoreID)
+		if err != nil || cp == nil {
+			t.Fatalf("LoadCheckpoint: cp=%v err=%v", cp, err)
+		}
+		binding, ok := cp.CompletedFileInfo["src-f"]
+		if !ok {
+			t.Fatalf("checkpoint missing completed file binding: %+v", cp)
+		}
+		if binding.FileID != cp.CompletedFiles["src-f"] || binding.ParentID != "dst-root" ||
+			binding.Name != "f.bin" || binding.Type != restoreFileTypeFile ||
+			binding.Size != int64(len(data)) || binding.Version == "" {
+			t.Fatalf("invalid completed file binding: %+v", binding)
+		}
+		return fs, store, req
+	}
+
+	t.Run("same-size corruption without version change caught in full mode", func(t *testing.T) {
+		fs, store, req := setup(t, VerifyModeFull, false)
+		cp, _ := store.LoadCheckpoint(context.Background(), req.RestoreID)
+		destID := cp.CompletedFiles["src-f"]
+		if err := fs.mutateDestFile(destID, func(file *checkpointTestDestFile) {
+			file.data[len(file.data)/2] ^= 0xff
+		}, false); err != nil {
+			t.Fatalf("mutate destination: %v", err)
+		}
+		resume := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 256, VerifyMode: VerifyModeFull, CheckpointEveryN: 1,
+		})
+		if _, err := resume.Restore(context.Background(), req); !errors.Is(err, errRestoreIncomplete) {
+			t.Fatalf("resume after same-size corruption err=%v, want errRestoreIncomplete", err)
+		}
+		if fs.copyCount("src-f") != 1 {
+			t.Fatalf("corrupt resumed file was re-copied instead of failing closed")
+		}
+	})
+
+	t.Run("same-size corruption with version change caught in checksum mode", func(t *testing.T) {
+		fs, store, req := setup(t, VerifyModeChecksum, true)
+		cp, _ := store.LoadCheckpoint(context.Background(), req.RestoreID)
+		destID := cp.CompletedFiles["src-f"]
+		if err := fs.mutateDestFile(destID, func(file *checkpointTestDestFile) {
+			file.data[0] ^= 0xff
+		}, true); err != nil {
+			t.Fatalf("mutate destination: %v", err)
+		}
+		resume := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 256, VerifyMode: VerifyModeChecksum, CheckpointEveryN: 1,
+		})
+		if _, err := resume.Restore(context.Background(), req); !errors.Is(err, errRestoreIncomplete) {
+			t.Fatalf("resume after checksum corruption err=%v, want errRestoreIncomplete", err)
+		}
+		if fs.copyCount("src-f") != 1 {
+			t.Fatalf("corrupt resumed file was re-copied instead of failing closed")
+		}
+	})
+
+	t.Run("moved file name caught in full mode", func(t *testing.T) {
+		fs, store, req := setup(t, VerifyModeFull, false)
+		cp, _ := store.LoadCheckpoint(context.Background(), req.RestoreID)
+		destID := cp.CompletedFiles["src-f"]
+		if err := fs.moveDestFile(destID, "dst-root", "renamed.bin"); err != nil {
+			t.Fatalf("move destination: %v", err)
+		}
+		resume := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 256, VerifyMode: VerifyModeFull, CheckpointEveryN: 1,
+		})
+		if _, err := resume.Restore(context.Background(), req); !errors.Is(err, errRestoreIncomplete) {
+			t.Fatalf("resume after move err=%v, want errRestoreIncomplete", err)
+		}
+		if fs.copyCount("src-f") != 1 {
+			t.Fatalf("moved completed file was re-copied instead of failing closed")
+		}
+	})
+
+	t.Run("moved parent directory caught", func(t *testing.T) {
+		fs, store, req := setup(t, VerifyModeFull, false)
+		cp, _ := store.LoadCheckpoint(context.Background(), req.RestoreID)
+		destID := cp.CompletedFiles["src-f"]
+		otherID, err := fs.EnsureDir(context.Background(), "dst-root", "other", "0755", "1000", "1000")
+		if err != nil {
+			t.Fatalf("EnsureDir other: %v", err)
+		}
+		if err := fs.moveDestFile(destID, otherID, "f.bin"); err != nil {
+			t.Fatalf("move destination parent: %v", err)
+		}
+		resume := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 256, VerifyMode: VerifyModeFull, CheckpointEveryN: 1,
+		})
+		if _, err := resume.Restore(context.Background(), req); !errors.Is(err, errRestoreIncomplete) {
+			t.Fatalf("resume after parent move err=%v, want errRestoreIncomplete", err)
+		}
+	})
+
+	t.Run("empty checkpoint verify mode forces reverification", func(t *testing.T) {
+		fs, store, req := setup(t, VerifyModeFull, false)
+		cp, _ := store.LoadCheckpoint(context.Background(), req.RestoreID)
+		destID := cp.CompletedFiles["src-f"]
+		cp.VerifyMode = ""
+		if err := store.SaveCheckpoint(context.Background(), cp); err != nil {
+			t.Fatalf("clearing verify mode: %v", err)
+		}
+		if err := fs.mutateDestFile(destID, func(file *checkpointTestDestFile) {
+			file.data[len(file.data)-1] ^= 0xff
+		}, false); err != nil {
+			t.Fatalf("mutate destination: %v", err)
+		}
+		resume := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 256, VerifyMode: VerifyModeFull, CheckpointEveryN: 1,
+		})
+		if _, err := resume.Restore(context.Background(), req); !errors.Is(err, errRestoreIncomplete) {
+			t.Fatalf("resume with empty checkpoint verify mode err=%v, want errRestoreIncomplete", err)
+		}
+	})
+}
+
+func TestCheckpointedRestoreChecksumRejectsMalformedDigests(t *testing.T) {
+	valid := checkpointTestDigest(checkpointTestBytes(512, 121))
+	malformedSource := []struct {
+		name   string
+		digest string
+	}{
+		{name: "uppercase", digest: strings.ToUpper(valid)},
+		{name: "short", digest: valid[:62]},
+		{name: "long", digest: valid + "00"},
+		{name: "non-hex", digest: strings.Repeat("z", 64)},
+		{name: "whitespace", digest: " " + valid[1:]},
+	}
+	for _, tc := range malformedSource {
+		t.Run("source "+tc.name, func(t *testing.T) {
+			fs := newCheckpointTestFS()
+			fs.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(512, 121), false)
+			fs.mu.Lock()
+			fs.entries["src-root"][0].SHA256 = tc.digest
+			fs.mu.Unlock()
+			store := NewMemoryCheckpointStore()
+			engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+				MaxWorkers: 1, SampleChunkBytes: 128, VerifyMode: VerifyModeChecksum,
+			})
+			_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+				RestoreID: "restore-bad-source-" + tc.name, SnapshotID: "snap-1",
+				SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+			})
+			if !errors.Is(err, errRestoreIncomplete) {
+				t.Fatalf("Restore err=%v, want errRestoreIncomplete", err)
+			}
+			if fs.stagedFileCount() != 0 {
+				t.Fatalf("malformed source digest left staged files")
+			}
+		})
+	}
+
+	malformedDest := []struct {
+		name   string
+		digest string
+	}{
+		{name: "empty", digest: ""},
+		{name: "uppercase", digest: strings.ToUpper(valid)},
+		{name: "short", digest: valid[:63]},
+		{name: "non-hex", digest: strings.Repeat("g", 64)},
+	}
+	for _, tc := range malformedDest {
+		t.Run("destination "+tc.name, func(t *testing.T) {
+			fs := newCheckpointTestFS()
+			fs.addFile("src-root", "src-f", "f.bin", checkpointTestBytes(512, 121), false)
+			fs.mu.Lock()
+			fs.entries["src-root"][0].SHA256 = valid
+			fs.mu.Unlock()
+			fs.setCopyDigestOverride("src-f", tc.digest)
+			store := NewMemoryCheckpointStore()
+			engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+				MaxWorkers: 1, SampleChunkBytes: 128, VerifyMode: VerifyModeChecksum,
+			})
+			_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+				RestoreID: "restore-bad-dest-" + tc.name, SnapshotID: "snap-1",
+				SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+			})
+			if !errors.Is(err, errRestoreIncomplete) {
+				t.Fatalf("Restore err=%v, want errRestoreIncomplete", err)
+			}
+			if _, exists := fs.destChild("dst-root", "f.bin"); exists {
+				t.Fatalf("malformed destination digest still published file")
+			}
+			if fs.stagedFileCount() != 0 {
+				t.Fatalf("malformed destination digest left staged files")
+			}
+		})
+	}
+}
+
+type checkpointSaveHookStore struct {
+	*MemoryCheckpointStore
+	mu   sync.Mutex
+	hook func(*RestoreCheckpoint)
+}
+
+func (s *checkpointSaveHookStore) SaveCheckpoint(ctx context.Context, cp *RestoreCheckpoint) error {
+	if err := s.MemoryCheckpointStore.SaveCheckpoint(ctx, cp); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	hook := s.hook
+	s.mu.Unlock()
+	if hook != nil {
+		hook(cp)
+	}
+	return nil
+}
+
+func TestCheckpointedRestoreGateHaltsWritesAndCommits(t *testing.T) {
+	t.Run("gate loss after checkpoint halts subsequent writes and checkpoint commits", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		for i := 1; i <= 3; i++ {
+			fs.addFile("src-root", fmt.Sprintf("src-%d", i), fmt.Sprintf("f%d.bin", i), checkpointTestBytes(256, 130+i), false)
+		}
+		gateErr := errors.New("ownership lost")
+		var mu sync.Mutex
+		closed := false
+		gate := func() error {
+			mu.Lock()
+			defer mu.Unlock()
+			if closed {
+				return gateErr
+			}
+			return nil
+		}
+		baseStore := NewMemoryCheckpointStore()
+		store := &checkpointSaveHookStore{MemoryCheckpointStore: baseStore}
+		store.hook = func(*RestoreCheckpoint) {
+			mu.Lock()
+			closed = true
+			mu.Unlock()
+		}
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 128, CheckpointEveryN: 1, Gate: gate,
+		})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-gate-mid", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, gateErr) {
+			t.Fatalf("Restore err=%v, want gate error", err)
+		}
+		if fs.copyCount("src-1") != 1 || fs.copyCount("src-2") != 0 || fs.copyCount("src-3") != 0 {
+			t.Fatalf("gate loss did not halt later copies: 1=%d 2=%d 3=%d",
+				fs.copyCount("src-1"), fs.copyCount("src-2"), fs.copyCount("src-3"))
+		}
+		if fs.commitCount() != 1 {
+			t.Fatalf("gate loss did not halt later commits: commits=%d, want 1", fs.commitCount())
+		}
+		cp, err := baseStore.LoadCheckpoint(context.Background(), "restore-gate-mid")
+		if err != nil || cp == nil {
+			t.Fatalf("LoadCheckpoint: cp=%v err=%v", cp, err)
+		}
+		if cp.Revision != 1 || cp.FilesRestored != 1 || len(cp.CompletedFiles) != 1 {
+			t.Fatalf("gate loss still committed later checkpoint updates: %+v", cp)
+		}
+	})
+
+	t.Run("gate loss immediately before checkpoint commit aborts it", func(t *testing.T) {
+		fs := newCheckpointTestFS()
+		for i := 1; i <= 2; i++ {
+			fs.addFile("src-root", fmt.Sprintf("src-%d", i), fmt.Sprintf("f%d.bin", i), checkpointTestBytes(256, 140+i), false)
+		}
+		gateErr := errors.New("ownership lost before save")
+		gate := func() error {
+			if fs.commitCount() >= 1 {
+				return gateErr
+			}
+			return nil
+		}
+		store := NewMemoryCheckpointStore()
+		engine := NewCheckpointedRestoreEngine(store, fs, CheckpointedRestoreConfig{
+			MaxWorkers: 1, SampleChunkBytes: 128, CheckpointEveryN: 1, Gate: gate,
+		})
+		_, err := engine.Restore(context.Background(), CheckpointedRestoreRequest{
+			RestoreID: "restore-gate-save", SnapshotID: "snap-1",
+			SourceDirID: "src-root", DestDirID: "dst-root", DestPath: "/vol",
+		})
+		if !errors.Is(err, gateErr) {
+			t.Fatalf("Restore err=%v, want gate error", err)
+		}
+		if fs.copyCount("src-2") != 0 {
+			t.Fatalf("gate failure before checkpoint commit still copied later file")
+		}
+		if cp, err := store.LoadCheckpoint(context.Background(), "restore-gate-save"); err != nil || cp != nil {
+			t.Fatalf("gate failure still committed checkpoint: cp=%+v err=%v", cp, err)
 		}
 	})
 }
