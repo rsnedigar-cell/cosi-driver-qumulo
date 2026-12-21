@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
@@ -11,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -20,11 +22,24 @@ import (
 const (
 	AuditAlgorithmEd25519 = "ed25519"
 	AuditAlgorithmHMACSHA = "hmac-sha256"
+
+	// DefaultAuditStreamID is the stream used when WithAuditStreamID is not
+	// supplied.
+	DefaultAuditStreamID = "default"
+
+	// Reserved audit metadata keys bind an event to its durable stream and
+	// stable operation id. They are covered by the signed canonical payload.
+	AuditMetadataStreamID    = "cosi.audit.stream_id"
+	AuditMetadataOperationID = "cosi.audit.operation_id"
 )
 
 // ErrAuditVerification is returned when an audit event or chain fails
 // integrity, linkage, key, or signature verification.
 var ErrAuditVerification = errors.New("audit verification failed")
+
+// ErrAuditHeadConflict is returned by a transactional sink when the append's
+// expected stream head no longer matches the durable head.
+var ErrAuditHeadConflict = errors.New("audit stream head conflict")
 
 // AuditSignatureVerifier checks cryptographic signatures over canonical event
 // hashes. keyID and algorithm are supplied explicitly so domain separation
@@ -40,6 +55,60 @@ type AuditSigner interface {
 	KeyID() string
 	Algorithm() string
 	Sign(eventHash string) (string, error)
+}
+
+// AuditStreamHead is the durable terminal position of an audit stream.
+type AuditStreamHead struct {
+	StreamID string `json:"stream_id"`
+	Sequence uint64 `json:"sequence"`
+	Hash     string `json:"hash"`
+}
+
+// AuditCheckpoint is a separately trusted commitment to the terminal state of
+// an audit stream. Verifying a log against a checkpoint detects truncation,
+// including removal of the final event.
+type AuditCheckpoint struct {
+	StreamID string `json:"stream_id"`
+	Sequence uint64 `json:"sequence"`
+	HeadHash string `json:"head_hash"`
+}
+
+// AuditHeadLoader is implemented by sinks that can return the durable stream
+// head. AuditLogger loads the head at construction so restarts continue the
+// same sequence and hash chain.
+type AuditHeadLoader interface {
+	LoadAuditHead(ctx context.Context, streamID string) (AuditStreamHead, error)
+}
+
+// AuditEventLookup is implemented by sinks that can look up a previously
+// committed event by its stable operation id (the event's EventID).
+type AuditEventLookup interface {
+	LookupAuditEvent(ctx context.Context, streamID, operationID string) (AuditEvent, bool, error)
+}
+
+// AuditTransactionalSink atomically compares the expected stream head and
+// appends an event, deduplicating by the event's stable operation id.
+type AuditTransactionalSink interface {
+	AuditHeadLoader
+	AuditEventLookup
+	CommitAuditEvent(ctx context.Context, expectedHead AuditStreamHead, event AuditEvent) (AuditEvent, AuditStreamHead, error)
+}
+
+type auditExpectedHeadContextKey struct{}
+
+func withAuditExpectedHead(ctx context.Context, head AuditStreamHead) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, auditExpectedHeadContextKey{}, head)
+}
+
+func auditExpectedHeadFromContext(ctx context.Context) (AuditStreamHead, bool) {
+	if ctx == nil {
+		return AuditStreamHead{}, false
+	}
+	head, ok := ctx.Value(auditExpectedHeadContextKey{}).(AuditStreamHead)
+	return head, ok
 }
 
 func auditSigningMessage(keyID, algorithm, eventHash string) []byte {
@@ -197,20 +266,22 @@ type canonicalAuditMetadata struct {
 }
 
 type canonicalAuditPayload struct {
-	Sequence  uint64                   `json:"sequence"`
-	EventID   string                   `json:"event_id"`
-	Timestamp string                   `json:"timestamp"`
-	Actor     string                   `json:"actor"`
-	Namespace string                   `json:"namespace"`
-	Action    string                   `json:"action"`
-	Resource  string                   `json:"resource"`
-	Protocol  string                   `json:"protocol"`
-	Outcome   AuditOutcome             `json:"outcome"`
-	Reason    string                   `json:"reason"`
-	Metadata  []canonicalAuditMetadata `json:"metadata"`
-	PrevHash  string                   `json:"prev_hash"`
-	KeyID     string                   `json:"key_id"`
-	Algorithm string                   `json:"algorithm"`
+	Sequence    uint64                   `json:"sequence"`
+	EventID     string                   `json:"event_id"`
+	Timestamp   string                   `json:"timestamp"`
+	Actor       string                   `json:"actor"`
+	Namespace   string                   `json:"namespace"`
+	Action      string                   `json:"action"`
+	Resource    string                   `json:"resource"`
+	Protocol    string                   `json:"protocol"`
+	Outcome     AuditOutcome             `json:"outcome"`
+	Reason      string                   `json:"reason"`
+	Metadata    []canonicalAuditMetadata `json:"metadata"`
+	PrevHash    string                   `json:"prev_hash"`
+	KeyID       string                   `json:"key_id"`
+	Algorithm   string                   `json:"algorithm"`
+	StreamID    string                   `json:"stream_id"`
+	OperationID string                   `json:"operation_id"`
 }
 
 // CanonicalAuditEvent serializes every signed/chain-covered field of event,
@@ -226,20 +297,22 @@ func CanonicalAuditEvent(event AuditEvent) ([]byte, error) {
 		meta = append(meta, canonicalAuditMetadata{Key: k, Value: event.Metadata[k]})
 	}
 	payload := canonicalAuditPayload{
-		Sequence:  event.Sequence,
-		EventID:   event.EventID,
-		Timestamp: event.Timestamp.UTC().Format(time.RFC3339Nano),
-		Actor:     event.Actor,
-		Namespace: event.Namespace,
-		Action:    event.Action,
-		Resource:  event.Resource,
-		Protocol:  event.Protocol,
-		Outcome:   event.Outcome,
-		Reason:    event.Reason,
-		Metadata:  meta,
-		PrevHash:  event.PrevHash,
-		KeyID:     event.KeyID,
-		Algorithm: event.Algorithm,
+		Sequence:    event.Sequence,
+		EventID:     event.EventID,
+		Timestamp:   event.Timestamp.UTC().Format(time.RFC3339Nano),
+		Actor:       event.Actor,
+		Namespace:   event.Namespace,
+		Action:      event.Action,
+		Resource:    event.Resource,
+		Protocol:    event.Protocol,
+		Outcome:     event.Outcome,
+		Reason:      event.Reason,
+		Metadata:    meta,
+		PrevHash:    event.PrevHash,
+		KeyID:       event.KeyID,
+		Algorithm:   event.Algorithm,
+		StreamID:    auditEventStreamID(event),
+		OperationID: auditEventOperationID(event),
 	}
 	return json.Marshal(payload)
 }
@@ -255,6 +328,20 @@ func ComputeAuditEventHash(event AuditEvent) (string, error) {
 	h.Write([]byte{0})
 	h.Write(payload)
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func auditEventStreamID(event AuditEvent) string {
+	if event.Metadata == nil {
+		return ""
+	}
+	return event.Metadata[AuditMetadataStreamID]
+}
+
+func auditEventOperationID(event AuditEvent) string {
+	if event.Metadata == nil {
+		return ""
+	}
+	return event.Metadata[AuditMetadataOperationID]
 }
 
 func cloneAuditEvent(event AuditEvent) AuditEvent {
@@ -283,12 +370,15 @@ type AuditSink interface {
 
 // AuditLogger maintains a thread-safe monotonic sequence and hash chain.
 type AuditLogger struct {
-	mu       sync.Mutex
-	signer   AuditSigner
-	sink     AuditSink
-	sequence uint64
-	prevHash string
-	now      func() time.Time
+	mu        sync.Mutex
+	signer    AuditSigner
+	sink      AuditSink
+	verifiers *KeyRing
+	streamID  string
+	sequence  uint64
+	prevHash  string
+	poisoned  error
+	now       func() time.Time
 }
 
 // AuditLoggerOption customizes logger construction.
@@ -303,7 +393,17 @@ func WithAuditClock(now func() time.Time) AuditLoggerOption {
 	}
 }
 
-// NewAuditLogger builds a signed audit logger.
+// WithAuditStreamID binds the logger to a durable audit stream identifier.
+func WithAuditStreamID(streamID string) AuditLoggerOption {
+	return func(l *AuditLogger) {
+		l.streamID = streamID
+	}
+}
+
+// NewAuditLogger builds a signed audit logger. When the sink supports durable
+// stream heads (AuditHeadLoader), the logger recovers the committed head so a
+// restart, failover, or lost acknowledgement can never reuse a sequence or
+// previous hash.
 func NewAuditLogger(signer AuditSigner, sink AuditSink, opts ...AuditLoggerOption) (*AuditLogger, error) {
 	if signer == nil {
 		return nil, fmt.Errorf("audit logger requires a signer")
@@ -318,9 +418,11 @@ func NewAuditLogger(signer AuditSigner, sink AuditSink, opts ...AuditLoggerOptio
 		return nil, fmt.Errorf("unsupported audit signer algorithm %q", signer.Algorithm())
 	}
 	l := &AuditLogger{
-		signer: signer,
-		sink:   sink,
-		now:    time.Now,
+		signer:    signer,
+		sink:      sink,
+		verifiers: NewKeyRing(),
+		streamID:  DefaultAuditStreamID,
+		now:       time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -330,12 +432,97 @@ func NewAuditLogger(signer AuditSigner, sink AuditSink, opts ...AuditLoggerOptio
 	if l.now == nil {
 		l.now = time.Now
 	}
+	if strings.TrimSpace(l.streamID) == "" || strings.IndexByte(l.streamID, 0) >= 0 {
+		return nil, fmt.Errorf("audit logger requires a non-empty stream id")
+	}
+	if verifier, ok := signer.(AuditSignatureVerifier); ok {
+		if verifier.Algorithm() != signer.Algorithm() {
+			return nil, fmt.Errorf("audit signer %q algorithm %q does not match verifier algorithm %q",
+				signer.KeyID(), signer.Algorithm(), verifier.Algorithm())
+		}
+		if err := l.verifiers.AddVerifier(signer.KeyID(), verifier); err != nil {
+			return nil, err
+		}
+	}
+	if loader, ok := sink.(AuditHeadLoader); ok {
+		head, err := loader.LoadAuditHead(context.Background(), l.streamID)
+		if err != nil {
+			return nil, fmt.Errorf("load audit stream head: %w", err)
+		}
+		if head.StreamID != "" && head.StreamID != l.streamID {
+			return nil, fmt.Errorf("audit sink returned head for stream %q, want %q", head.StreamID, l.streamID)
+		}
+		if head.Sequence == 0 && head.Hash != "" {
+			return nil, fmt.Errorf("audit sink returned invalid head at sequence 0")
+		}
+		if head.Sequence > 0 && head.Hash == "" {
+			return nil, fmt.Errorf("audit sink returned head at sequence %d without a hash", head.Sequence)
+		}
+		l.sequence = head.Sequence
+		l.prevHash = head.Hash
+	}
 	return l, nil
+}
+
+// StreamID returns the stream this logger writes to.
+func (l *AuditLogger) StreamID() string {
+	if l == nil {
+		return ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.streamID
+}
+
+// Checkpoint returns a point-in-time trusted checkpoint for the stream.
+func (l *AuditLogger) Checkpoint() AuditCheckpoint {
+	if l == nil {
+		return AuditCheckpoint{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return AuditCheckpoint{
+		StreamID: l.streamID,
+		Sequence: l.sequence,
+		HeadHash: l.prevHash,
+	}
+}
+
+// TrustedCheckpoint is an alias for Checkpoint.
+func (l *AuditLogger) TrustedCheckpoint() AuditCheckpoint {
+	return l.Checkpoint()
+}
+
+// Ready reports whether the logger has a signer, sink, and registered
+// verifier capable of verifying the next produced signature.
+func (l *AuditLogger) Ready() error {
+	if l == nil {
+		return fmt.Errorf("nil audit logger")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.signer == nil || l.sink == nil {
+		return fmt.Errorf("audit logger is not fully configured")
+	}
+	if l.verifiers == nil {
+		return fmt.Errorf("audit logger has no verifier set")
+	}
+	verifier, ok := l.verifiers.Verifier(l.signer.KeyID())
+	if !ok {
+		return fmt.Errorf("no registered verifier for audit signer key %q", l.signer.KeyID())
+	}
+	if verifier.Algorithm() != l.signer.Algorithm() {
+		return fmt.Errorf("audit verifier algorithm %q does not match signer algorithm %q",
+			verifier.Algorithm(), l.signer.Algorithm())
+	}
+	return nil
 }
 
 // RotateSigner switches the signing key while preserving the sequence and
 // hash chain. Subsequent events are signed with the new key and can be
-// verified with a KeyRing containing both old and new public keys.
+// verified with a KeyRing containing both old and new public keys. Key IDs
+// are immutable: rotating to a different key or algorithm under an already
+// registered key ID is rejected.
 func (l *AuditLogger) RotateSigner(signer AuditSigner) error {
 	if l == nil {
 		return fmt.Errorf("nil audit logger")
@@ -348,13 +535,43 @@ func (l *AuditLogger) RotateSigner(signer AuditSigner) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.verifiers == nil {
+		l.verifiers = NewKeyRing()
+	}
+	keyID := signer.KeyID()
+	if existing, ok := l.verifiers.Verifier(keyID); ok {
+		if existing.Algorithm() != signer.Algorithm() {
+			return fmt.Errorf("audit key id %q is already registered with algorithm %q", keyID, existing.Algorithm())
+		}
+		const probe = "cosi-audit-signer-rotation-probe-v1"
+		sig, err := signer.Sign(probe)
+		if err != nil {
+			return fmt.Errorf("probe audit signer %q: %w", keyID, err)
+		}
+		if strings.TrimSpace(sig) == "" || !existing.Verify(keyID, probe, sig) {
+			return fmt.Errorf("audit key id %q is already registered with different key material", keyID)
+		}
+	} else {
+		verifier, ok := signer.(AuditSignatureVerifier)
+		if !ok {
+			return fmt.Errorf("audit signer %q cannot verify its signatures for registration", keyID)
+		}
+		if verifier.Algorithm() != signer.Algorithm() {
+			return fmt.Errorf("audit signer %q algorithm %q does not match verifier algorithm %q",
+				keyID, signer.Algorithm(), verifier.Algorithm())
+		}
+		if err := l.verifiers.AddVerifier(keyID, verifier); err != nil {
+			return err
+		}
+	}
 	l.signer = signer
 	return nil
 }
 
 // Emit signs and delivers event. It is an alias for SignAndEmit that discards
 // the prepared event copy; sink failures still return the error and leave the
-// chain head unchanged.
+// chain head unchanged unless the sink is inspected and found to have
+// committed the event.
 func (l *AuditLogger) Emit(ctx context.Context, event AuditEvent) error {
 	_, err := l.SignAndEmit(ctx, event)
 	return err
@@ -370,10 +587,66 @@ func (l *AuditLogger) EmitEvent(ctx context.Context, event AuditEvent) (AuditEve
 	return l.SignAndEmit(ctx, event)
 }
 
+func (l *AuditLogger) advanceLocked(sequence uint64, hash string) {
+	if sequence > l.sequence {
+		l.sequence = sequence
+		l.prevHash = hash
+		return
+	}
+	if sequence == l.sequence && sequence > 0 && l.prevHash == "" {
+		l.prevHash = hash
+	}
+}
+
+func (l *AuditLogger) lookupCommittedLocked(ctx context.Context, opID string) (AuditEvent, bool, error) {
+	lookup, ok := l.sink.(AuditEventLookup)
+	if !ok {
+		return AuditEvent{}, false, nil
+	}
+	event, found, err := lookup.LookupAuditEvent(ctx, l.streamID, opID)
+	if err != nil {
+		return AuditEvent{}, false, err
+	}
+	if !found {
+		return AuditEvent{}, false, nil
+	}
+	if err := NewAuditVerifier(l.verifiers).VerifyEvent(event); err != nil {
+		return AuditEvent{}, false, fmt.Errorf("recovered audit event failed verification: %w", err)
+	}
+	if event.Sequence > l.sequence {
+		l.advanceLocked(event.Sequence, event.EventHash)
+	}
+	return event, true, nil
+}
+
+func (l *AuditLogger) recoverHeadLocked(ctx context.Context, prepared AuditEvent) (bool, error) {
+	loader, ok := l.sink.(AuditHeadLoader)
+	if !ok {
+		return false, nil
+	}
+	head, err := loader.LoadAuditHead(ctx, l.streamID)
+	if err != nil {
+		return false, err
+	}
+	if head.StreamID != "" && head.StreamID != l.streamID {
+		return false, fmt.Errorf("audit sink returned head for stream %q, want %q", head.StreamID, l.streamID)
+	}
+	if head.Sequence > l.sequence {
+		l.advanceLocked(head.Sequence, head.Hash)
+	}
+	if head.Sequence == prepared.Sequence && head.Hash == prepared.EventHash {
+		return true, nil
+	}
+	// The local head now reflects the durable head if it advanced, which
+	// prevents reusing a sequence or previous hash on the next append.
+	return false, nil
+}
+
 // SignAndEmit assigns sequence/hash/signature fields, delivers the signed
-// event to the sink, and only then advances the sequence and hash chain.
-// If the sink returns an error, the sequence and PrevHash do not advance and
-// the error is returned (fail-closed).
+// event to the sink, and only advances the in-memory sequence and hash chain
+// when the append is durably committed (or recovered from the sink after an
+// ambiguous acknowledgement failure). The event's EventID is its stable
+// operation id; retrying the same EventID is idempotent.
 func (l *AuditLogger) SignAndEmit(ctx context.Context, event AuditEvent) (AuditEvent, error) {
 	if l == nil {
 		return AuditEvent{}, fmt.Errorf("nil audit logger")
@@ -386,17 +659,36 @@ func (l *AuditLogger) SignAndEmit(ctx context.Context, event AuditEvent) (AuditE
 	if l.signer == nil || l.sink == nil {
 		return AuditEvent{}, fmt.Errorf("audit logger is not fully configured")
 	}
+	if l.poisoned != nil {
+		return AuditEvent{}, fmt.Errorf("audit stream head is uncertain after a failed append: %w", l.poisoned)
+	}
+
+	opID := event.EventID
+	if opID == "" {
+		opID = newAuditEventID(l.sequence + 1)
+	}
+	if strings.IndexByte(opID, 0) >= 0 {
+		return AuditEvent{}, fmt.Errorf("audit operation id contains a NUL byte")
+	}
+	if existing, found, err := l.lookupCommittedLocked(ctx, opID); err != nil {
+		return AuditEvent{}, err
+	} else if found {
+		return cloneAuditEvent(existing), nil
+	}
 
 	prepared := cloneAuditEvent(event)
+	prepared.EventID = opID
+	if prepared.Metadata == nil {
+		prepared.Metadata = make(map[string]string)
+	}
+	prepared.Metadata[AuditMetadataStreamID] = l.streamID
+	prepared.Metadata[AuditMetadataOperationID] = opID
 	prepared.Sequence = l.sequence + 1
 	prepared.PrevHash = l.prevHash
 	if prepared.Timestamp.IsZero() {
 		prepared.Timestamp = l.now().UTC()
 	} else {
 		prepared.Timestamp = prepared.Timestamp.UTC()
-	}
-	if prepared.EventID == "" {
-		prepared.EventID = newAuditEventID(prepared.Sequence)
 	}
 	prepared.EventHash = ""
 	prepared.Signature = ""
@@ -412,13 +704,56 @@ func (l *AuditLogger) SignAndEmit(ctx context.Context, event AuditEvent) (AuditE
 	if err != nil {
 		return AuditEvent{}, err
 	}
+	if strings.TrimSpace(sig) == "" {
+		return AuditEvent{}, fmt.Errorf("audit signer %q returned an empty signature", prepared.KeyID)
+	}
+	verifier, ok := l.verifiers.Verifier(prepared.KeyID)
+	if !ok {
+		return AuditEvent{}, fmt.Errorf("no registered verifier for audit key %q", prepared.KeyID)
+	}
+	if verifier.Algorithm() != prepared.Algorithm {
+		return AuditEvent{}, fmt.Errorf("audit verifier algorithm %q does not match signer algorithm %q",
+			verifier.Algorithm(), prepared.Algorithm)
+	}
+	if !verifier.Verify(prepared.KeyID, hash, sig) {
+		return AuditEvent{}, fmt.Errorf("audit signer %q produced a signature that does not verify", prepared.KeyID)
+	}
 	prepared.Signature = sig
 
-	if err := l.sink.Emit(ctx, cloneAuditEvent(prepared)); err != nil {
+	expected := AuditStreamHead{StreamID: l.streamID, Sequence: l.sequence, Hash: l.prevHash}
+	// Verify the durable head before emitting when the sink exposes it. The
+	// expected head is also carried in context so transactional in-memory
+	// sinks can atomically compare it during Emit without changing AuditSink.
+	if loader, ok := l.sink.(AuditHeadLoader); ok {
+		head, err := loader.LoadAuditHead(ctx, l.streamID)
+		if err != nil {
+			return AuditEvent{}, fmt.Errorf("load audit stream head: %w", err)
+		}
+		if head.StreamID != "" && head.StreamID != l.streamID {
+			return AuditEvent{}, fmt.Errorf("audit sink returned head for stream %q, want %q", head.StreamID, l.streamID)
+		}
+		if head.Sequence != l.sequence || head.Hash != l.prevHash {
+			if head.Sequence > l.sequence {
+				l.advanceLocked(head.Sequence, head.Hash)
+			}
+			return AuditEvent{}, fmt.Errorf("%w: expected sequence %d hash %q, durable head is %d hash %q",
+				ErrAuditHeadConflict, expected.Sequence, expected.Hash, head.Sequence, head.Hash)
+		}
+	}
+	emitCtx := withAuditExpectedHead(ctx, expected)
+	if err := l.sink.Emit(emitCtx, cloneAuditEvent(prepared)); err != nil {
+		if recovered, found, lookupErr := l.lookupCommittedLocked(ctx, opID); lookupErr == nil && found {
+			_ = recovered
+			return AuditEvent{}, err
+		}
+		if _, ok := l.sink.(AuditHeadLoader); ok {
+			_, _ = l.recoverHeadLocked(ctx, prepared)
+		} else {
+			l.poisoned = err
+		}
 		return AuditEvent{}, err
 	}
-	l.sequence = prepared.Sequence
-	l.prevHash = prepared.EventHash
+	l.advanceLocked(prepared.Sequence, prepared.EventHash)
 	return cloneAuditEvent(prepared), nil
 }
 
@@ -442,16 +777,23 @@ func (l *AuditLogger) PrevHash() string {
 	return l.prevHash
 }
 
+type memoryAuditStream struct {
+	head AuditStreamHead
+	byOp map[string]AuditEvent
+}
+
 // MemoryAuditSink is a race-safe in-memory AuditSink for tests.
 type MemoryAuditSink struct {
-	mu      sync.Mutex
-	events  []AuditEvent
-	failErr error
+	mu                 sync.Mutex
+	events             []AuditEvent
+	streams            map[string]*memoryAuditStream
+	failErr            error
+	failAfterCommitErr error
 }
 
 // NewMemoryAuditSink creates an empty memory sink.
 func NewMemoryAuditSink() *MemoryAuditSink {
-	return &MemoryAuditSink{}
+	return &MemoryAuditSink{streams: make(map[string]*memoryAuditStream)}
 }
 
 // SetFail makes subsequent Emit calls return err. Passing nil clears it.
@@ -464,21 +806,175 @@ func (s *MemoryAuditSink) SetFail(err error) {
 	s.mu.Unlock()
 }
 
-func (s *MemoryAuditSink) Emit(ctx context.Context, event AuditEvent) error {
-	if ctx != nil {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+// SetFailAfterCommit makes the next CommitAuditEvent durably store the event
+// and then return err, simulating a lost acknowledgement.
+func (s *MemoryAuditSink) SetFailAfterCommit(err error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.failAfterCommitErr = err
+	s.mu.Unlock()
+}
+
+func (s *MemoryAuditSink) checkContext(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		return nil
+	}
+}
+
+func (s *MemoryAuditSink) streamLocked(streamID string) *memoryAuditStream {
+	if s.streams == nil {
+		s.streams = make(map[string]*memoryAuditStream)
+	}
+	st := s.streams[streamID]
+	if st == nil {
+		st = &memoryAuditStream{
+			head: AuditStreamHead{StreamID: streamID},
+			byOp: make(map[string]AuditEvent),
 		}
+		s.streams[streamID] = st
+	}
+	return st
+}
+
+func (s *MemoryAuditSink) Emit(ctx context.Context, event AuditEvent) error {
+	if err := s.checkContext(ctx); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failErr != nil {
 		return s.failErr
 	}
-	s.events = append(s.events, cloneAuditEvent(event))
+	streamID := auditEventStreamID(event)
+	if streamID == "" {
+		streamID = DefaultAuditStreamID
+	}
+	st := s.streamLocked(streamID)
+	opID := auditEventOperationID(event)
+	if opID == "" {
+		opID = event.EventID
+	}
+	if opID != "" {
+		if existing, ok := st.byOp[opID]; ok {
+			_ = existing
+			return nil
+		}
+	}
+	if expected, hasExpected := auditExpectedHeadFromContext(ctx); hasExpected {
+		if expected.StreamID != "" && expected.StreamID != streamID {
+			return fmt.Errorf("audit stream id mismatch: expected %q, event %q", expected.StreamID, streamID)
+		}
+		if st.head.Sequence != expected.Sequence || st.head.Hash != expected.Hash {
+			return fmt.Errorf("%w: expected sequence %d hash %q, durable head is %d hash %q",
+				ErrAuditHeadConflict, expected.Sequence, expected.Hash, st.head.Sequence, st.head.Hash)
+		}
+	}
+	stored := cloneAuditEvent(event)
+	s.events = append(s.events, stored)
+	if opID != "" {
+		st.byOp[opID] = stored
+	}
+	if stored.Sequence >= st.head.Sequence {
+		st.head.Sequence = stored.Sequence
+		st.head.Hash = stored.EventHash
+	}
+	if s.failAfterCommitErr != nil {
+		err := s.failAfterCommitErr
+		s.failAfterCommitErr = nil
+		return err
+	}
 	return nil
+}
+
+// CommitAuditEvent atomically compares the expected head, deduplicates by the
+// event's operation id, and appends the event.
+func (s *MemoryAuditSink) CommitAuditEvent(ctx context.Context, expectedHead AuditStreamHead, event AuditEvent) (AuditEvent, AuditStreamHead, error) {
+	if err := s.checkContext(ctx); err != nil {
+		return AuditEvent{}, AuditStreamHead{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failErr != nil {
+		return AuditEvent{}, AuditStreamHead{}, s.failErr
+	}
+	streamID := auditEventStreamID(event)
+	if streamID == "" {
+		streamID = DefaultAuditStreamID
+	}
+	if expectedHead.StreamID != "" && expectedHead.StreamID != streamID {
+		return AuditEvent{}, AuditStreamHead{}, fmt.Errorf("audit stream id mismatch: expected %q, event %q", expectedHead.StreamID, streamID)
+	}
+	st := s.streamLocked(streamID)
+	opID := auditEventOperationID(event)
+	if opID == "" {
+		opID = event.EventID
+	}
+	if opID != "" {
+		if existing, ok := st.byOp[opID]; ok {
+			return cloneAuditEvent(existing), st.head, nil
+		}
+	}
+	if st.head.Sequence != expectedHead.Sequence || st.head.Hash != expectedHead.Hash {
+		return AuditEvent{}, st.head, fmt.Errorf("%w: expected sequence %d hash %q, durable head is %d hash %q",
+			ErrAuditHeadConflict, expectedHead.Sequence, expectedHead.Hash, st.head.Sequence, st.head.Hash)
+	}
+	stored := cloneAuditEvent(event)
+	s.events = append(s.events, stored)
+	if opID != "" {
+		st.byOp[opID] = stored
+	}
+	st.head = AuditStreamHead{StreamID: streamID, Sequence: stored.Sequence, Hash: stored.EventHash}
+	if s.failAfterCommitErr != nil {
+		err := s.failAfterCommitErr
+		s.failAfterCommitErr = nil
+		return AuditEvent{}, st.head, err
+	}
+	return cloneAuditEvent(stored), st.head, nil
+}
+
+// LoadAuditHead returns the durable head for streamID.
+func (s *MemoryAuditSink) LoadAuditHead(ctx context.Context, streamID string) (AuditStreamHead, error) {
+	if err := s.checkContext(ctx); err != nil {
+		return AuditStreamHead{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if streamID == "" {
+		streamID = DefaultAuditStreamID
+	}
+	st := s.streamLocked(streamID)
+	head := st.head
+	head.StreamID = streamID
+	return head, nil
+}
+
+// LookupAuditEvent returns a committed event by operation id.
+func (s *MemoryAuditSink) LookupAuditEvent(ctx context.Context, streamID, operationID string) (AuditEvent, bool, error) {
+	if err := s.checkContext(ctx); err != nil {
+		return AuditEvent{}, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if streamID == "" {
+		streamID = DefaultAuditStreamID
+	}
+	st := s.streams[streamID]
+	if st == nil {
+		return AuditEvent{}, false, nil
+	}
+	event, ok := st.byOp[operationID]
+	if !ok {
+		return AuditEvent{}, false, nil
+	}
+	return cloneAuditEvent(event), true, nil
 }
 
 // Events returns a defensive copy of all emitted events.
@@ -519,7 +1015,8 @@ func (s *MemoryAuditSink) Last() (AuditEvent, bool) {
 }
 
 // KeyRing resolves audit signing key IDs to verifiers, enabling overlap
-// during key rotation.
+// during key rotation. Key IDs are immutable: re-registering an existing ID
+// with different key material or algorithm is rejected.
 type KeyRing struct {
 	mu        sync.RWMutex
 	verifiers map[string]AuditSignatureVerifier
@@ -530,7 +1027,40 @@ func NewKeyRing() *KeyRing {
 	return &KeyRing{verifiers: make(map[string]AuditSignatureVerifier)}
 }
 
-// AddVerifier registers a verifier for keyID.
+func sameAuditVerifier(a, b AuditSignatureVerifier) bool {
+	if a == nil || b == nil || a.Algorithm() != b.Algorithm() {
+		return false
+	}
+	switch va := a.(type) {
+	case *Ed25519AuditVerifier:
+		switch vb := b.(type) {
+		case *Ed25519AuditVerifier:
+			return bytes.Equal(va.pub, vb.pub)
+		case *Ed25519AuditSigner:
+			return bytes.Equal(va.pub, vb.pub)
+		}
+	case *Ed25519AuditSigner:
+		switch vb := b.(type) {
+		case *Ed25519AuditVerifier:
+			return bytes.Equal(va.pub, vb.pub)
+		case *Ed25519AuditSigner:
+			return bytes.Equal(va.pub, vb.pub)
+		}
+	case *HMACSHA256AuditSigner:
+		if vb, ok := b.(*HMACSHA256AuditSigner); ok {
+			return subtle.ConstantTimeCompare(va.secret, vb.secret) == 1
+		}
+	}
+	ta := reflect.TypeOf(a)
+	tb := reflect.TypeOf(b)
+	if ta != nil && tb != nil && ta == tb && ta.Comparable() {
+		return a == b
+	}
+	return false
+}
+
+// AddVerifier registers a verifier for keyID. Existing key IDs are immutable:
+// registering different key material or an algorithm change is rejected.
 func (r *KeyRing) AddVerifier(keyID string, verifier AuditSignatureVerifier) error {
 	if r == nil {
 		return fmt.Errorf("nil key ring")
@@ -548,6 +1078,15 @@ func (r *KeyRing) AddVerifier(keyID string, verifier AuditSignatureVerifier) err
 	defer r.mu.Unlock()
 	if r.verifiers == nil {
 		r.verifiers = make(map[string]AuditSignatureVerifier)
+	}
+	if existing, ok := r.verifiers[keyID]; ok {
+		if existing.Algorithm() != verifier.Algorithm() {
+			return fmt.Errorf("audit key id %q is already registered with algorithm %q", keyID, existing.Algorithm())
+		}
+		if !sameAuditVerifier(existing, verifier) {
+			return fmt.Errorf("audit key id %q is already registered with different key material", keyID)
+		}
+		return nil
 	}
 	r.verifiers[keyID] = verifier
 	return nil
@@ -617,6 +1156,9 @@ func (r *KeyRing) KeyIDs() []string {
 // a KeyRing.
 type AuditVerifier struct {
 	KeyRing *KeyRing
+	// Checkpoint, when non-nil, is a separately trusted commitment that
+	// VerifyChain compares the supplied log against.
+	Checkpoint *AuditCheckpoint
 }
 
 // NewAuditVerifier creates a verifier backed by ring.
@@ -624,18 +1166,43 @@ func NewAuditVerifier(ring *KeyRing) *AuditVerifier {
 	return &AuditVerifier{KeyRing: ring}
 }
 
+// NewAuditVerifierWithCheckpoint creates a verifier that enforces checkpoint.
+func NewAuditVerifierWithCheckpoint(ring *KeyRing, checkpoint AuditCheckpoint) *AuditVerifier {
+	cp := checkpoint
+	return &AuditVerifier{KeyRing: ring, Checkpoint: &cp}
+}
+
 // VerifyEvent verifies a single event using this key ring.
 func (r *KeyRing) VerifyEvent(event AuditEvent) error {
 	return NewAuditVerifier(r).VerifyEvent(event)
 }
 
-// VerifyChain verifies a complete event chain using this key ring.
-func (r *KeyRing) VerifyChain(events []AuditEvent) error {
-	return NewAuditVerifier(r).VerifyChain(events)
+// VerifyChain verifies a complete event chain using this key ring. An
+// optional trusted checkpoint detects truncation; pass one, or use
+// VerifyChainWithCheckpoint, whenever the terminal sequence is known.
+func (r *KeyRing) VerifyChain(events []AuditEvent, checkpoints ...AuditCheckpoint) error {
+	return NewAuditVerifier(r).VerifyChain(events, checkpoints...)
+}
+
+// VerifyChainWithCheckpoint verifies a chain and compares it to a trusted
+// checkpoint covering the stream id, terminal sequence, and head hash.
+func (r *KeyRing) VerifyChainWithCheckpoint(events []AuditEvent, checkpoint AuditCheckpoint) error {
+	return NewAuditVerifierWithCheckpoint(r, checkpoint).VerifyChain(events)
+}
+
+// VerifyChainAgainstCheckpoint is an alias for VerifyChainWithCheckpoint.
+func (r *KeyRing) VerifyChainAgainstCheckpoint(events []AuditEvent, checkpoint AuditCheckpoint) error {
+	return r.VerifyChainWithCheckpoint(events, checkpoint)
+}
+
+// VerifyChainAtCheckpoint is an alias for VerifyChainWithCheckpoint.
+func (r *KeyRing) VerifyChainAtCheckpoint(events []AuditEvent, checkpoint AuditCheckpoint) error {
+	return r.VerifyChainWithCheckpoint(events, checkpoint)
 }
 
 // VerifyEvent verifies a single event's canonical hash, algorithm/key
-// binding, and signature. Chain linkage is verified by VerifyChain.
+// binding, stream binding, and signature. Chain linkage is verified by
+// VerifyChain.
 func (v *AuditVerifier) VerifyEvent(event AuditEvent) error {
 	if v == nil || v.KeyRing == nil {
 		return fmt.Errorf("%w: nil key ring", ErrAuditVerification)
@@ -645,6 +1212,9 @@ func (v *AuditVerifier) VerifyEvent(event AuditEvent) error {
 	}
 	if !validAuditAlgorithm(event.Algorithm) {
 		return fmt.Errorf("%w: unsupported algorithm %q", ErrAuditVerification, event.Algorithm)
+	}
+	if auditEventStreamID(event) == "" {
+		return fmt.Errorf("%w: missing stream id", ErrAuditVerification)
 	}
 	if event.EventHash == "" {
 		return fmt.Errorf("%w: missing event hash", ErrAuditVerification)
@@ -673,13 +1243,44 @@ func (v *AuditVerifier) VerifyEvent(event AuditEvent) error {
 	return nil
 }
 
-// VerifyChain verifies sequence continuity (1..N), PrevHash linkage,
-// canonical hashes, algorithm/key IDs, and signatures for every event.
-func (v *AuditVerifier) VerifyChain(events []AuditEvent) error {
+func verifyAuditCheckpoint(events []AuditEvent, checkpoint AuditCheckpoint) error {
+	if checkpoint.StreamID == "" {
+		return fmt.Errorf("%w: checkpoint missing stream id", ErrAuditVerification)
+	}
+	if checkpoint.Sequence == 0 {
+		return fmt.Errorf("%w: checkpoint has invalid terminal sequence 0", ErrAuditVerification)
+	}
+	if checkpoint.HeadHash == "" {
+		return fmt.Errorf("%w: checkpoint missing head hash", ErrAuditVerification)
+	}
+	if len(events) == 0 {
+		return fmt.Errorf("%w: empty audit log cannot satisfy checkpoint at sequence %d", ErrAuditVerification, checkpoint.Sequence)
+	}
+	last := events[len(events)-1]
+	streamID := auditEventStreamID(events[0])
+	if streamID != checkpoint.StreamID {
+		return fmt.Errorf("%w: log stream %q does not match checkpoint stream %q",
+			ErrAuditVerification, streamID, checkpoint.StreamID)
+	}
+	if last.Sequence != checkpoint.Sequence {
+		return fmt.Errorf("%w: log ends at sequence %d, checkpoint expects %d",
+			ErrAuditVerification, last.Sequence, checkpoint.Sequence)
+	}
+	if subtle.ConstantTimeCompare([]byte(last.EventHash), []byte(checkpoint.HeadHash)) != 1 {
+		return fmt.Errorf("%w: log head hash does not match checkpoint", ErrAuditVerification)
+	}
+	return nil
+}
+
+func (v *AuditVerifier) verifyChain(events []AuditEvent, checkpoint *AuditCheckpoint) error {
 	if v == nil || v.KeyRing == nil {
 		return fmt.Errorf("%w: nil key ring", ErrAuditVerification)
 	}
+	if len(events) == 0 {
+		return fmt.Errorf("%w: empty audit log", ErrAuditVerification)
+	}
 	prev := ""
+	streamID := ""
 	for i := range events {
 		wantSeq := uint64(i + 1)
 		if events[i].Sequence != wantSeq {
@@ -693,7 +1294,58 @@ func (v *AuditVerifier) VerifyChain(events []AuditEvent) error {
 		if err := v.VerifyEvent(events[i]); err != nil {
 			return fmt.Errorf("event %d: %w", i, err)
 		}
+		sid := auditEventStreamID(events[i])
+		if i == 0 {
+			streamID = sid
+		} else if sid != streamID {
+			return fmt.Errorf("%w: event %d belongs to stream %q, want %q",
+				ErrAuditVerification, i, sid, streamID)
+		}
 		prev = events[i].EventHash
 	}
+	if checkpoint != nil {
+		return verifyAuditCheckpoint(events, *checkpoint)
+	}
 	return nil
+}
+
+// VerifyChain verifies sequence continuity (1..N), PrevHash linkage,
+// canonical hashes, algorithm/key IDs, stream binding, and signatures for
+// every event. When Checkpoint is set, or an optional checkpoint argument is
+// supplied, it also requires the log to end exactly at that trusted
+// checkpoint. Empty logs are rejected.
+func (v *AuditVerifier) VerifyChain(events []AuditEvent, checkpoints ...AuditCheckpoint) error {
+	if v == nil {
+		return fmt.Errorf("%w: nil verifier", ErrAuditVerification)
+	}
+	if len(checkpoints) > 1 {
+		return fmt.Errorf("%w: at most one trusted checkpoint may be supplied", ErrAuditVerification)
+	}
+	cp := v.Checkpoint
+	if len(checkpoints) == 1 {
+		if cp != nil && *cp != checkpoints[0] {
+			return fmt.Errorf("%w: conflicting trusted checkpoints", ErrAuditVerification)
+		}
+		supplied := checkpoints[0]
+		cp = &supplied
+	}
+	return v.verifyChain(events, cp)
+}
+
+// VerifyChainWithCheckpoint verifies the chain and compares it with checkpoint.
+func (v *AuditVerifier) VerifyChainWithCheckpoint(events []AuditEvent, checkpoint AuditCheckpoint) error {
+	if v == nil {
+		return fmt.Errorf("%w: nil verifier", ErrAuditVerification)
+	}
+	return v.verifyChain(events, &checkpoint)
+}
+
+// VerifyChainAgainstCheckpoint is an alias for VerifyChainWithCheckpoint.
+func (v *AuditVerifier) VerifyChainAgainstCheckpoint(events []AuditEvent, checkpoint AuditCheckpoint) error {
+	return v.VerifyChainWithCheckpoint(events, checkpoint)
+}
+
+// VerifyChainAtCheckpoint is an alias for VerifyChainWithCheckpoint.
+func (v *AuditVerifier) VerifyChainAtCheckpoint(events []AuditEvent, checkpoint AuditCheckpoint) error {
+	return v.VerifyChainWithCheckpoint(events, checkpoint)
 }

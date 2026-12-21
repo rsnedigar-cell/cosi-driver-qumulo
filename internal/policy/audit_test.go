@@ -492,3 +492,381 @@ func TestAuditLoggerConcurrentStress(t *testing.T) {
 		t.Fatalf("concurrent chain invalid: %v", err)
 	}
 }
+
+type unverifiableSigner struct {
+	keyID     string
+	algorithm string
+}
+
+func (s *unverifiableSigner) KeyID() string     { return s.keyID }
+func (s *unverifiableSigner) Algorithm() string { return s.algorithm }
+func (s *unverifiableSigner) Sign(string) (string, error) {
+	return "", nil
+}
+
+type emptySignatureSigner struct {
+	*Ed25519AuditSigner
+}
+
+func (s *emptySignatureSigner) Sign(string) (string, error) {
+	return "", nil
+}
+
+type fixedSignatureSigner struct {
+	*Ed25519AuditSigner
+	signature string
+}
+
+func (s *fixedSignatureSigner) Sign(string) (string, error) {
+	return s.signature, nil
+}
+
+func TestAuditLoggerRejectsUnverifiableSignatures(t *testing.T) {
+	priv, _ := newEd25519TestKey(t)
+	baseSigner, err := Ed25519Signer("ed-empty-sig", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := NewMemoryAuditSink()
+	logger, err := NewAuditLogger(&emptySignatureSigner{Ed25519AuditSigner: baseSigner}, sink)
+	if err != nil {
+		t.Fatalf("construct logger: %v", err)
+	}
+	if err := logger.Emit(context.Background(), testAuditEvent("provision", "alice", "/tenants/a")); err == nil {
+		t.Fatal("empty signature from signer adapter was acknowledged")
+	}
+	if sink.Len() != 0 || logger.Sequence() != 0 {
+		t.Fatalf("unverifiable event stored/acknowledged: events=%d seq=%d", sink.Len(), logger.Sequence())
+	}
+
+	forged := strings.Repeat("00", ed25519.SignatureSize)
+	forgedSigner := &fixedSignatureSigner{Ed25519AuditSigner: baseSigner, signature: forged}
+	sink = NewMemoryAuditSink()
+	logger, err = NewAuditLogger(forgedSigner, sink)
+	if err != nil {
+		t.Fatalf("construct forged logger: %v", err)
+	}
+	if err := logger.Emit(context.Background(), testAuditEvent("provision", "alice", "/tenants/a")); err == nil {
+		t.Fatal("unverifiable forged signature was acknowledged")
+	}
+	if sink.Len() != 0 || logger.Sequence() != 0 {
+		t.Fatalf("forged event stored/acknowledged: events=%d seq=%d", sink.Len(), logger.Sequence())
+	}
+
+	sink = NewMemoryAuditSink()
+	noVerifier, err := NewAuditLogger(&unverifiableSigner{keyID: "no-verifier", algorithm: AuditAlgorithmEd25519}, sink)
+	if err != nil {
+		t.Fatalf("construct unverified logger: %v", err)
+	}
+	if err := noVerifier.Emit(context.Background(), testAuditEvent("provision", "alice", "/tenants/a")); err == nil {
+		t.Fatal("event acknowledged with no registered verifier")
+	}
+	if err := noVerifier.Ready(); err == nil {
+		t.Fatal("logger reports ready without a verifier")
+	}
+	if sink.Len() != 0 || noVerifier.Sequence() != 0 {
+		t.Fatalf("event stored without verifier: events=%d seq=%d", sink.Len(), noVerifier.Sequence())
+	}
+}
+
+func TestAuditKeyIDsAreImmutableAcrossRotationAndKeyRing(t *testing.T) {
+	priv1, pub1 := newEd25519TestKey(t)
+	priv2, pub2 := newEd25519TestKey(t)
+	signer1, err := Ed25519Signer("fixed-key-id", priv1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer2, err := Ed25519Signer("fixed-key-id", priv2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := NewMemoryAuditSink()
+	logger, err := NewAuditLogger(signer1, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.Emit(context.Background(), testAuditEvent("provision", "alice", "/tenants/a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.RotateSigner(signer2); err == nil {
+		t.Fatal("rotation changed key material under an existing key id")
+	}
+	if err := logger.RotateSigner(signer1); err != nil {
+		t.Fatalf("idempotent rotation to same key rejected: %v", err)
+	}
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	hmacSigner, err := HMACSHA256Signer("fixed-key-id", secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.RotateSigner(hmacSigner); err == nil {
+		t.Fatal("rotation changed algorithm under an existing key id")
+	}
+
+	// KeyRing rejects re-registration under an existing ID with new key
+	// material or a different algorithm, while allowing the identical key.
+	ring := NewKeyRing()
+	if err := ring.AddEd25519("key-1", pub1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ring.AddVerifier("key-1", Ed25519Verifier(pub2)); err == nil {
+		t.Fatal("key ring replaced Ed25519 key under existing id")
+	}
+	if err := ring.AddHMAC("key-1", secret); err == nil {
+		t.Fatal("key ring changed algorithm under existing id")
+	}
+	if err := ring.AddEd25519("key-1", pub1); err != nil {
+		t.Fatalf("identical key re-registration rejected: %v", err)
+	}
+	conflictSigner, err := Ed25519Signer("key-1", priv2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ring.AddSigner(conflictSigner); err == nil {
+		t.Fatal("key ring accepted signer with conflicting key under existing id")
+	}
+}
+
+func TestAuditLoggerRestartRecoversDurableStreamHead(t *testing.T) {
+	priv, _ := newEd25519TestKey(t)
+	signer, err := Ed25519Signer("ed-restart", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := NewMemoryAuditSink()
+	logger1, err := NewAuditLogger(signer, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if _, err := logger1.SignAndEmit(ctx, testAuditEvent("provision", "alice", "/tenants/a")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logger2, err := NewAuditLogger(signer, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logger2.Sequence() != 2 || logger2.PrevHash() == "" {
+		t.Fatalf("restarted logger did not recover head: seq=%d prev=%q", logger2.Sequence(), logger2.PrevHash())
+	}
+	if _, err := logger2.SignAndEmit(ctx, testAuditEvent("deletion", "bob", "/tenants/a")); err != nil {
+		t.Fatal(err)
+	}
+	if logger2.Sequence() != 3 {
+		t.Fatalf("restarted sequence=%d want 3", logger2.Sequence())
+	}
+	events := sink.Events()
+	if len(events) != 3 {
+		t.Fatalf("events=%d want 3", len(events))
+	}
+	for i, ev := range events {
+		if ev.Sequence != uint64(i+1) {
+			t.Fatalf("event %d sequence=%d", i, ev.Sequence)
+		}
+	}
+	ring := NewKeyRing()
+	if err := ring.AddSigner(signer); err != nil {
+		t.Fatal(err)
+	}
+	cp := logger2.Checkpoint()
+	if err := NewAuditVerifier(ring).VerifyChain(events, cp); err != nil {
+		t.Fatalf("verify restarted chain: %v", err)
+	}
+}
+
+func TestAuditLoggerLostAcknowledgementDeduplicatesAndDoesNotFork(t *testing.T) {
+	priv, _ := newEd25519TestKey(t)
+	signer, err := Ed25519Signer("ed-lost-ack", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := NewMemoryAuditSink()
+	logger, err := NewAuditLogger(signer, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ev1 := testAuditEvent("deletion", "alice", "/tenants/a")
+	ev1.EventID = "stable-op-1"
+	ev1.Metadata["op"] = "stable"
+	sink.SetFailAfterCommit(errors.New("ack lost after durable commit"))
+	if err := logger.Emit(ctx, ev1); err == nil {
+		t.Fatal("lost acknowledgement was silently reported as success")
+	}
+	if sink.Len() != 1 {
+		t.Fatalf("committed event missing: len=%d", sink.Len())
+	}
+	if logger.Sequence() != 1 {
+		t.Fatalf("logger head not recovered after lost ack: seq=%d", logger.Sequence())
+	}
+	// Retrying the same stable operation id is idempotent and does not append
+	// a second event or reuse sequence 1.
+	if err := logger.Emit(ctx, ev1); err != nil {
+		t.Fatalf("idempotent retry failed: %v", err)
+	}
+	if sink.Len() != 1 {
+		t.Fatalf("idempotent retry duplicated event: len=%d", sink.Len())
+	}
+	ev2 := testAuditEvent("legal_hold_change", "bob", "/tenants/a")
+	if err := logger.Emit(ctx, ev2); err != nil {
+		t.Fatalf("next event after recovery failed: %v", err)
+	}
+	events := sink.Events()
+	if len(events) != 2 || events[0].Sequence != 1 || events[1].Sequence != 2 {
+		t.Fatalf("forked chain after lost ack: %+v", events)
+	}
+	if events[1].PrevHash != events[0].EventHash {
+		t.Fatal("recovered chain linkage broken")
+	}
+	ring := NewKeyRing()
+	if err := ring.AddSigner(signer); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewAuditVerifier(ring).VerifyChain(events, logger.Checkpoint()); err != nil {
+		t.Fatalf("verify recovered chain: %v", err)
+	}
+}
+
+func TestAuditVerifierCheckpointDetectsTruncationAndEmptyLog(t *testing.T) {
+	priv, _ := newEd25519TestKey(t)
+	signer, err := Ed25519Signer("ed-checkpoint", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := NewMemoryAuditSink()
+	logger, err := NewAuditLogger(signer, sink, WithAuditStreamID("stream-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		ev := testAuditEvent("provision", "alice", "/tenants/a")
+		ev.EventID = "op-" + string(rune('0'+i))
+		if err := logger.Emit(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ring := NewKeyRing()
+	if err := ring.AddSigner(signer); err != nil {
+		t.Fatal(err)
+	}
+	verifier := NewAuditVerifier(ring)
+	events := sink.Events()
+	cp := logger.Checkpoint()
+	if cp.StreamID != "stream-a" || cp.Sequence != 3 || cp.HeadHash == "" {
+		t.Fatalf("unexpected checkpoint: %+v", cp)
+	}
+	if err := verifier.VerifyChain(events, cp); err != nil {
+		t.Fatalf("checkpoint verification failed: %v", err)
+	}
+	if err := verifier.VerifyChainWithCheckpoint(events, cp); err != nil {
+		t.Fatalf("VerifyChainWithCheckpoint failed: %v", err)
+	}
+	// A valid prefix after deleting the final event must fail against the
+	// trusted checkpoint.
+	if err := verifier.VerifyChain(events[:2], cp); err == nil {
+		t.Fatal("truncated tail verified against trusted checkpoint")
+	}
+	if err := verifier.VerifyChainWithCheckpoint(events[:2], cp); err == nil {
+		t.Fatal("VerifyChainWithCheckpoint accepted truncated tail")
+	}
+	// Empty logs are never accepted.
+	if err := verifier.VerifyChain(nil); err == nil {
+		t.Fatal("empty audit log verified")
+	}
+	if err := verifier.VerifyChain([]AuditEvent{}); err == nil {
+		t.Fatal("empty audit log slice verified")
+	}
+	if err := verifier.VerifyChain([]AuditEvent{}, cp); err == nil {
+		t.Fatal("empty audit log verified against checkpoint")
+	}
+	// Checkpoint stream, sequence, and head hash are all enforced.
+	wrongStream := cp
+	wrongStream.StreamID = "stream-b"
+	if err := verifier.VerifyChain(events, wrongStream); err == nil {
+		t.Fatal("checkpoint stream mismatch accepted")
+	}
+	wrongSeq := cp
+	wrongSeq.Sequence = 4
+	if err := verifier.VerifyChain(events, wrongSeq); err == nil {
+		t.Fatal("checkpoint sequence mismatch accepted")
+	}
+	wrongHash := cp
+	wrongHash.HeadHash = strings.Repeat("ab", 32)
+	if err := verifier.VerifyChain(events, wrongHash); err == nil {
+		t.Fatal("checkpoint head hash mismatch accepted")
+	}
+	// Stream ID is bound into the signed event; modifying it breaks verification.
+	tampered := sink.Events()
+	tampered[1].Metadata[AuditMetadataStreamID] = "stream-b"
+	if err := verifier.VerifyChain(tampered); err == nil {
+		t.Fatal("event with altered signed stream id verified")
+	}
+	if err := verifier.VerifyEvent(tampered[1]); err == nil {
+		t.Fatal("VerifyEvent accepted altered stream id")
+	}
+	// Verifier.Checkpoint field also enforces the terminal checkpoint.
+	enforced := NewAuditVerifier(ring)
+	enforced.Checkpoint = &cp
+	if err := enforced.VerifyChain(events[:2]); err == nil {
+		t.Fatal("verifier Checkpoint field did not detect truncation")
+	}
+}
+
+type lossyMemorySink struct {
+	*MemoryAuditSink
+	mu       sync.Mutex
+	failOnce bool
+}
+
+func (s *lossyMemorySink) Emit(ctx context.Context, event AuditEvent) error {
+	if err := s.MemoryAuditSink.Emit(ctx, event); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failOnce {
+		s.failOnce = false
+		return errors.New("lost ack after commit")
+	}
+	return nil
+}
+
+func TestAuditLoggerRecoversThroughWrappedSinkEmitOverride(t *testing.T) {
+	priv, _ := newEd25519TestKey(t)
+	signer, err := Ed25519Signer("ed-wrap", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &lossyMemorySink{MemoryAuditSink: NewMemoryAuditSink(), failOnce: true}
+	logger, err := NewAuditLogger(signer, wrapped, WithAuditStreamID("wrap-stream"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ev := testAuditEvent("deletion", "alice", "/tenants/a")
+	ev.EventID = "wrap-op-1"
+	if err := logger.Emit(ctx, ev); err == nil {
+		t.Fatal("expected lost ack error")
+	}
+	if logger.Sequence() != 1 || wrapped.Len() != 1 {
+		t.Fatalf("head not recovered through wrapper: seq=%d len=%d", logger.Sequence(), wrapped.Len())
+	}
+	ev2 := testAuditEvent("legal_hold_change", "bob", "/tenants/a")
+	if err := logger.Emit(ctx, ev2); err != nil {
+		t.Fatalf("emit after wrapped-sink recovery: %v", err)
+	}
+	events := wrapped.Events()
+	if len(events) != 2 || events[1].Sequence != 2 || events[1].PrevHash != events[0].EventHash {
+		t.Fatalf("forked chain through wrapped sink: %+v", events)
+	}
+	ring := NewKeyRing()
+	if err := ring.AddSigner(signer); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewAuditVerifier(ring).VerifyChain(events, logger.Checkpoint()); err != nil {
+		t.Fatalf("verify wrapped-sink chain: %v", err)
+	}
+}
