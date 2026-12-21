@@ -3,10 +3,12 @@ package driver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -537,6 +539,7 @@ func TestRotationManagerOverlappingLifecycle(t *testing.T) {
 	replayed, err := mgr.EnsureInitialKey(ctx, EnsureInitialKeyRequest{
 		GrantID:   "grant-1",
 		ClusterID: "cluster-a",
+		BucketID:  "bucket-1",
 		Owner:     qumulo.Identity{AuthID: "auth-1", Name: "user-1"},
 		Now:       t0.Add(time.Minute),
 	})
@@ -569,15 +572,23 @@ func TestRotationManagerOverlappingLifecycle(t *testing.T) {
 		t.Fatalf("secondary state = %q, want draining", rotated.Secondary.State)
 	}
 	wantExpiry := rotateAt.Add(grace)
-	if !rotated.Secondary.ExpiresAt.Equal(wantExpiry) {
-		t.Fatalf("secondary expiry = %s, want %s", rotated.Secondary.ExpiresAt, wantExpiry)
-	}
 	if rotated.Generation != 2 || rotated.Revision != 2 {
 		t.Fatalf("rotation generation/revision = %d/%d, want 2/2", rotated.Generation, rotated.Revision)
 	}
 	if fake.keyCount() != 2 || !fake.has(initial.Primary.AccessKeyID) || !fake.has(rotated.Primary.AccessKeyID) {
 		t.Fatalf("expected two active keys during grace window, fake keys=%d", fake.keyCount())
 	}
+	if !rotated.DeliveryPending || !rotated.Secondary.ExpiresAt.IsZero() {
+		t.Fatalf("retirement interval started before credential delivery confirmation: %+v", rotated.Secondary)
+	}
+	confirmed, err := mgr.ConfirmCredentialDelivery(ctx, "grant-1", rotated.Primary.AccessKeyID, rotateAt)
+	if err != nil {
+		t.Fatalf("ConfirmCredentialDelivery: %v", err)
+	}
+	if !confirmed.Secondary.ExpiresAt.Equal(wantExpiry) {
+		t.Fatalf("confirmed secondary expiry = %s, want %s", confirmed.Secondary.ExpiresAt, wantExpiry)
+	}
+	rotated = confirmed
 
 	// A second rotation during the grace window must be blocked.
 	beforeGraceEnd := rotateAt.Add(grace / 2)
@@ -657,6 +668,10 @@ func TestRotationManagerForceReapExpired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rotated, err = mgr.ConfirmCredentialDelivery(ctx, "grant-1", rotated.Primary.AccessKeyID, t0.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
 	expiredAt := rotated.Secondary.ExpiresAt.Add(time.Second)
 
 	// Expired secondary without ForceReapExpired is still blocked.
@@ -714,16 +729,51 @@ func (s *faultGrantStore) setSaveErr(err error) {
 	s.saveErr = err
 }
 
+type finalSaveFaultStore struct {
+	GrantRecordStore
+	mu      sync.Mutex
+	intent  bool
+	saveErr error
+	calls   int
+}
+
+func isPendingMintPayload(data []byte) bool {
+	var rec GrantRotationRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return false
+	}
+	return rec.PendingMint != nil
+}
+
+func (s *finalSaveFaultStore) SaveGrantRecord(ctx context.Context, grantID string, data []byte, expectedRevision uint64) (uint64, error) {
+	s.mu.Lock()
+	s.calls++
+	fail := s.saveErr != nil
+	if s.intent {
+		fail = fail && isPendingMintPayload(data)
+	} else {
+		fail = fail && !isPendingMintPayload(data)
+	}
+	err := s.saveErr
+	s.mu.Unlock()
+	if fail {
+		return 0, err
+	}
+	return s.GrantRecordStore.SaveGrantRecord(ctx, grantID, data, expectedRevision)
+}
+
 func TestRotationManagerRollbackOnPersistFailureRevokesNewKey(t *testing.T) {
+	ctx := context.Background()
 	for _, tc := range []struct {
-		name string
-		err  error
+		name   string
+		intent bool
+		err    error
 	}{
-		{"store error", errors.New("injected persist failure")},
-		{"CAS conflict", fmt.Errorf("%w: injected stale revision", ErrRevisionConflict)},
+		{"intent persist failure mints nothing", true, errors.New("injected intent persist failure")},
+		{"final persist failure rolls back new key", false, errors.New("injected final persist failure")},
+		{"final CAS conflict rolls back new key", false, fmt.Errorf("%w: injected stale revision", ErrRevisionConflict)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
 			baseStore, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
 			if err != nil {
 				t.Fatal(err)
@@ -733,8 +783,7 @@ func TestRotationManagerRollbackOnPersistFailureRevokesNewKey(t *testing.T) {
 			t0 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 			initial := d2EnsureInitial(t, ctx, initialMgr, t0)
 
-			faulty := &faultGrantStore{GrantRecordStore: baseStore}
-			faulty.setSaveErr(tc.err)
+			faulty := &finalSaveFaultStore{GrantRecordStore: baseStore, intent: tc.intent, saveErr: tc.err}
 			mgr := NewRotationManager(faulty, fake, "cluster-a", time.Hour)
 			mgr.ForceReapExpired = true
 
@@ -742,20 +791,29 @@ func TestRotationManagerRollbackOnPersistFailureRevokesNewKey(t *testing.T) {
 			if err == nil {
 				t.Fatal("BeginRotation unexpectedly succeeded with failing persist")
 			}
-			if tc.name == "CAS conflict" && !errors.Is(err, ErrRevisionConflict) {
+			if !tc.intent && strings.Contains(tc.name, "CAS conflict") && !errors.Is(err, ErrRevisionConflict) {
 				t.Fatalf("error %v does not wrap ErrRevisionConflict", err)
 			}
 
 			created := fake.createdIDs()
-			if len(created) != 2 {
-				t.Fatalf("created keys = %v, want initial + one rolled-back candidate", created)
-			}
-			rolledBackID := created[1]
-			if fake.has(rolledBackID) {
-				t.Fatalf("newly minted key %s leaked after persist failure", rolledBackID)
-			}
-			if fake.keyCount() != 1 || !fake.has(initial.Primary.AccessKeyID) {
-				t.Fatalf("existing primary damaged by rollback: keys=%d", fake.keyCount())
+			if tc.intent {
+				if len(created) != 1 {
+					t.Fatalf("created keys = %v, want only the initial key when intent persist fails", created)
+				}
+				if fake.keyCount() != 1 || !fake.has(initial.Primary.AccessKeyID) {
+					t.Fatalf("intent failure changed keys: %d", fake.keyCount())
+				}
+			} else {
+				if len(created) != 2 {
+					t.Fatalf("created keys = %v, want initial + one rolled-back candidate", created)
+				}
+				rolledBackID := created[1]
+				if fake.has(rolledBackID) {
+					t.Fatalf("newly minted key %s leaked after persist failure", rolledBackID)
+				}
+				if fake.keyCount() != 1 || !fake.has(initial.Primary.AccessKeyID) {
+					t.Fatalf("existing primary damaged by rollback: keys=%d", fake.keyCount())
+				}
 			}
 
 			// Durable record remains the original one-key state.
@@ -767,8 +825,14 @@ func TestRotationManagerRollbackOnPersistFailureRevokesNewKey(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if rec.Primary.AccessKeyID != initial.Primary.AccessKeyID || rec.Secondary != nil || rec.Generation != 1 {
+			if rec.Primary.AccessKeyID != initial.Primary.AccessKeyID || rec.Secondary != nil || rec.Generation != 1 || rec.Revision != 1 {
 				t.Fatalf("record changed despite failed persist: %+v", rec)
+			}
+			// A later retry reconciles any fenced intent left by the failure
+			// and completes a normal rotation.
+			retryMgr := NewRotationManager(baseStore, fake, "cluster-a", time.Hour)
+			if _, err := retryMgr.BeginRotation(ctx, "grant-1", t0.Add(2*time.Minute)); err != nil {
+				t.Fatalf("retry BeginRotation after failed persist: %v", err)
 			}
 		})
 	}
@@ -781,6 +845,10 @@ func TestRotationManagerFailClosedOnDeleteErrors(t *testing.T) {
 		t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
 		initial := d2EnsureInitial(t, ctx, mgr, t0)
 		rotated, err := mgr.BeginRotation(ctx, "grant-1", t0.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rotated, err = mgr.ConfirmCredentialDelivery(ctx, "grant-1", rotated.Primary.AccessKeyID, t0.Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -843,6 +911,14 @@ func TestRotationManagerFailClosedOnDeleteErrors(t *testing.T) {
 		if fake.has(rotated.Primary.AccessKeyID) {
 			t.Fatal("primary key was not revoked while continuing after secondary failure")
 		}
+		// The durable Revoking tombstone blocks replay of the deleted primary
+		// after a partial revoke.
+		if rec, replayErr := mgr.EnsureInitialKey(ctx, EnsureInitialKeyRequest{
+			GrantID: "grant-1", ClusterID: "cluster-a", BucketID: "bucket-1",
+			Owner: qumulo.Identity{AuthID: "auth-1", Name: "user-1"}, GracePeriod: time.Hour, Now: t0.Add(time.Minute),
+		}); replayErr == nil || rec != nil {
+			t.Fatalf("EnsureInitialKey replayed partially revoked grant: (%+v, %v)", rec, replayErr)
+		}
 		fake.setDeleteError(initial.Primary.AccessKeyID, nil)
 		if err := mgr.RevokeAll(ctx, "grant-1"); err != nil {
 			t.Fatalf("retry RevokeAll: %v", err)
@@ -895,193 +971,313 @@ func (s *corruptingGrantStore) SaveGrantRecord(ctx context.Context, grantID stri
 	return s.GrantRecordStore.SaveGrantRecord(ctx, grantID, corrupted, expectedRevision)
 }
 
-func TestMigrateGrantRecordVerifyBeforeDelete(t *testing.T) {
+type hookSaveStore struct {
+	GrantRecordStore
+	afterSave func()
+}
+
+func (s *hookSaveStore) SaveGrantRecord(ctx context.Context, grantID string, data []byte, expectedRevision uint64) (uint64, error) {
+	rev, err := s.GrantRecordStore.SaveGrantRecord(ctx, grantID, data, expectedRevision)
+	if err == nil && s.afterSave != nil {
+		s.afterSave()
+	}
+	return rev, err
+}
+
+// legacySnapshotAdapter exposes a restricted filesystem legacy store as the
+// revision-aware snapshot reader and cleaner used by migration.
+type legacySnapshotAdapter struct {
+	store   *RestrictedFilesystemGrantStore
+	binding LegacyGrantBinding
+}
+
+func (a *legacySnapshotAdapter) ReadLegacyGrantRecord(ctx context.Context, grantID string) ([]byte, error) {
+	return a.store.ReadLegacyGrantRecord(ctx, grantID)
+}
+
+func (a *legacySnapshotAdapter) ReadLegacyGrantRecordRevision(ctx context.Context, grantID string) ([]byte, uint64, error) {
+	return a.store.ReadLegacyGrantRecordRevision(ctx, grantID)
+}
+
+func (a *legacySnapshotAdapter) ReadLegacyGrantSnapshot(ctx context.Context, grantID string) (LegacyGrantSnapshot, error) {
+	data, rev, err := a.store.LoadGrantRecord(ctx, grantID)
+	if err != nil {
+		return LegacyGrantSnapshot{}, err
+	}
+	return LegacyGrantSnapshot{Data: data, Revision: rev, Binding: a.binding}, nil
+}
+
+func (a *legacySnapshotAdapter) DeleteLegacyGrantRecord(ctx context.Context, grantID string) error {
+	return errors.New("migration must delete exact source revision, not grant ID alone")
+}
+
+func (a *legacySnapshotAdapter) DeleteLegacyGrantRecordRevision(ctx context.Context, grantID string, expectedRevision uint64) error {
+	return a.store.DeleteLegacyGrantRecordRevision(ctx, grantID, expectedRevision)
+}
+
+func d2LegacyAccessKeyJSON(t *testing.T, id, secret, authID string) []byte {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{
+		"access_key_id":     id,
+		"secret_access_key": secret,
+		"owner":             map[string]any{"auth_id": authID, "name": "user-1"},
+		"creation_time":     "2026-01-02T03:04:05Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestMigrateGrantRecordTranslatesAndFencesSource(t *testing.T) {
 	ctx := context.Background()
-	legacyRoot := filepath.Join(t.TempDir(), "legacy")
-	legacyStore, err := NewRestrictedFilesystemGrantStore(legacyRoot, "cluster-a", d2TestGrantKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyBytes := []byte(`{"access_key_id":"legacy-key","secret_access_key":"legacy-secret"}`)
-	legacyRev, err := legacyStore.SaveGrantRecord(ctx, "grant-1", legacyBytes, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	targetStore, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleaned := 0
-	reader := LegacyGrantReaderFunc(func(ctx context.Context, grantID string) ([]byte, error) {
-		data, _, err := legacyStore.LoadGrantRecord(ctx, grantID)
-		return data, err
-	})
-	cleaner := LegacyGrantCleanerFunc(func(ctx context.Context, grantID string) error {
-		cleaned++
-		return legacyStore.DeleteGrantRecord(ctx, grantID, legacyRev)
-	})
-	if err := MigrateGrantRecord(ctx, "grant-1", reader, targetStore, cleaner); err != nil {
-		t.Fatalf("MigrateGrantRecord: %v", err)
-	}
-	if cleaned != 1 {
-		t.Fatalf("legacy cleaner calls = %d, want 1", cleaned)
-	}
-	got, _, err := targetStore.LoadGrantRecord(ctx, "grant-1")
-	if err != nil || !bytes.Equal(got, legacyBytes) {
-		t.Fatalf("migrated target record = (%q, %v), want %q", got, err, legacyBytes)
-	}
-	if _, _, err := legacyStore.LoadGrantRecord(ctx, "grant-1"); !errors.Is(err, ErrGrantRecordNotFound) {
-		t.Fatalf("legacy record still present after migration: %v", err)
-	}
-
-	// Idempotent retry when target already has the identical record still
-	// verifies and only then cleans a lingering legacy copy.
-	t.Run("target already identical", func(t *testing.T) {
-		if _, err := legacyStore.SaveGrantRecord(ctx, "grant-2", legacyBytes, 0); err != nil {
-			t.Fatal(err)
-		}
-		// Reload revision after save.
-		_, rev, err := legacyStore.LoadGrantRecord(ctx, "grant-2")
+	newAdapter := func(t *testing.T, grantID string, payload []byte) (*legacySnapshotAdapter, uint64) {
+		t.Helper()
+		legacyRoot := filepath.Join(t.TempDir(), "legacy")
+		legacyStore, err := NewRestrictedFilesystemGrantStore(legacyRoot, "cluster-a", d2TestGrantKey())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := targetStore.SaveGrantRecord(ctx, "grant-2", legacyBytes, 0); err != nil {
+		rev, err := legacyStore.SaveGrantRecord(ctx, grantID, payload, 0)
+		if err != nil {
 			t.Fatal(err)
 		}
-		cleaned := 0
-		err = MigrateGrantRecord(ctx, "grant-2",
-			LegacyGrantReaderFunc(func(ctx context.Context, grantID string) ([]byte, error) {
-				data, _, err := legacyStore.LoadGrantRecord(ctx, grantID)
-				return data, err
-			}),
-			targetStore,
-			LegacyGrantCleanerFunc(func(ctx context.Context, grantID string) error {
-				cleaned++
-				return legacyStore.DeleteGrantRecord(ctx, grantID, rev)
-			}),
-		)
+		adapter := &legacySnapshotAdapter{
+			store: legacyStore,
+			binding: LegacyGrantBinding{
+				ClusterID: "cluster-a",
+				TenantID:  "tenant-a",
+				BucketID:  "bucket-1",
+				Owner:     qumulo.Identity{AuthID: "auth-1", Name: "user-1"},
+			},
+		}
+		return adapter, rev
+	}
+	decodeTarget := func(t *testing.T, target *SecretGrantStore, grantID string) *GrantRotationRecord {
+		t.Helper()
+		data, _, err := target.LoadGrantRecord(ctx, grantID)
 		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := (&RotationManager{ClusterID: "cluster-a"}).decodeRecord(grantID, data)
+		if err != nil {
+			t.Fatalf("migrated record failed rotation decoder: %v", err)
+		}
+		return rec
+	}
+
+	t.Run("production AccessKey payload is translated and decoded", func(t *testing.T) {
+		payload := d2LegacyAccessKeyJSON(t, "legacy-key", "legacy-secret", "auth-1")
+		adapter, _ := newAdapter(t, "grant-1", payload)
+		target, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := MigrateGrantRecord(ctx, "grant-1", adapter, target, adapter); err != nil {
+			t.Fatalf("MigrateGrantRecord: %v", err)
+		}
+		rec := decodeTarget(t, target, "grant-1")
+		if rec.GrantID != "grant-1" || rec.ClusterID != "cluster-a" || rec.TenantID != "tenant-a" || rec.BucketID != "bucket-1" {
+			t.Fatalf("migrated binding = %+v", rec)
+		}
+		if rec.Owner.AuthID != "auth-1" || rec.Primary == nil || rec.Primary.AccessKeyID != "legacy-key" || rec.Primary.SecretAccessKey != "legacy-secret" {
+			t.Fatalf("migrated key payload = %+v", rec)
+		}
+		if _, _, err := target.LoadGrantRecord(ctx, "grant-1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := adapter.store.LoadGrantRecord(ctx, "grant-1"); !errors.Is(err, ErrGrantRecordNotFound) {
+			t.Fatalf("legacy record still present after exact-revision migration: %v", err)
+		}
+	})
+
+	t.Run("idempotent retry with equivalent target deletes lingering source", func(t *testing.T) {
+		payload := d2LegacyAccessKeyJSON(t, "legacy-key", "legacy-secret", "auth-1")
+		adapter, rev := newAdapter(t, "grant-2", payload)
+		target, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := MigrateGrantRecord(ctx, "grant-2", adapter, target, adapter); err != nil {
+			t.Fatal(err)
+		}
+		// Recreate a lingering identical legacy copy and retry.
+		rev, err = adapter.store.SaveGrantRecord(ctx, "grant-2", payload, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		cleaner := &countingRevisionCleaner{inner: adapter, calls: &calls, wantRev: rev}
+		if err := MigrateGrantRecord(ctx, "grant-2", adapter, target, cleaner); err != nil {
 			t.Fatalf("idempotent migration: %v", err)
 		}
-		if cleaned != 1 {
-			t.Fatalf("cleaner calls = %d, want 1", cleaned)
+		if calls != 1 {
+			t.Fatalf("cleaner calls = %d, want 1", calls)
 		}
 	})
 
-	// A differing target record aborts before deleting legacy.
-	t.Run("target differs", func(t *testing.T) {
-		legacyStore2, err := NewRestrictedFilesystemGrantStore(filepath.Join(t.TempDir(), "legacy"), "cluster-a", d2TestGrantKey())
+	t.Run("untranslated raw target is rejected and source preserved", func(t *testing.T) {
+		payload := d2LegacyAccessKeyJSON(t, "legacy-key", "legacy-secret", "auth-1")
+		adapter, _ := newAdapter(t, "grant-3", payload)
+		target, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := legacyStore2.SaveGrantRecord(ctx, "grant-3", legacyBytes, 0); err != nil {
+		if _, err := target.SaveGrantRecord(ctx, "grant-3", payload, 0); err != nil {
 			t.Fatal(err)
 		}
-		target2, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
-		if err != nil {
-			t.Fatal(err)
+		if err := MigrateGrantRecord(ctx, "grant-3", adapter, target, adapter); !errors.Is(err, ErrGrantRecordIntegrity) {
+			t.Fatalf("migration error = %v, want ErrGrantRecordIntegrity", err)
 		}
-		if _, err := target2.SaveGrantRecord(ctx, "grant-3", []byte("different"), 0); err != nil {
-			t.Fatal(err)
-		}
-		cleaned := 0
-		err = MigrateGrantRecord(ctx, "grant-3",
-			LegacyGrantReaderFunc(func(ctx context.Context, grantID string) ([]byte, error) {
-				data, _, err := legacyStore2.LoadGrantRecord(ctx, grantID)
-				return data, err
-			}),
-			target2,
-			LegacyGrantCleanerFunc(func(ctx context.Context, grantID string) error {
-				cleaned++
-				return nil
-			}),
-		)
-		if !errors.Is(err, ErrGrantRecordIntegrity) {
-			t.Fatalf("migration with differing target error = %v, want ErrGrantRecordIntegrity", err)
-		}
-		if cleaned != 0 {
-			t.Fatalf("cleaner called despite differing target: %d", cleaned)
-		}
-		if _, _, err := legacyStore2.LoadGrantRecord(ctx, "grant-3"); err != nil {
-			t.Fatalf("legacy record deleted despite mismatch: %v", err)
+		if _, _, err := adapter.store.LoadGrantRecord(ctx, "grant-3"); err != nil {
+			t.Fatalf("legacy record deleted despite target mismatch: %v", err)
 		}
 	})
 
-	// Target write failure preserves legacy and does not call cleaner.
-	t.Run("target write failure", func(t *testing.T) {
-		legacyStore2, err := NewRestrictedFilesystemGrantStore(filepath.Join(t.TempDir(), "legacy"), "cluster-a", d2TestGrantKey())
+	t.Run("differing valid target aborts before delete", func(t *testing.T) {
+		payload := d2LegacyAccessKeyJSON(t, "legacy-key", "legacy-secret", "auth-1")
+		adapter, _ := newAdapter(t, "grant-4", payload)
+		target, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := legacyStore2.SaveGrantRecord(ctx, "grant-4", legacyBytes, 0); err != nil {
+		other := &GrantRotationRecord{
+			GrantID: "grant-4", ClusterID: "cluster-a", BucketID: "bucket-2",
+			Owner:      qumulo.Identity{AuthID: "auth-1", Name: "user-1"},
+			Primary:    &KeySlot{AccessKeyID: "other", SecretAccessKey: "other-secret", State: KeyStateActive},
+			Generation: 1, Revision: 1, GracePeriod: time.Hour,
+		}
+		encoded, _ := json.Marshal(other)
+		if _, err := target.SaveGrantRecord(ctx, "grant-4", encoded, 0); err != nil {
 			t.Fatal(err)
 		}
-		baseTarget, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
-		if err != nil {
-			t.Fatal(err)
+		if err := MigrateGrantRecord(ctx, "grant-4", adapter, target, adapter); !errors.Is(err, ErrGrantRecordIntegrity) {
+			t.Fatalf("migration error = %v, want ErrGrantRecordIntegrity", err)
 		}
-		faulty := &faultGrantStore{GrantRecordStore: baseTarget, saveErr: errors.New("target write failed")}
-		cleaned := 0
-		err = MigrateGrantRecord(ctx, "grant-4",
-			LegacyGrantReaderFunc(func(ctx context.Context, grantID string) ([]byte, error) {
-				data, _, err := legacyStore2.LoadGrantRecord(ctx, grantID)
-				return data, err
-			}),
-			faulty,
-			LegacyGrantCleanerFunc(func(ctx context.Context, grantID string) error {
-				cleaned++
-				return nil
-			}),
-		)
-		if err == nil {
-			t.Fatal("migration with target write failure unexpectedly succeeded")
-		}
-		if cleaned != 0 {
-			t.Fatalf("cleaner called after target write failure: %d", cleaned)
-		}
-		if _, _, err := legacyStore2.LoadGrantRecord(ctx, "grant-4"); err != nil {
-			t.Fatalf("legacy record deleted after target write failure: %v", err)
+		if _, _, err := adapter.store.LoadGrantRecord(ctx, "grant-4"); err != nil {
+			t.Fatalf("legacy record deleted despite differing target: %v", err)
 		}
 	})
 
-	// A target that corrupts the write fails read-back verification and must
-	// not delete the legacy record.
-	t.Run("target read-back verification failure", func(t *testing.T) {
-		legacyStore2, err := NewRestrictedFilesystemGrantStore(filepath.Join(t.TempDir(), "legacy"), "cluster-a", d2TestGrantKey())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := legacyStore2.SaveGrantRecord(ctx, "grant-5", legacyBytes, 0); err != nil {
-			t.Fatal(err)
-		}
-		baseTarget, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
-		if err != nil {
-			t.Fatal(err)
-		}
-		corrupting := &corruptingGrantStore{GrantRecordStore: baseTarget}
-		cleaned := 0
-		err = MigrateGrantRecord(ctx, "grant-5",
-			LegacyGrantReaderFunc(func(ctx context.Context, grantID string) ([]byte, error) {
-				data, _, err := legacyStore2.LoadGrantRecord(ctx, grantID)
-				return data, err
-			}),
-			corrupting,
-			LegacyGrantCleanerFunc(func(ctx context.Context, grantID string) error {
-				cleaned++
-				return nil
-			}),
-		)
-		if !errors.Is(err, ErrGrantRecordIntegrity) {
-			t.Fatalf("verification failure error = %v, want ErrGrantRecordIntegrity", err)
-		}
-		if cleaned != 0 {
-			t.Fatalf("cleaner called despite failed read-back verification: %d", cleaned)
-		}
-		if _, _, err := legacyStore2.LoadGrantRecord(ctx, "grant-5"); err != nil {
-			t.Fatalf("legacy record deleted despite failed verification: %v", err)
+	t.Run("target write failure and read-back corruption preserve source", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			make func(*SecretGrantStore) GrantRecordStore
+		}{
+			{"write failure", func(t *SecretGrantStore) GrantRecordStore {
+				return &faultGrantStore{GrantRecordStore: t, saveErr: errors.New("target write failed")}
+			}},
+			{"corrupt read-back", func(t *SecretGrantStore) GrantRecordStore {
+				return &corruptingGrantStore{GrantRecordStore: t}
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				payload := d2LegacyAccessKeyJSON(t, "legacy-key", "legacy-secret", "auth-1")
+				adapter, _ := newAdapter(t, "grant-5", payload)
+				base, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+				if err != nil {
+					t.Fatal(err)
+				}
+				cleaned := 0
+				cleaner := LegacyGrantCleanerFunc(func(context.Context, string) error { cleaned++; return nil })
+				err = MigrateGrantRecord(ctx, "grant-5", adapter, tc.make(base), cleaner)
+				if err == nil {
+					t.Fatal("migration unexpectedly succeeded")
+				}
+				if cleaned != 0 {
+					t.Fatalf("cleaner called despite failure: %d", cleaned)
+				}
+				if _, _, err := adapter.store.LoadGrantRecord(ctx, "grant-5"); err != nil {
+					t.Fatalf("legacy record deleted despite failure: %v", err)
+				}
+			})
 		}
 	})
+
+	t.Run("concurrent legacy update after target write aborts cutover", func(t *testing.T) {
+		payload := d2LegacyAccessKeyJSON(t, "legacy-key", "legacy-secret", "auth-1")
+		adapter, sourceRev := newAdapter(t, "grant-6", payload)
+		base, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := d2LegacyAccessKeyJSON(t, "legacy-key-2", "legacy-secret-2", "auth-1")
+		hook := &hookSaveStore{GrantRecordStore: base}
+		hook.afterSave = func() {
+			if _, err := adapter.store.SaveGrantRecord(ctx, "grant-6", updated, sourceRev); err != nil {
+				t.Errorf("concurrent legacy update failed: %v", err)
+			}
+		}
+		cleaned := 0
+		cleaner := LegacyGrantCleanerFunc(func(context.Context, string) error { cleaned++; return nil })
+		if err := MigrateGrantRecord(ctx, "grant-6", adapter, hook, cleaner); !errors.Is(err, ErrGrantRecordIntegrity) {
+			t.Fatalf("migration error = %v, want ErrGrantRecordIntegrity for changed legacy source", err)
+		}
+		if cleaned != 0 {
+			t.Fatalf("cleaner called after concurrent source update: %d", cleaned)
+		}
+		got, rev, err := adapter.store.LoadGrantRecord(ctx, "grant-6")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, updated) || rev == sourceRev {
+			t.Fatalf("concurrent legacy update was lost: rev=%d old=%d data=%q", rev, sourceRev, got)
+		}
+	})
+
+	t.Run("stale exact-revision delete cannot remove concurrent legacy update", func(t *testing.T) {
+		payload := d2LegacyAccessKeyJSON(t, "legacy-key", "legacy-secret", "auth-1")
+		adapter, rev := newAdapter(t, "grant-7", payload)
+		target, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := d2LegacyAccessKeyJSON(t, "new-key", "new-secret", "auth-1")
+		mutatingCleaner := &mutatingRevisionCleaner{adapter: adapter, update: updated}
+		err = MigrateGrantRecord(ctx, "grant-7", adapter, target, mutatingCleaner)
+		if !errors.Is(err, ErrRevisionConflict) {
+			t.Fatalf("migration error = %v, want ErrRevisionConflict from stale revision delete", err)
+		}
+		got, _, loadErr := adapter.store.LoadGrantRecord(ctx, "grant-7")
+		if loadErr != nil || !bytes.Equal(got, updated) {
+			t.Fatalf("concurrent legacy record was deleted by stale revision: got=%q err=%v", got, loadErr)
+		}
+		_ = rev
+	})
+}
+
+type countingRevisionCleaner struct {
+	inner   LegacyGrantRevisionCleaner
+	calls   *int
+	wantRev uint64
+}
+
+func (c *countingRevisionCleaner) DeleteLegacyGrantRecord(ctx context.Context, grantID string) error {
+	return c.inner.DeleteLegacyGrantRecordRevision(ctx, grantID, c.wantRev)
+}
+
+func (c *countingRevisionCleaner) DeleteLegacyGrantRecordRevision(ctx context.Context, grantID string, expectedRevision uint64) error {
+	if expectedRevision != c.wantRev {
+		return fmt.Errorf("%w: got rev %d want %d", ErrRevisionConflict, expectedRevision, c.wantRev)
+	}
+	*c.calls++
+	return c.inner.DeleteLegacyGrantRecordRevision(ctx, grantID, expectedRevision)
+}
+
+type mutatingRevisionCleaner struct {
+	adapter *legacySnapshotAdapter
+	update  []byte
+}
+
+func (m *mutatingRevisionCleaner) DeleteLegacyGrantRecord(ctx context.Context, grantID string) error {
+	return errors.New("must use revision cleaner")
+}
+
+func (m *mutatingRevisionCleaner) DeleteLegacyGrantRecordRevision(ctx context.Context, grantID string, expectedRevision uint64) error {
+	if _, err := m.adapter.store.SaveGrantRecord(ctx, grantID, m.update, expectedRevision); err != nil {
+		return err
+	}
+	return m.adapter.store.DeleteLegacyGrantRecordRevision(ctx, grantID, expectedRevision)
 }
 
 // barrierLoadStore holds the first two LoadGrantRecord calls until both
@@ -1216,5 +1412,1078 @@ func TestRotationManagerConcurrentCASRace(t *testing.T) {
 		persisted.Secondary == nil ||
 		persisted.Secondary.AccessKeyID != initial.Primary.AccessKeyID {
 		t.Fatalf("persisted record after race = %+v, winner=%+v", persisted, winner)
+	}
+}
+
+type barrierAbsentStore struct {
+	GrantRecordStore
+	mu      sync.Mutex
+	waiters int
+	once    sync.Once
+	ready   chan struct{}
+	release chan struct{}
+}
+
+func newBarrierAbsentStore(base GrantRecordStore) *barrierAbsentStore {
+	return &barrierAbsentStore{
+		GrantRecordStore: base,
+		ready:            make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+}
+
+func (s *barrierAbsentStore) LoadGrantRecord(ctx context.Context, grantID string) ([]byte, uint64, error) {
+	data, rev, err := s.GrantRecordStore.LoadGrantRecord(ctx, grantID)
+	if errors.Is(err, ErrGrantRecordNotFound) {
+		s.mu.Lock()
+		s.waiters++
+		waiter := s.waiters
+		if waiter == 2 {
+			s.once.Do(func() { close(s.ready) })
+		}
+		s.mu.Unlock()
+		if waiter <= 2 {
+			<-s.release
+		}
+	}
+	return data, rev, err
+}
+
+type wrongOwnerKeys struct {
+	*fakeRotationKeys
+}
+
+func (w *wrongOwnerKeys) CreateAccessKey(ctx context.Context, owner qumulo.Identity) (*qumulo.AccessKey, error) {
+	k, err := w.fakeRotationKeys.CreateAccessKey(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	w.fakeRotationKeys.mu.Lock()
+	stored := w.fakeRotationKeys.keys[k.AccessKeyID]
+	stored.Owner = qumulo.Identity{AuthID: "auth-victim", Name: "victim"}
+	w.fakeRotationKeys.keys[k.AccessKeyID] = stored
+	w.fakeRotationKeys.mu.Unlock()
+	copyK := stored
+	return &copyK, nil
+}
+
+func TestEnsureInitialKeyRejectsCrossBindingReplayAndCASLoser(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("replay verifies immutable binding tuple", func(t *testing.T) {
+		mgr, fake, _, _ := d2NewRotationFixture(t)
+		req := EnsureInitialKeyRequest{
+			GrantID: "grant-1", ClusterID: "cluster-a", TenantID: "tenant-a", BucketID: "bucket-1",
+			Owner: qumulo.Identity{AuthID: "auth-1", Name: "user-1"}, GracePeriod: time.Hour, Now: t0,
+		}
+		initial, err := mgr.EnsureInitialKey(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secret := initial.Primary.SecretAccessKey
+		cases := []struct {
+			name   string
+			mutate func(*EnsureInitialKeyRequest)
+		}{
+			{"different bucket", func(r *EnsureInitialKeyRequest) { r.BucketID = "bucket-2" }},
+			{"different tenant", func(r *EnsureInitialKeyRequest) { r.TenantID = "tenant-b" }},
+			{"different owner", func(r *EnsureInitialKeyRequest) { r.Owner = qumulo.Identity{AuthID: "auth-2", Name: "user-1"} }},
+			{"different cluster request", func(r *EnsureInitialKeyRequest) { r.ClusterID = "cluster-b" }},
+			{"missing bucket", func(r *EnsureInitialKeyRequest) { r.BucketID = "" }},
+			{"missing owner auth id", func(r *EnsureInitialKeyRequest) { r.Owner = qumulo.Identity{Name: "user-1"} }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				bad := req
+				tc.mutate(&bad)
+				got, err := mgr.EnsureInitialKey(ctx, bad)
+				if err == nil {
+					t.Fatalf("EnsureInitialKey unexpectedly succeeded: %+v", got)
+				}
+				if got != nil && got.Primary != nil && got.Primary.SecretAccessKey == secret {
+					t.Fatal("cross-binding replay returned the original credential")
+				}
+				if strings.Contains(err.Error(), secret) {
+					t.Fatal("error leaked the original credential")
+				}
+				if fake.keyCount() != 1 || len(fake.createdIDs()) != 1 {
+					t.Fatalf("cross-binding replay changed keys: count=%d created=%v", fake.keyCount(), fake.createdIDs())
+				}
+			})
+		}
+	})
+
+	t.Run("replay fails if recorded key is no longer owned or active", func(t *testing.T) {
+		mgr, fake, _, _ := d2NewRotationFixture(t)
+		req := EnsureInitialKeyRequest{
+			GrantID: "grant-1", ClusterID: "cluster-a", BucketID: "bucket-1",
+			Owner: qumulo.Identity{AuthID: "auth-1", Name: "user-1"}, GracePeriod: time.Hour, Now: t0,
+		}
+		initial, err := mgr.EnsureInitialKey(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake.mu.Lock()
+		k := fake.keys[initial.Primary.AccessKeyID]
+		k.Owner.AuthID = "auth-attacker"
+		fake.keys[initial.Primary.AccessKeyID] = k
+		fake.mu.Unlock()
+		if got, err := mgr.EnsureInitialKey(ctx, req); err == nil || got != nil {
+			t.Fatalf("replay with foreign-owned key = (%+v, %v), want error", got, err)
+		}
+	})
+
+	t.Run("wrong-owner created key is rejected and not revoked as another principal", func(t *testing.T) {
+		base, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake := newFakeRotationKeys()
+		keys := &wrongOwnerKeys{fakeRotationKeys: fake}
+		mgr := NewRotationManager(base, keys, "cluster-a", time.Hour)
+		req := EnsureInitialKeyRequest{
+			GrantID: "grant-1", ClusterID: "cluster-a", BucketID: "bucket-1",
+			Owner: qumulo.Identity{AuthID: "auth-1", Name: "user-1"}, GracePeriod: time.Hour, Now: t0,
+		}
+		if rec, err := mgr.EnsureInitialKey(ctx, req); err == nil || rec != nil {
+			t.Fatalf("wrong-owner key EnsureInitialKey = (%+v, %v), want error", rec, err)
+		}
+		if len(fake.createdIDs()) != 1 || !fake.has(fake.createdIDs()[0]) {
+			t.Fatalf("foreign-owned key was revoked or missing: created=%v", fake.createdIDs())
+		}
+		data, _, loadErr := base.LoadGrantRecord(ctx, "grant-1")
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		rec, decodeErr := mgr.decodeRecord("grant-1", data)
+		if decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		if rec.Primary != nil || rec.PendingMint != nil {
+			t.Fatalf("wrong-owner key persisted or intent left open: %+v", rec)
+		}
+	})
+
+	t.Run("CAS loser with different binding never receives winner secret", func(t *testing.T) {
+		base, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := newBarrierAbsentStore(base)
+		fake := newFakeRotationKeys()
+		mgr := NewRotationManager(store, fake, "cluster-a", time.Hour)
+		reqs := []EnsureInitialKeyRequest{
+			{GrantID: "grant-1", ClusterID: "cluster-a", TenantID: "tenant-a", BucketID: "bucket-a", Owner: qumulo.Identity{AuthID: "auth-a", Name: "user-a"}, GracePeriod: time.Hour, Now: t0},
+			{GrantID: "grant-1", ClusterID: "cluster-a", TenantID: "tenant-b", BucketID: "bucket-b", Owner: qumulo.Identity{AuthID: "auth-b", Name: "user-b"}, GracePeriod: time.Hour, Now: t0},
+		}
+		results := make([]*GrantRotationRecord, 2)
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range reqs {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				results[idx], errs[idx] = mgr.EnsureInitialKey(ctx, reqs[idx])
+			}(i)
+		}
+		close(start)
+		select {
+		case <-store.ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for both absent loads")
+		}
+		close(store.release)
+		wg.Wait()
+		successIdx := -1
+		failures := 0
+		for i := range results {
+			if errs[i] == nil {
+				if successIdx != -1 {
+					t.Fatalf("both cross-binding initializers succeeded: %+v %+v", results[0], results[1])
+				}
+				successIdx = i
+				continue
+			}
+			failures++
+			if results[i] != nil {
+				t.Fatalf("failed CAS loser returned record: %+v", results[i])
+			}
+		}
+		if successIdx == -1 || failures != 1 {
+			t.Fatalf("successIdx=%d failures=%d errs=%v, want one winner and one rejected loser", successIdx, failures, errs)
+		}
+		winner := results[successIdx]
+		if winner.TenantID != reqs[successIdx].TenantID || winner.BucketID != reqs[successIdx].BucketID || winner.Owner.AuthID != reqs[successIdx].Owner.AuthID {
+			t.Fatalf("winner record does not match winning binding: %+v", winner)
+		}
+		for i := range errs {
+			if errs[i] != nil && strings.Contains(errs[i].Error(), winner.Primary.SecretAccessKey) {
+				t.Fatal("CAS loser error leaked winner secret")
+			}
+		}
+		if fake.keyCount() != 1 || len(fake.createdIDs()) != 1 {
+			t.Fatalf("CAS loser minted an extra key: count=%d created=%v", fake.keyCount(), fake.createdIDs())
+		}
+	})
+}
+
+func TestGrantKeyLoaderRejectsSymlinkTraversalAndPreservesRawBytes(t *testing.T) {
+	dir := t.TempDir()
+	raw := append([]byte(d2TestGrantKey()), '\r', '\n')
+	keyPath := filepath.Join(dir, "grant.key")
+	if err := os.WriteFile(keyPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(keyPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadDedicatedGrantKeyFile(keyPath)
+	if err != nil {
+		t.Fatalf("LoadDedicatedGrantKeyFile: %v", err)
+	}
+	if !bytes.Equal([]byte(loaded), raw) {
+		t.Fatalf("key loader altered raw bytes: got %q want %q", []byte(loaded), raw)
+	}
+	if !bytes.HasSuffix([]byte(loaded), []byte{'\r', '\n'}) {
+		t.Fatal("trailing CR/LF bytes were stripped from raw key")
+	}
+
+	t.Run("symlink leaf rejected", func(t *testing.T) {
+		link := filepath.Join(dir, "grant-link.key")
+		if err := os.Symlink(keyPath, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadDedicatedGrantKeyFile(link); err == nil || !errors.Is(err, ErrGrantKeyInvalid) {
+			t.Fatalf("symlink leaf error = %v, want ErrGrantKeyInvalid", err)
+		}
+	})
+
+	t.Run("symlink parent rejected", func(t *testing.T) {
+		linkDir := filepath.Join(t.TempDir(), "linked-dir")
+		if err := os.Symlink(dir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadDedicatedGrantKeyFile(filepath.Join(linkDir, "grant.key")); err == nil || !errors.Is(err, ErrGrantKeyInvalid) {
+			t.Fatalf("symlink parent error = %v, want ErrGrantKeyInvalid", err)
+		}
+	})
+
+	t.Run("permissive mode rejected", func(t *testing.T) {
+		bad := filepath.Join(dir, "permissive.key")
+		if err := os.WriteFile(bad, raw, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(bad, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadDedicatedGrantKeyFile(bad); err == nil || !errors.Is(err, ErrGrantKeyInvalid) {
+			t.Fatalf("permissive key error = %v, want ErrGrantKeyInvalid", err)
+		}
+	})
+
+	t.Run("hardlinked key rejected", func(t *testing.T) {
+		hard := filepath.Join(dir, "hardlink.key")
+		if err := os.Link(keyPath, hard); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(hard)
+		if _, err := LoadDedicatedGrantKeyFile(keyPath); err == nil || !errors.Is(err, ErrGrantKeyInvalid) {
+			t.Fatalf("hardlinked key error = %v, want ErrGrantKeyInvalid", err)
+		}
+	})
+
+	t.Run("untrusted writable parent rejected", func(t *testing.T) {
+		parent := filepath.Join(t.TempDir(), "open-parent")
+		if err := os.Mkdir(parent, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(parent, 0777); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(parent, "grant.key")
+		if err := os.WriteFile(p, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadDedicatedGrantKeyFile(p); err == nil || !errors.Is(err, ErrGrantKeyInvalid) {
+			t.Fatalf("world-writable parent error = %v, want ErrGrantKeyInvalid", err)
+		}
+	})
+}
+
+func TestRestrictedGrantStoreDescriptorSafetyAndNonReusableRevisions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("symlink leaf cannot redirect read write or delete", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "grants")
+		store, err := NewRestrictedFilesystemGrantStore(root, "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"original"}`), 0); err != nil {
+			t.Fatal(err)
+		}
+		victimRoot := filepath.Join(t.TempDir(), "victim")
+		victim, err := NewRestrictedFilesystemGrantStore(victimRoot, "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := victim.SaveGrantRecord(ctx, "victim", []byte(`{"record":"victim"}`), 0); err != nil {
+			t.Fatal(err)
+		}
+		recordPath := filepath.Join(root, "grant-1.grant.v2")
+		if err := os.Remove(recordPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(victimRoot, "victim.grant.v2"), recordPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.LoadGrantRecord(ctx, "grant-1"); !errors.Is(err, ErrGrantPermissions) {
+			t.Fatalf("symlink load error = %v, want ErrGrantPermissions", err)
+		}
+		if _, err := store.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"overwrite"}`), 1); !errors.Is(err, ErrGrantPermissions) {
+			t.Fatalf("symlink save error = %v, want ErrGrantPermissions", err)
+		}
+		if err := store.DeleteGrantRecord(ctx, "grant-1", 1); !errors.Is(err, ErrGrantPermissions) {
+			t.Fatalf("symlink delete error = %v, want ErrGrantPermissions", err)
+		}
+		got, _, err := victim.LoadGrantRecord(ctx, "victim")
+		if err != nil || string(got) != `{"record":"victim"}` {
+			t.Fatalf("victim record changed through symlink: %q err=%v", got, err)
+		}
+	})
+
+	t.Run("root symlink and hardlinked record rejected", func(t *testing.T) {
+		realRoot := filepath.Join(t.TempDir(), "real")
+		store, err := NewRestrictedFilesystemGrantStore(realRoot, "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"one"}`), 0); err != nil {
+			t.Fatal(err)
+		}
+		linkRoot := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(realRoot, linkRoot); err != nil {
+			t.Fatal(err)
+		}
+		linkStore, err := NewRestrictedFilesystemGrantStore(linkRoot, "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := linkStore.LoadGrantRecord(ctx, "grant-1"); !errors.Is(err, ErrGrantPermissions) {
+			t.Fatalf("root symlink load error = %v, want ErrGrantPermissions", err)
+		}
+		if _, err := linkStore.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"two"}`), 1); !errors.Is(err, ErrGrantPermissions) {
+			t.Fatalf("root symlink save error = %v, want ErrGrantPermissions", err)
+		}
+		hard := filepath.Join(realRoot, "hard")
+		if err := os.Link(filepath.Join(realRoot, "grant-1.grant.v2"), hard); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.LoadGrantRecord(ctx, "grant-1"); !errors.Is(err, ErrGrantPermissions) {
+			t.Fatalf("hardlinked record load error = %v, want ErrGrantPermissions", err)
+		}
+		if err := os.Remove(hard); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("two instances cannot lose a CAS update", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "grants")
+		storeA, err := NewRestrictedFilesystemGrantStore(root, "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		storeB, err := NewRestrictedFilesystemGrantStore(root, "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev1, err := storeA.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"base"}`), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, gotRev, err := storeA.LoadGrantRecord(ctx, "grant-1"); err != nil || gotRev != rev1 {
+			t.Fatalf("load rev = %d, %v; want %d", gotRev, err, rev1)
+		}
+		if _, gotRev, err := storeB.LoadGrantRecord(ctx, "grant-1"); err != nil || gotRev != rev1 {
+			t.Fatalf("second load rev = %d, %v; want %d", gotRev, err, rev1)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		revs := make([]uint64, 2)
+		errs := make([]error, 2)
+		for i, st := range []*RestrictedFilesystemGrantStore{storeA, storeB} {
+			wg.Add(1)
+			go func(idx int, s *RestrictedFilesystemGrantStore) {
+				defer wg.Done()
+				<-start
+				revs[idx], errs[idx] = s.SaveGrantRecord(ctx, "grant-1", []byte(fmt.Sprintf(`{"record":"writer-%d"}`, idx)), rev1)
+			}(i, st)
+		}
+		close(start)
+		wg.Wait()
+		successes := 0
+		conflicts := 0
+		winner := -1
+		for i := range errs {
+			if errs[i] == nil {
+				successes++
+				winner = i
+			} else if errors.Is(errs[i], ErrRevisionConflict) {
+				conflicts++
+			} else {
+				t.Fatalf("unexpected save error: %v", errs[i])
+			}
+		}
+		if successes != 1 || conflicts != 1 {
+			t.Fatalf("successes=%d conflicts=%d errs=%v, want 1/1", successes, conflicts, errs)
+		}
+		got, gotRev, err := storeA.LoadGrantRecord(ctx, "grant-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != fmt.Sprintf(`{"record":"writer-%d"}`, winner) || gotRev != revs[winner] {
+			t.Fatalf("lost update: got %q rev=%d, winner=%d rev=%d", got, gotRev, winner, revs[winner])
+		}
+	})
+
+	t.Run("delete and recreate uses new revision token", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "grants")
+		storeA, err := NewRestrictedFilesystemGrantStore(root, "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		storeB, err := NewRestrictedFilesystemGrantStore(root, "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldRev, err := storeA.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"old"}`), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := storeA.DeleteGrantRecord(ctx, "grant-1", oldRev); err != nil {
+			t.Fatal(err)
+		}
+		newRev, err := storeB.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"replacement"}`), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if newRev == oldRev {
+			t.Fatalf("revision token reused across delete/recreate: %d", newRev)
+		}
+		if err := storeB.DeleteGrantRecord(ctx, "grant-1", oldRev); !errors.Is(err, ErrRevisionConflict) {
+			t.Fatalf("delayed delete with reused revision error = %v, want ErrRevisionConflict", err)
+		}
+		got, gotRev, err := storeA.LoadGrantRecord(ctx, "grant-1")
+		if err != nil || string(got) != `{"record":"replacement"}` || gotRev != newRev {
+			t.Fatalf("replacement record damaged by delayed delete: got=%q rev=%d err=%v", got, gotRev, err)
+		}
+	})
+}
+
+type lostResponseKeys struct {
+	*fakeRotationKeys
+	mu       sync.Mutex
+	failOnce bool
+	err      error
+}
+
+func (l *lostResponseKeys) CreateAccessKey(ctx context.Context, owner qumulo.Identity) (*qumulo.AccessKey, error) {
+	k, err := l.fakeRotationKeys.CreateAccessKey(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	fail := l.failOnce
+	if fail {
+		l.failOnce = false
+	}
+	e := l.err
+	l.mu.Unlock()
+	if fail {
+		if e == nil {
+			e = errors.New("response lost after Core created key")
+		}
+		return nil, e
+	}
+	return k, nil
+}
+
+func TestRotationManagerReconcilesLostCreateAndOrphanSlots(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	req := EnsureInitialKeyRequest{
+		GrantID: "grant-1", ClusterID: "cluster-a", BucketID: "bucket-1",
+		Owner: qumulo.Identity{AuthID: "auth-1", Name: "user-1"}, GracePeriod: time.Hour, Now: t0,
+	}
+
+	t.Run("lost response orphan is discovered and revoked", func(t *testing.T) {
+		baseStore, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake := newFakeRotationKeys()
+		keys := &lostResponseKeys{fakeRotationKeys: fake, failOnce: true}
+		mgr := NewRotationManager(baseStore, keys, "cluster-a", time.Hour)
+		if rec, err := mgr.EnsureInitialKey(ctx, req); err == nil || rec != nil {
+			t.Fatalf("lost response EnsureInitialKey = (%+v, %v), want error", rec, err)
+		}
+		if fake.keyCount() != 0 {
+			t.Fatalf("lost-response orphan remained active: %v", fake.createdIDs())
+		}
+		data, _, err := baseStore.LoadGrantRecord(ctx, "grant-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := mgr.decodeRecord("grant-1", data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Primary != nil || rec.PendingMint != nil || len(rec.PendingCleanup) != 0 {
+			t.Fatalf("orphan reconciliation left dirty record: %+v", rec)
+		}
+		// Next attempt must succeed and only consume one Core slot.
+		got, err := mgr.EnsureInitialKey(ctx, req)
+		if err != nil {
+			t.Fatalf("retry EnsureInitialKey: %v", err)
+		}
+		if got.Primary == nil || fake.keyCount() != 1 {
+			t.Fatalf("retry produced keys=%d record=%+v", fake.keyCount(), got)
+		}
+	})
+
+	t.Run("pending cleanup survives revocation failure", func(t *testing.T) {
+		baseStore, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		req2 := req
+		req2.GrantID = "grant-cleanup"
+		fake := newFakeRotationKeys()
+		fake.setDeleteError("AKIAFIXTURE0001", errors.New("delete temporarily failed"))
+		keys := &lostResponseKeys{fakeRotationKeys: fake, failOnce: true}
+		mgr := NewRotationManager(baseStore, keys, "cluster-a", time.Hour)
+		if rec, err := mgr.EnsureInitialKey(ctx, req2); err == nil || rec != nil {
+			t.Fatalf("lost-response EnsureInitialKey = (%+v, %v), want error", rec, err)
+		}
+		if !fake.has("AKIAFIXTURE0001") {
+			t.Fatal("fake did not retain orphan during injected delete failure")
+		}
+		data, _, err := baseStore.LoadGrantRecord(ctx, "grant-cleanup")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := mgr.decodeRecord("grant-cleanup", data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stringInSlice("AKIAFIXTURE0001", rec.PendingCleanup) || rec.PendingMint != nil || rec.Primary != nil {
+			t.Fatalf("pending cleanup not retained while delete failed: %+v", rec)
+		}
+		fake.setDeleteError("AKIAFIXTURE0001", nil)
+		got, err := mgr.EnsureInitialKey(ctx, req2)
+		if err != nil {
+			t.Fatalf("retry after delete recovery: %v", err)
+		}
+		if got.Primary == nil || fake.has("AKIAFIXTURE0001") || fake.keyCount() != 1 {
+			t.Fatalf("cleanup retry failed: primary=%+v keys=%d created=%v", got.Primary, fake.keyCount(), fake.createdIDs())
+		}
+	})
+
+	t.Run("preexisting orphan is cleaned before rotation", func(t *testing.T) {
+		mgr, fake, _, _ := d2NewRotationFixture(t)
+		initial := d2EnsureInitial(t, ctx, mgr, t0)
+		orphan, err := fake.CreateAccessKey(ctx, qumulo.Identity{AuthID: "auth-1", Name: "user-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.BeginRotation(ctx, "grant-1", t0.Add(time.Minute)); err != nil {
+			t.Fatalf("BeginRotation with orphan present: %v", err)
+		}
+		if fake.has(orphan.AccessKeyID) {
+			t.Fatal("preexisting owner-scoped orphan consumed a Core slot after rotation")
+		}
+		if fake.keyCount() != 2 || !fake.has(initial.Primary.AccessKeyID) {
+			t.Fatalf("unexpected keys after rotation cleanup: count=%d created=%v", fake.keyCount(), fake.createdIDs())
+		}
+	})
+}
+
+type commitThenErrorStore struct {
+	GrantRecordStore
+	mu       sync.Mutex
+	failWhen func([]byte) bool
+	err      error
+	failed   bool
+}
+
+func (s *commitThenErrorStore) SaveGrantRecord(ctx context.Context, grantID string, data []byte, expectedRevision uint64) (uint64, error) {
+	rev, err := s.GrantRecordStore.SaveGrantRecord(ctx, grantID, data, expectedRevision)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	fail := !s.failed && s.failWhen != nil && s.failWhen(data)
+	if fail {
+		s.failed = true
+	}
+	injected := s.err
+	s.mu.Unlock()
+	if fail {
+		return 0, injected
+	}
+	return rev, nil
+}
+
+func isFinalPayload(data []byte) bool {
+	var rec GrantRotationRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return false
+	}
+	return rec.PendingMint == nil && rec.Primary != nil
+}
+
+func TestRotationManagerAmbiguousCommittedSaveIsVerifiedNotRevoked(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("initial key remains active when committed save response is lost", func(t *testing.T) {
+		base, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake := newFakeRotationKeys()
+		store := &commitThenErrorStore{GrantRecordStore: base, failWhen: isFinalPayload, err: errors.New("response lost after commit")}
+		mgr := NewRotationManager(store, fake, "cluster-a", time.Hour)
+		req := EnsureInitialKeyRequest{
+			GrantID: "grant-1", ClusterID: "cluster-a", BucketID: "bucket-1",
+			Owner: qumulo.Identity{AuthID: "auth-1", Name: "user-1"}, GracePeriod: time.Hour, Now: t0,
+		}
+		rec, err := mgr.EnsureInitialKey(ctx, req)
+		if err != nil {
+			t.Fatalf("EnsureInitialKey after committed-but-lost save: %v", err)
+		}
+		if rec.Primary == nil || !fake.has(rec.Primary.AccessKeyID) {
+			t.Fatalf("committed primary was revoked or missing: rec=%+v keys=%d", rec, fake.keyCount())
+		}
+		if len(fake.deleteCalls) != 0 {
+			t.Fatalf("delete called for committed primary: %v", fake.deleteCalls)
+		}
+	})
+
+	t.Run("rotated primary remains active when committed save response is lost", func(t *testing.T) {
+		base, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake := newFakeRotationKeys()
+		setup := NewRotationManager(base, fake, "cluster-a", time.Hour)
+		initial := d2EnsureInitial(t, ctx, setup, t0)
+		store := &commitThenErrorStore{GrantRecordStore: base, failWhen: isFinalPayload, err: errors.New("response lost after rotation commit")}
+		mgr := NewRotationManager(store, fake, "cluster-a", time.Hour)
+		rec, err := mgr.BeginRotation(ctx, "grant-1", t0.Add(time.Minute))
+		if err != nil {
+			t.Fatalf("BeginRotation after committed-but-lost save: %v", err)
+		}
+		if rec.Primary == nil || rec.Primary.AccessKeyID == initial.Primary.AccessKeyID || !fake.has(rec.Primary.AccessKeyID) {
+			t.Fatalf("committed rotated primary revoked or wrong: %+v keys=%d", rec, fake.keyCount())
+		}
+		if !fake.has(initial.Primary.AccessKeyID) || fake.keyCount() != 2 {
+			t.Fatalf("rotation keys damaged: count=%d", fake.keyCount())
+		}
+		if !rec.DeliveryPending {
+			t.Fatal("committed rotation did not retain delivery gate")
+		}
+	})
+}
+
+type blockingCreateKeys struct {
+	*fakeRotationKeys
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingCreateKeys) CreateAccessKey(ctx context.Context, owner qumulo.Identity) (*qumulo.AccessKey, error) {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.fakeRotationKeys.CreateAccessKey(ctx, owner)
+}
+
+func TestRotationManagerRevokeAllFencesInFlightInitialization(t *testing.T) {
+	ctx := context.Background()
+	base, err := NewSecretGrantStore(NewMemorySecretBackend(), "cluster-a", d2TestGrantKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeRotationKeys()
+	keys := &blockingCreateKeys{fakeRotationKeys: fake, started: make(chan struct{}), release: make(chan struct{})}
+	mgr := NewRotationManager(base, keys, "cluster-a", time.Hour)
+	t0 := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	req := EnsureInitialKeyRequest{
+		GrantID: "grant-1", ClusterID: "cluster-a", BucketID: "bucket-1",
+		Owner: qumulo.Identity{AuthID: "auth-1", Name: "user-1"}, GracePeriod: time.Hour, Now: t0,
+	}
+	type result struct {
+		rec *GrantRotationRecord
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rec, err := mgr.EnsureInitialKey(ctx, req)
+		done <- result{rec, err}
+	}()
+	select {
+	case <-keys.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initializer did not reach Core create")
+	}
+	// RevokeAll must CAS a durable Revoking tombstone while the initializer is
+	// still inside Core key creation, and must not report complete success.
+	err = mgr.RevokeAll(ctx, "grant-1")
+	if err == nil {
+		t.Fatal("RevokeAll reported success while an initialization was in flight")
+	}
+	data, _, loadErr := base.LoadGrantRecord(ctx, "grant-1")
+	if loadErr != nil {
+		t.Fatalf("revocation tombstone was not retained: %v", loadErr)
+	}
+	tomb, decodeErr := mgr.decodeRecord("grant-1", data)
+	if decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	if !tomb.Revoking || tomb.PendingMint == nil {
+		t.Fatalf("revocation tombstone missing fence/intent: %+v", tomb)
+	}
+	// Replay/minting is blocked during revocation.
+	if rec, replayErr := mgr.EnsureInitialKey(ctx, req); replayErr == nil || rec != nil {
+		t.Fatalf("EnsureInitialKey during revoking = (%+v, %v), want error", rec, replayErr)
+	}
+	close(keys.release)
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initializer did not finish after release")
+	}
+	if res.err == nil || res.rec != nil {
+		t.Fatalf("fenced initializer = (%+v, %v), want error and no credential", res.rec, res.err)
+	}
+	if fake.keyCount() != 0 {
+		t.Fatalf("in-flight initializer leaked key after revocation fence: %v", fake.createdIDs())
+	}
+	// Once the initializer has observed the fence and revoked its key, the
+	// retained tombstone can be finalized and removed.
+	if err := mgr.RevokeAll(ctx, "grant-1"); err != nil {
+		t.Fatalf("final RevokeAll: %v", err)
+	}
+	if _, _, err := base.LoadGrantRecord(ctx, "grant-1"); !errors.Is(err, ErrGrantRecordNotFound) {
+		t.Fatalf("tombstone remains after completed revocation: %v", err)
+	}
+	if fake.keyCount() != 0 {
+		t.Fatalf("keys remain after completed revocation: %d", fake.keyCount())
+	}
+}
+
+func TestGrantStoreLegacyFallbackReadOnlyAndRewrap(t *testing.T) {
+	ctx := context.Background()
+	fallback := []byte("rest-token-or-password-fallback-material")
+	dedicated := d2TestGrantKey()
+	legacyKey, err := deriveLegacyGrantKey(fallback, "cluster-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("legacy fallback cannot write but reads for migration", func(t *testing.T) {
+		backend := NewMemorySecretBackend()
+		legacyStore, err := NewSecretGrantStore(backend, "cluster-a", nil,
+			WithRequireDedicatedGrantKey(false), WithLegacyGrantKeyFallback(fallback))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := legacyStore.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"new"}`), 0); !errors.Is(err, ErrGrantKeyInvalid) {
+			t.Fatalf("legacy write error = %v, want ErrGrantKeyInvalid", err)
+		}
+		plain := []byte(`{"grant_id":"grant-1"}`)
+		sealed, err := SealGrantEnvelopeV2(legacyKey, "cluster-a", "grant-1", plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := backend.PutSecret(ctx, legacyStore.backendKey("grant-1"), sealed, 0); err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := legacyStore.LoadGrantRecord(ctx, "grant-1")
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("legacy read = (%q, %v), want %q", got, err, plain)
+		}
+
+		mixed, err := NewSecretGrantStore(backend, "cluster-a", dedicated,
+			WithRequireDedicatedGrantKey(false), WithLegacyGrantKeyFallback(fallback))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mixed.RewrapGrantRecord(ctx, "grant-1"); err != nil {
+			t.Fatalf("RewrapGrantRecord: %v", err)
+		}
+		raw, _, err := backend.GetSecret(ctx, mixed.backendKey("grant-1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenGrantEnvelopeV2([]byte(dedicated), "cluster-a", "grant-1", raw); err != nil {
+			t.Fatalf("rewrapped record not readable by dedicated key: %v", err)
+		}
+		if _, err := OpenGrantEnvelopeV2(legacyKey, "cluster-a", "grant-1", raw); err == nil {
+			t.Fatal("rewrapped record still decrypts under legacy key")
+		}
+		dedicatedOnly, err := NewSecretGrantStore(backend, "cluster-a", dedicated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err = dedicatedOnly.LoadGrantRecord(ctx, "grant-1")
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("dedicated-only read after rewrap = (%q, %v)", got, err)
+		}
+		if _, _, err := legacyStore.LoadGrantRecord(ctx, "grant-1"); !errors.Is(err, ErrGrantRecordIntegrity) {
+			t.Fatalf("legacy-only load after rewrap error = %v, want ErrGrantRecordIntegrity", err)
+		}
+	})
+
+	t.Run("previous key versions preserved until rewrap verified", func(t *testing.T) {
+		backend := NewMemorySecretBackend()
+		newKey := DedicatedGrantKey("abcdefghijklmnopqrstuvwxyz012345")
+		oldStore, err := NewSecretGrantStore(backend, "cluster-a", dedicated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain := []byte(`{"record":"old-wrap"}`)
+		if _, err := oldStore.SaveGrantRecord(ctx, "grant-1", plain, 0); err != nil {
+			t.Fatal(err)
+		}
+		transition, err := NewSecretGrantStore(backend, "cluster-a", newKey, WithPreviousGrantKeys(dedicated))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := transition.LoadGrantRecord(ctx, "grant-1")
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("load with previous key version = (%q, %v)", got, err)
+		}
+		if _, err := transition.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"new-write"}`), 1); err != nil {
+			t.Fatalf("write with current dedicated key: %v", err)
+		}
+		// The transition store wrote under newKey; rewrap a fresh old-wrapped
+		// record and verify old key is no longer needed only after rewrap.
+		if err := oldStore.DeleteGrantRecord(ctx, "grant-1", 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := oldStore.SaveGrantRecord(ctx, "grant-1", plain, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := transition.RewrapGrantRecord(ctx, "grant-1"); err != nil {
+			t.Fatalf("RewrapGrantRecord with previous key: %v", err)
+		}
+		newOnly, err := NewSecretGrantStore(backend, "cluster-a", newKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err = newOnly.LoadGrantRecord(ctx, "grant-1")
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("new-only load after rewrap = (%q, %v)", got, err)
+		}
+		if _, _, err := oldStore.LoadGrantRecord(ctx, "grant-1"); err == nil {
+			t.Fatal("old key unexpectedly still decrypts rewrapped record")
+		}
+	})
+
+	t.Run("restricted store legacy fallback is read-only and rewrap works", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "legacy-restricted")
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		plain := []byte(`{"record":"legacy-restricted"}`)
+		payload, err := json.Marshal(restrictedGrantPayload{Revision: 1, Data: plain})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := SealGrantEnvelopeV2(legacyKey, "cluster-a", "grant-1", payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recordPath := filepath.Join(root, "grant-1.grant.v2")
+		if err := os.WriteFile(recordPath, sealed, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(recordPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		legacyStore, err := NewRestrictedFilesystemGrantStore(root, "cluster-a", nil,
+			WithRequireDedicatedGrantKey(false), WithLegacyGrantKeyFallback(fallback))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := legacyStore.LoadGrantRecord(ctx, "grant-1")
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("restricted legacy load = (%q, %v)", got, err)
+		}
+		if _, err := legacyStore.SaveGrantRecord(ctx, "grant-1", []byte(`{"record":"new"}`), 1); !errors.Is(err, ErrGrantKeyInvalid) {
+			t.Fatalf("restricted legacy write error = %v, want ErrGrantKeyInvalid", err)
+		}
+		mixed, err := NewRestrictedFilesystemGrantStore(root, "cluster-a", dedicated,
+			WithRequireDedicatedGrantKey(false), WithLegacyGrantKeyFallback(fallback))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mixed.RewrapGrantRecord(ctx, "grant-1"); err != nil {
+			t.Fatalf("restricted RewrapGrantRecord: %v", err)
+		}
+		raw, err := os.ReadFile(recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenGrantEnvelopeV2([]byte(dedicated), "cluster-a", "grant-1", raw); err != nil {
+			t.Fatalf("restricted rewrapped record not decryptable with dedicated key: %v", err)
+		}
+		dedicatedStore, err := NewRestrictedFilesystemGrantStore(root, "cluster-a", dedicated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err = dedicatedStore.LoadGrantRecord(ctx, "grant-1")
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("restricted dedicated load after rewrap = (%q, %v)", got, err)
+		}
+		if _, _, err := legacyStore.LoadGrantRecord(ctx, "grant-1"); !errors.Is(err, ErrGrantRecordIntegrity) {
+			t.Fatalf("restricted legacy-only load after rewrap = %v, want ErrGrantRecordIntegrity", err)
+		}
+	})
+
+	t.Run("legacy record can be rewrapped then fully revoked", func(t *testing.T) {
+		backend := NewMemorySecretBackend()
+		fake := newFakeRotationKeys()
+		owner := qumulo.Identity{AuthID: "auth-1", Name: "user-1"}
+		key, err := fake.CreateAccessKey(ctx, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := GrantRotationRecord{
+			GrantID: "grant-1", ClusterID: "cluster-a", BucketID: "bucket-1", Owner: owner,
+			Primary:    &KeySlot{AccessKeyID: key.AccessKeyID, SecretAccessKey: key.SecretAccessKey, State: KeyStateActive},
+			Generation: 1, Revision: 1, GracePeriod: time.Hour,
+		}
+		plain, err := json.Marshal(&rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyStore, err := NewSecretGrantStore(backend, "cluster-a", nil,
+			WithRequireDedicatedGrantKey(false), WithLegacyGrantKeyFallback(fallback))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := SealGrantEnvelopeV2(legacyKey, "cluster-a", "grant-1", plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := backend.PutSecret(ctx, legacyStore.backendKey("grant-1"), sealed, 0); err != nil {
+			t.Fatal(err)
+		}
+		legacyMgr := NewRotationManager(legacyStore, fake, "cluster-a", time.Hour)
+		if err := legacyMgr.RevokeAll(ctx, "grant-1"); !errors.Is(err, ErrGrantKeyInvalid) {
+			t.Fatalf("RevokeAll via legacy fallback error = %v, want ErrGrantKeyInvalid", err)
+		}
+		if !fake.has(key.AccessKeyID) {
+			t.Fatal("legacy RevokeAll unexpectedly revoked key without durable fence")
+		}
+		mixed, err := NewSecretGrantStore(backend, "cluster-a", dedicated,
+			WithRequireDedicatedGrantKey(false), WithLegacyGrantKeyFallback(fallback))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mixed.RewrapGrantRecord(ctx, "grant-1"); err != nil {
+			t.Fatalf("RewrapGrantRecord before revoke: %v", err)
+		}
+		revokeStore, err := NewSecretGrantStore(backend, "cluster-a", dedicated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revokeMgr := NewRotationManager(revokeStore, fake, "cluster-a", time.Hour)
+		if err := revokeMgr.RevokeAll(ctx, "grant-1"); err != nil {
+			t.Fatalf("RevokeAll after rewrap: %v", err)
+		}
+		if fake.keyCount() != 0 {
+			t.Fatalf("keys remain after rewrapped RevokeAll: %d", fake.keyCount())
+		}
+		if _, _, err := revokeStore.LoadGrantRecord(ctx, "grant-1"); !errors.Is(err, ErrGrantRecordNotFound) {
+			t.Fatalf("record remains after rewrapped RevokeAll: %v", err)
+		}
+	})
+}
+
+func TestRotationManagerDeliveryConfirmationAndAuthorizedReconciler(t *testing.T) {
+	ctx := context.Background()
+	mgr, fake, _, _ := d2NewRotationFixture(t)
+	t0 := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	initial := d2EnsureInitial(t, ctx, mgr, t0)
+	rotated, err := mgr.BeginRotation(ctx, "grant-1", t0.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rotated.DeliveryPending || !rotated.Secondary.ExpiresAt.IsZero() {
+		t.Fatalf("rotation started retirement interval before delivery: %+v", rotated)
+	}
+	mgr.Force = true
+	if _, err := mgr.ReapExpiredSecondary(ctx, "grant-1", t0.Add(24*time.Hour)); !errors.Is(err, ErrRotationInProgress) {
+		t.Fatalf("reap before delivery error = %v, want ErrRotationInProgress", err)
+	}
+	if !fake.has(initial.Primary.AccessKeyID) {
+		t.Fatal("old key revoked before delivery confirmation")
+	}
+	if _, err := mgr.ReconcileGrant(ctx, "grant-1", t0.Add(24*time.Hour), nil); !errors.Is(err, ErrGrantUnauthorized) {
+		t.Fatalf("nil authorizer error = %v, want ErrGrantUnauthorized", err)
+	}
+	denied := func(context.Context, string, *GrantRotationRecord) error { return errors.New("not controller") }
+	if _, err := mgr.ReconcileGrant(ctx, "grant-1", t0.Add(24*time.Hour), denied); !errors.Is(err, ErrGrantUnauthorized) {
+		t.Fatalf("denied authorizer error = %v, want ErrGrantUnauthorized", err)
+	}
+	allowed := func(context.Context, string, *GrantRotationRecord) error { return nil }
+	pending, err := mgr.ReconcileGrant(ctx, "grant-1", t0.Add(24*time.Hour), allowed)
+	if err != nil {
+		t.Fatalf("authorized reconcile while delivery pending: %v", err)
+	}
+	if !pending.DeliveryPending || !fake.has(initial.Primary.AccessKeyID) {
+		t.Fatal("reconciler retired key before delivery confirmation")
+	}
+	if _, err := mgr.ConfirmCredentialDelivery(ctx, "grant-1", "wrong-key", t0.Add(2*time.Minute)); err == nil {
+		t.Fatal("ConfirmCredentialDelivery accepted wrong access key")
+	}
+	confirmAt := t0.Add(2 * time.Minute)
+	confirmed, err := mgr.ConfirmCredentialDelivery(ctx, "grant-1", rotated.Primary.AccessKeyID, confirmAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if confirmed.DeliveryPending || confirmed.Secondary == nil || !confirmed.Secondary.ExpiresAt.Equal(confirmAt.Add(time.Hour)) {
+		t.Fatalf("confirmation did not start retirement interval at delivery: %+v", confirmed.Secondary)
+	}
+	mgr.Force = false
+	notYet, err := mgr.ReconcileGrant(ctx, "grant-1", confirmAt.Add(30*time.Minute), allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notYet.Secondary == nil || !fake.has(initial.Primary.AccessKeyID) {
+		t.Fatal("reconciler revoked secondary before grace expiry")
+	}
+	reaped, err := mgr.ReconcileGrant(ctx, "grant-1", confirmAt.Add(time.Hour+time.Second), allowed)
+	if err != nil {
+		t.Fatalf("authorized reconciler at expiry: %v", err)
+	}
+	if reaped == nil || reaped.Secondary != nil || fake.has(initial.Primary.AccessKeyID) {
+		t.Fatalf("reconciler did not reap expired secondary: %+v keys=%d", reaped, fake.keyCount())
+	}
+	if !fake.has(rotated.Primary.AccessKeyID) {
+		t.Fatal("reconciler revoked active primary")
 	}
 }
