@@ -1,19 +1,21 @@
-{{- if and .Values.cosi.enabled .Values.metrics.enabled .Values.metrics.grafanaDashboard.enabled }}
+{{- if and .Values.metrics.enabled .Values.metrics.grafanaDashboard.enabled }}
+{{- $releaseIdentity := printf "%s/%s" .Release.Namespace .Release.Name }}
+{{- $releaseSlug := regexReplaceAll "[^A-Za-z0-9._-]" (printf "%s-%s" .Release.Namespace .Release.Name) "-" | trunc 24 | trimSuffix "-" }}
+{{- $releaseHash := sha256sum $releaseIdentity | trunc 8 }}
+{{- $dashboardUID := printf "qumulo-%s-%s" $releaseSlug $releaseHash | trunc 40 }}
+{{- $dashboardFile := printf "%s-%s-dashboard.json" $releaseSlug $releaseHash }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "cosi-driver-qumulo.fullname" . }}-dashboard
+  name: {{ printf "%s-dashboard" (include "cosi-driver-qumulo.fullname" . | trunc 53 | trimSuffix "-") }}
   labels:
-    {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
-    {{- with .Values.metrics.grafanaDashboard.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- include "cosi-driver-qumulo.renderLabels" (dict "root" . "custom" .Values.metrics.grafanaDashboard.labels "kind" "metrics.grafanaDashboard.labels") | nindent 4 }}
   {{- with .Values.metrics.grafanaDashboard.annotations }}
   annotations:
-    {{- toYaml . | nindent 4 }}
+    {{- include "cosi-driver-qumulo.renderAnnotations" (dict "custom" . "kind" "metrics.grafanaDashboard.annotations") | nindent 4 }}
   {{- end }}
 data:
-  qumulo-driver-dashboard.json: |
+  {{ $dashboardFile }}: |
     {
       "annotations": {
         "list": []
@@ -25,7 +27,10 @@ data:
       "links": [],
       "panels": [
         {
-          "datasource": "${DS_PROMETHEUS}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "fieldConfig": {
             "defaults": {
               "unit": "ops"
@@ -47,12 +52,20 @@ data:
           },
           "targets": [
             {
-              "expr": "sum by (method) (rate(qumulo_cosi_rpc_total[5m]))",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (method) (rate(qumulo_cosi_rpc_total{release=\"{{ .Release.Name }}\"}[5m]))",
               "legendFormat": "COSI {{`{{method}}`}}",
               "refId": "A"
             },
             {
-              "expr": "sum by (method) (rate(qumulo_csi_operations_total[5m]))",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (method) (rate(qumulo_csi_operations_total{release=\"{{ .Release.Name }}\"}[5m]))",
               "legendFormat": "CSI {{`{{method}}`}}",
               "refId": "B"
             }
@@ -61,7 +74,10 @@ data:
           "type": "timeseries"
         },
         {
-          "datasource": "${DS_PROMETHEUS}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "fieldConfig": {
             "defaults": {
               "unit": "percentunit"
@@ -83,12 +99,20 @@ data:
           },
           "targets": [
             {
-              "expr": "sum by (method) (rate(qumulo_cosi_rpc_total{code!=\"OK\"}[5m])) / clamp_min(sum by (method) (rate(qumulo_cosi_rpc_total[5m])), 1e-9)",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (method) (rate(qumulo_cosi_rpc_total{release=\"{{ .Release.Name }}\",code!=\"OK\"}[5m])) / clamp_min(sum by (method) (rate(qumulo_cosi_rpc_total{release=\"{{ .Release.Name }}\"}[5m])), 1e-9)",
               "legendFormat": "COSI {{`{{method}}`}}",
               "refId": "A"
             },
             {
-              "expr": "sum by (method) (rate(qumulo_csi_operations_total{code!=\"OK\"}[5m])) / clamp_min(sum by (method) (rate(qumulo_csi_operations_total[5m])), 1e-9)",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (method) (rate(qumulo_csi_operations_total{release=\"{{ .Release.Name }}\",code!=\"OK\"}[5m])) / clamp_min(sum by (method) (rate(qumulo_csi_operations_total{release=\"{{ .Release.Name }}\"}[5m])), 1e-9)",
               "legendFormat": "CSI {{`{{method}}`}}",
               "refId": "B"
             }
@@ -97,10 +121,13 @@ data:
           "type": "timeseries"
         },
         {
-          "datasource": "${DS_PROMETHEUS}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "fieldConfig": {
             "defaults": {
-              "unit": "short"
+              "unit": "percentunit"
             },
             "overrides": []
           },
@@ -119,19 +146,26 @@ data:
           },
           "targets": [
             {
-              "expr": "sum(increase(qumulo_csi_nfs_lazy_unmount_total[10m])) or sum(increase(qumulo_csi_nfs_lazy_unmounts_total[10m])) or sum(increase(qumulo_csi_hung_unmounts_total[10m]))",
-              "legendFormat": "hung lazy unmounts",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "max by (namespace) (sum by (namespace, tier) (qumulo_namespace_used_bytes{release=\"{{ .Release.Name }}\"}) / sum by (namespace, tier) (qumulo_namespace_quota_bytes{release=\"{{ .Release.Name }}\"} > 0))",
+              "legendFormat": "{{`{{namespace}}`}}",
               "refId": "A"
             }
           ],
-          "title": "Hung NFS Lazy Unmounts",
+          "title": "Namespace Quota Utilization",
           "type": "timeseries"
         },
         {
-          "datasource": "${DS_PROMETHEUS}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "fieldConfig": {
             "defaults": {
-              "unit": "percentunit"
+              "unit": "ops"
             },
             "overrides": []
           },
@@ -150,19 +184,26 @@ data:
           },
           "targets": [
             {
-              "expr": "max by (namespace) (qumulo_namespace_quota_utilization_ratio or qumulo_csi_namespace_quota_utilization_ratio or qumulo_cosi_quota_utilization_ratio)",
-              "legendFormat": "{{`{{namespace}}`}}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (method, error_class, status_code) (rate(qumulo_cosi_api_errors_total{release=\"{{ .Release.Name }}\"}[5m]))",
+              "legendFormat": "{{`{{method}}`}} {{`{{error_class}}`}} {{`{{status_code}}`}}",
               "refId": "A"
             }
           ],
-          "title": "Namespace Quota Utilization",
+          "title": "COSI API Errors",
           "type": "timeseries"
         },
         {
-          "datasource": "${DS_PROMETHEUS}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "fieldConfig": {
             "defaults": {
-              "unit": "short"
+              "unit": "ops"
             },
             "overrides": []
           },
@@ -181,74 +222,16 @@ data:
           },
           "targets": [
             {
-              "expr": "max by (endpoint) (qumulo_circuit_breaker_open or qumulo_cosi_circuit_breaker_open or qumulo_csi_circuit_breaker_open or qumulo_circuit_breaker_state{state=\"open\"})",
-              "legendFormat": "{{`{{endpoint}}`}}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (operation) (rate(qumulo_csi_retries_total{release=\"{{ .Release.Name }}\"}[5m]))",
+              "legendFormat": "{{`{{operation}}`}}",
               "refId": "A"
             }
           ],
-          "title": "Circuit Breaker Open",
-          "type": "timeseries"
-        },
-        {
-          "datasource": "${DS_PROMETHEUS}",
-          "fieldConfig": {
-            "defaults": {
-              "unit": "s"
-            },
-            "overrides": []
-          },
-          "gridPos": {
-            "h": 8,
-            "w": 12,
-            "x": 0,
-            "y": 16
-          },
-          "id": 6,
-          "options": {
-            "legend": {
-              "displayMode": "list",
-              "placement": "bottom"
-            }
-          },
-          "targets": [
-            {
-              "expr": "min by (grant) (qumulo_cosi_grant_rotation_expires_timestamp_seconds or qumulo_grant_rotation_expires_timestamp_seconds) - time()",
-              "legendFormat": "{{`{{grant}}`}}",
-              "refId": "A"
-            }
-          ],
-          "title": "Grant Rotation Time Remaining",
-          "type": "timeseries"
-        },
-        {
-          "datasource": "${DS_PROMETHEUS}",
-          "fieldConfig": {
-            "defaults": {
-              "unit": "short"
-            },
-            "overrides": []
-          },
-          "gridPos": {
-            "h": 8,
-            "w": 12,
-            "x": 12,
-            "y": 16
-          },
-          "id": 7,
-          "options": {
-            "legend": {
-              "displayMode": "list",
-              "placement": "bottom"
-            }
-          },
-          "targets": [
-            {
-              "expr": "sum(increase(qumulo_policy_audit_failures_total[5m])) or sum(increase(qumulo_cosi_audit_failures_total[5m])) or sum(increase(qumulo_csi_audit_failures_total[5m]))",
-              "legendFormat": "audit failures",
-              "refId": "A"
-            }
-          ],
-          "title": "Policy Audit Failures",
+          "title": "CSI Retries",
           "type": "timeseries"
         }
       ],
@@ -283,8 +266,8 @@ data:
       },
       "timepicker": {},
       "timezone": "browser",
-      "title": "Qumulo COSI/CSI Driver",
-      "uid": "qumulo-cosi-driver-qumulo",
+      "title": "Qumulo COSI/CSI Driver ({{ .Release.Namespace }}/{{ .Release.Name }})",
+      "uid": "{{ $dashboardUID }}",
       "version": 1
     }
 {{- end }}

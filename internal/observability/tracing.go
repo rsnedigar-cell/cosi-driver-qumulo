@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -254,52 +255,119 @@ type SpanData struct {
 }
 
 func (d SpanData) clone() SpanData {
+	return sanitizeSpanData(d)
+}
+
+// sanitizeSpanData is the single redaction policy applied to every span
+// snapshot before any exporter observes it. It covers attributes, events,
+// error records and the status description so credential-bearing URLs,
+// bearer tokens (including Qumulo's colon-delimited credential), key/value
+// secrets and internal IPv4 addresses cannot leave the process through a
+// trace exporter.
+func sanitizeSpanData(d SpanData) SpanData {
 	out := d
+	out.Name = redactStringValue(d.Name)
 	if d.Attributes != nil {
-		out.Attributes = make(map[string]any, len(d.Attributes))
-		for k, v := range d.Attributes {
-			out.Attributes[k] = cloneAttributeValue(v)
-		}
+		out.Attributes = RedactAttributes(d.Attributes)
 	}
 	if d.Events != nil {
 		out.Events = make([]SpanEvent, len(d.Events))
 		for i, ev := range d.Events {
+			ev.Name = redactStringValue(ev.Name)
+			ev.Attributes = RedactAttributes(ev.Attributes)
 			out.Events[i] = ev
-			if ev.Attributes != nil {
-				out.Events[i].Attributes = RedactAttributes(ev.Attributes)
-			}
 		}
 	}
 	if d.Errors != nil {
 		out.Errors = make([]SpanError, len(d.Errors))
 		for i, e := range d.Errors {
+			e.Type = allowlistedErrorType(e.Type)
+			// Raw error text is never exported: it can carry credentials,
+			// internal addresses or arbitrary backend response fragments.
+			e.Message = ""
+			e.Attributes = RedactAttributes(e.Attributes)
 			out.Errors[i] = e
-			if e.Attributes != nil {
-				out.Errors[i].Attributes = RedactAttributes(e.Attributes)
-			}
 		}
 	}
+	out.StatusDescription = redactStringValue(d.StatusDescription)
 	if out.Status == "" {
 		out.Status = StatusUnset
 	}
 	return out
 }
 
-func cloneAttributeValue(v any) any {
+var (
+	tracePrivateKeyRE = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	traceURLCredsRE   = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^/\s@]+)@`)
+	traceBearerRE     = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=:%-]+`)
+	traceAWSKeyRE     = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	traceSensitiveKV  = regexp.MustCompile(`(?i)((?:"?(?:[a-z0-9_.-]*(?:secret|token|password|passwd|credential|cookie|authorization|api[_ -]?key)|grant[_ -]?key|access[_ -]?key(?:[_ -]?id)?|secret[_ -]?access[_ -]?key)"?)\s*[:=]\s*)(?:(?:bearer|basic)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)`)
+	traceIPv4RE       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+)
+
+func isCGNATIP(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+}
+
+func redactStringValue(s string) string {
+	if s == "" {
+		return s
+	}
+	out := tracePrivateKeyRE.ReplaceAllString(s, "[REDACTED PRIVATE KEY]")
+	out = traceURLCredsRE.ReplaceAllString(out, "${1}[REDACTED]@")
+	out = traceSensitiveKV.ReplaceAllString(out, `${1}"[REDACTED]"`)
+	out = traceBearerRE.ReplaceAllStringFunc(out, func(match string) string {
+		parts := strings.SplitN(match, " ", 2)
+		if len(parts) == 2 {
+			return parts[0] + " [REDACTED]"
+		}
+		return "[REDACTED]"
+	})
+	out = traceAWSKeyRE.ReplaceAllString(out, "[REDACTED]")
+	out = traceIPv4RE.ReplaceAllStringFunc(out, func(ip string) string {
+		parsed := net.ParseIP(ip)
+		if parsed == nil {
+			return ip
+		}
+		if parsed.IsPrivate() || parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsLinkLocalMulticast() || parsed.IsUnspecified() || isCGNATIP(parsed) {
+			return "[REDACTED_IP]"
+		}
+		return ip
+	})
+	return out
+}
+
+func redactValue(v any) any {
 	switch x := v.(type) {
+	case string:
+		return redactStringValue(x)
+	case []byte:
+		return []byte(redactStringValue(string(x)))
 	case map[string]any:
 		return RedactAttributes(x)
 	case []any:
 		out := make([]any, len(x))
 		for i := range x {
-			out[i] = cloneAttributeValue(x[i])
+			out[i] = redactValue(x[i])
 		}
 		return out
 	case []string:
-		return append([]string(nil), x...)
+		out := make([]string, len(x))
+		for i := range x {
+			out[i] = redactStringValue(x[i])
+		}
+		return out
 	default:
 		return v
 	}
+}
+
+func cloneAttributeValue(v any) any {
+	return redactValue(v)
 }
 
 // sensitiveAttributeTokens are matched case-insensitively after removing
@@ -333,12 +401,14 @@ func IsSensitiveAttributeKey(key string) bool {
 	return false
 }
 
-// RedactAttribute returns "[REDACTED]" for sensitive keys and value otherwise.
+// RedactAttribute returns "[REDACTED]" for sensitive keys and applies the
+// value redaction policy (credentials, bearer tokens, internal addresses) to
+// ordinary keys.
 func RedactAttribute(key string, value any) any {
 	if IsSensitiveAttributeKey(key) {
 		return redactedValue
 	}
-	return cloneAttributeValue(value)
+	return redactValue(value)
 }
 
 // RedactAttributes copies attrs applying RedactAttribute to every entry.
@@ -351,6 +421,66 @@ func RedactAttributes(attrs map[string]any) map[string]any {
 		out[k] = RedactAttribute(k, v)
 	}
 	return out
+}
+
+var allowlistedErrorClasses = map[string]struct{}{
+	"OK":                       {},
+	"Canceled":                 {},
+	"Unknown":                  {},
+	"InvalidArgument":          {},
+	"DeadlineExceeded":         {},
+	"NotFound":                 {},
+	"AlreadyExists":            {},
+	"PermissionDenied":         {},
+	"ResourceExhausted":        {},
+	"FailedPrecondition":       {},
+	"Aborted":                  {},
+	"OutOfRange":               {},
+	"Unimplemented":            {},
+	"Internal":                 {},
+	"Unavailable":              {},
+	"DataLoss":                 {},
+	"Unauthenticated":          {},
+	"context.Canceled":         {},
+	"context.DeadlineExceeded": {},
+	"error":                    {},
+}
+
+func allowlistedErrorType(class string) string {
+	class = strings.TrimSpace(class)
+	if _, ok := allowlistedErrorClasses[class]; ok {
+		return class
+	}
+	return "error"
+}
+
+func errorStatusCode(err error) (codes.Code, bool) {
+	if err == nil {
+		return codes.OK, false
+	}
+	if st, ok := status.FromError(err); ok {
+		return st.Code(), true
+	}
+	return codes.Unknown, false
+}
+
+// safeErrorClass maps an error to a bounded, allowlisted class without
+// exposing its raw message.
+func safeErrorClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	if code, ok := errorStatusCode(err); ok {
+		return allowlistedErrorType(code.String())
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "context.Canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "context.DeadlineExceeded"
+	default:
+		return "error"
+	}
 }
 
 // Span records one traced operation.
@@ -492,11 +622,12 @@ func (s *Span) snapshotLocked(end time.Time) SpanData {
 	for i := range s.errors {
 		out.Errors[i] = cloneSpanError(s.errors[i])
 	}
-	return out
+	return sanitizeSpanData(out)
 }
 
 func cloneSpanEvent(ev SpanEvent) SpanEvent {
 	out := ev
+	out.Name = redactStringValue(ev.Name)
 	if ev.Attributes != nil {
 		out.Attributes = RedactAttributes(ev.Attributes)
 	}
@@ -505,6 +636,8 @@ func cloneSpanEvent(ev SpanEvent) SpanEvent {
 
 func cloneSpanError(e SpanError) SpanError {
 	out := e
+	out.Type = allowlistedErrorType(e.Type)
+	out.Message = ""
 	if e.Attributes != nil {
 		out.Attributes = RedactAttributes(e.Attributes)
 	}
@@ -551,7 +684,10 @@ func (s *Span) Attributes() map[string]any {
 	return out
 }
 
-// RecordError records an error as a timestamped error event on the span.
+// RecordError records an error as a timestamped error event on the span. Only
+// an allowlisted error class and, for gRPC status errors, the status code are
+// exported; raw error text is omitted because backend errors can contain
+// credential-bearing URLs or internal addresses.
 func (s *Span) RecordError(err error) {
 	if s == nil || err == nil {
 		return
@@ -562,19 +698,21 @@ func (s *Span) RecordError(err error) {
 		return
 	}
 	now := time.Now()
-	if s.tracer != nil && s.tracer.now != nil {
-		now = s.tracer.now()
+	if s.tracer != nil {
+		if clock := s.tracer.clock(); clock != nil {
+			now = clock()
+		}
 	}
+	class := safeErrorClass(err)
 	attrs := map[string]any{
-		"exception.type":    fmt.Sprintf("%T", err),
-		"exception.message": err.Error(),
+		"exception.type": class,
 	}
-	if IsSensitiveAttributeKey("exception.message") {
-		attrs["exception.message"] = redactedValue
+	if code, ok := errorStatusCode(err); ok {
+		attrs["rpc.grpc.status_code"] = code.String()
 	}
 	s.errors = append(s.errors, SpanError{
-		Type:       fmt.Sprintf("%T", err),
-		Message:    err.Error(),
+		Type:       class,
+		Message:    "",
 		Time:       now,
 		Attributes: attrs,
 	})
@@ -602,7 +740,7 @@ func (s *Span) SetStatus(code any, description ...string) {
 		return
 	}
 	s.status = normalized
-	s.statusDescription = desc
+	s.statusDescription = redactStringValue(desc)
 }
 
 func normalizeStatusCode(code any) StatusCode {
@@ -712,15 +850,17 @@ func (s *Span) End() {
 		return
 	}
 	now := time.Now()
-	if s.tracer != nil && s.tracer.now != nil {
-		now = s.tracer.now()
+	var exporter SpanExporter
+	if s.tracer != nil {
+		if clock := s.tracer.clock(); clock != nil {
+			now = clock()
+		}
 	}
 	s.end = now
 	s.ended = true
 	data := s.snapshotLocked(now)
-	exporter := SpanExporter(nil)
 	if s.tracer != nil {
-		exporter = s.tracer.exporter
+		exporter = s.tracer.Exporter()
 	}
 	s.mu.Unlock()
 
@@ -885,6 +1025,7 @@ func (m *MemorySpanExporter) Shutdown(ctx context.Context) error {
 
 // Tracer creates spans and delivers completed spans to an exporter.
 type Tracer struct {
+	mu          sync.RWMutex
 	exporter    SpanExporter
 	serviceName string
 	now         func() time.Time
@@ -967,20 +1108,32 @@ func NewTracer(args ...any) *Tracer {
 	return t
 }
 
-// SetExporter replaces the tracer's exporter.
+// SetExporter replaces the tracer's exporter safely for concurrent spans.
 func (t *Tracer) SetExporter(exporter SpanExporter) {
 	if t == nil {
 		return
 	}
+	t.mu.Lock()
 	t.exporter = exporter
+	t.mu.Unlock()
 }
 
-// Exporter returns the configured exporter.
+// Exporter returns the configured exporter snapshot.
 func (t *Tracer) Exporter() SpanExporter {
 	if t == nil {
 		return nil
 	}
-	return t.exporter
+	t.mu.RLock()
+	exporter := t.exporter
+	t.mu.RUnlock()
+	return exporter
+}
+
+func (t *Tracer) clock() func() time.Time {
+	if t == nil {
+		return nil
+	}
+	return t.now
 }
 
 // ServiceName returns the configured service name.
@@ -996,10 +1149,14 @@ func (t *Tracer) ServiceName() string {
 
 // Shutdown shuts down the tracer's exporter, if any.
 func (t *Tracer) Shutdown(ctx context.Context) error {
-	if t == nil || t.exporter == nil {
+	if t == nil {
 		return nil
 	}
-	return t.exporter.Shutdown(ctx)
+	exporter := t.Exporter()
+	if exporter == nil {
+		return nil
+	}
+	return exporter.Shutdown(ctx)
 }
 
 // StartSpan starts a new span. The parent is resolved from opts, then the
@@ -1190,16 +1347,36 @@ type OTLPHTTPExporter struct {
 	endpoint string
 	client   *http.Client
 
-	mu     sync.RWMutex
-	closed bool
-	queue  chan SpanData
-	flush  chan flushRequest
-	done   chan struct{}
+	headersMu sync.RWMutex
+	headers   map[string]string
+
+	mu          sync.RWMutex
+	closed      bool
+	shutdownErr error
+	queue       chan SpanData
+	flush       chan flushRequest
+	done        chan struct{}
 
 	dropped   atomic.Uint64
 	exported  atomic.Uint64
 	failed    atomic.Uint64
+	rejected  atomic.Uint64
 	closeOnce sync.Once
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func denyOTLPRedirects(*http.Request, []*http.Request) error {
+	return errors.New("observability: OTLP exporter redirects are disabled")
 }
 
 type flushRequest struct {
@@ -1269,18 +1446,25 @@ func NewOTLPHTTPExporter(args ...any) (*OTLPHTTPExporter, error) {
 	if u.User != nil {
 		return nil, fmt.Errorf("observability: OTLP endpoint must not contain credentials")
 	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return nil, fmt.Errorf("observability: OTLP endpoint must not contain a query")
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return nil, fmt.Errorf("observability: OTLP endpoint must not contain a fragment")
+	}
 	scheme := strings.ToLower(u.Scheme)
+	loopback := isLoopbackHost(u.Hostname())
 	switch scheme {
 	case "https":
 	case "http":
-		if !isLoopbackHost(u.Hostname()) {
+		if !loopback {
 			return nil, fmt.Errorf("observability: OTLP endpoint must use HTTPS (plain HTTP is allowed only for loopback tests)")
 		}
 	default:
 		return nil, fmt.Errorf("observability: OTLP endpoint must use HTTPS")
 	}
-	if u.Fragment != "" {
-		return nil, fmt.Errorf("observability: OTLP endpoint must not contain a fragment")
+	if scheme == "https" && !loopback && cfg.InsecureSkipVerify {
+		return nil, fmt.Errorf("observability: OTLP endpoint requires verified HTTPS in production")
 	}
 	basePath := strings.TrimRight(u.Path, "/")
 	if !strings.HasSuffix(basePath, "/v1/traces") {
@@ -1288,15 +1472,21 @@ func NewOTLPHTTPExporter(args ...any) (*OTLPHTTPExporter, error) {
 	}
 	u.Path = basePath
 	u.RawPath = ""
+	cfg.Headers = cloneStringMap(cfg.Headers)
 	exporter := &OTLPHTTPExporter{
 		cfg:      cfg,
 		endpoint: u.String(),
+		headers:  cloneStringMap(cfg.Headers),
 		queue:    make(chan SpanData, cfg.QueueSize),
 		flush:    make(chan flushRequest, 1),
 		done:     make(chan struct{}),
 	}
 	if cfg.HTTPClient != nil {
-		exporter.client = cfg.HTTPClient
+		client, clientErr := cloneOTLPClient(cfg.HTTPClient, cfg, u.Hostname(), loopback)
+		if clientErr != nil {
+			return nil, clientErr
+		}
+		exporter.client = client
 	} else {
 		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 		if cfg.TLSConfig != nil {
@@ -1306,7 +1496,7 @@ func NewOTLPHTTPExporter(args ...any) (*OTLPHTTPExporter, error) {
 			}
 		}
 		if cfg.InsecureSkipVerify {
-			tlsCfg.InsecureSkipVerify = true //nolint:gosec // explicit opt-in
+			tlsCfg.InsecureSkipVerify = true //nolint:gosec // explicit opt-in, loopback only above
 		}
 		var caPEM []byte
 		if len(cfg.CABundlePEM) > 0 {
@@ -1337,10 +1527,54 @@ func NewOTLPHTTPExporter(args ...any) (*OTLPHTTPExporter, error) {
 			ExpectContinueTimeout: 1 * time.Second,
 			TLSClientConfig:       tlsCfg,
 		}
-		exporter.client = &http.Client{Transport: transport, Timeout: cfg.Timeout}
+		exporter.client = &http.Client{Transport: transport, Timeout: cfg.Timeout, CheckRedirect: denyOTLPRedirects}
 	}
 	go exporter.run()
 	return exporter, nil
+}
+
+// cloneOTLPClient returns a private copy of base with redirects disabled and
+// the configured TLS minimum enforced. The caller's client and transport are
+// never mutated.
+func cloneOTLPClient(base *http.Client, cfg OTLPHTTPExporterConfig, host string, loopback bool) (*http.Client, error) {
+	cp := *base
+	cp.CheckRedirect = denyOTLPRedirects
+	if cp.Timeout <= 0 {
+		cp.Timeout = cfg.Timeout
+	}
+	switch tr := base.Transport.(type) {
+	case nil:
+		def, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			cp.Transport = &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+			return &cp, nil
+		}
+		cloned := def.Clone()
+		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		if loopback && cfg.InsecureSkipVerify {
+			tlsCfg.InsecureSkipVerify = true //nolint:gosec // explicit loopback test opt-in
+		}
+		cloned.TLSClientConfig = tlsCfg
+		cp.Transport = cloned
+	case *http.Transport:
+		cloned := tr.Clone()
+		if cloned.TLSClientConfig == nil {
+			cloned.TLSClientConfig = &tls.Config{}
+		} else {
+			cloned.TLSClientConfig = cloned.TLSClientConfig.Clone()
+		}
+		if cloned.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+			cloned.TLSClientConfig.MinVersion = tls.VersionTLS12
+		}
+		if !loopback && (cfg.InsecureSkipVerify || cloned.TLSClientConfig.InsecureSkipVerify) {
+			return nil, fmt.Errorf("observability: OTLP endpoint requires verified HTTPS in production")
+		}
+		if cloned.TLSClientConfig.ServerName == "" {
+			cloned.TLSClientConfig.ServerName = host
+		}
+		cp.Transport = cloned
+	}
+	return &cp, nil
 }
 
 func mergeOTLPConfig(base, overlay OTLPHTTPExporterConfig) OTLPHTTPExporterConfig {
@@ -1394,6 +1628,38 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// SetHeaders replaces the HTTP headers sent with OTLP exports. The map is
+// copied under a lock so credential refreshes cannot race an in-flight batch.
+func (e *OTLPHTTPExporter) SetHeaders(headers map[string]string) {
+	if e == nil {
+		return
+	}
+	e.headersMu.Lock()
+	e.headers = cloneStringMap(headers)
+	e.headersMu.Unlock()
+}
+
+// Headers returns a copy of the current HTTP export headers.
+func (e *OTLPHTTPExporter) Headers() map[string]string {
+	if e == nil {
+		return nil
+	}
+	e.headersMu.RLock()
+	out := cloneStringMap(e.headers)
+	e.headersMu.RUnlock()
+	return out
+}
+
+func (e *OTLPHTTPExporter) headersSnapshot() map[string]string {
+	if e == nil {
+		return nil
+	}
+	e.headersMu.RLock()
+	out := cloneStringMap(e.headers)
+	e.headersMu.RUnlock()
+	return out
+}
+
 // ExportSpans enqueues spans for asynchronous batched export. When the bounded
 // queue is full the spans are dropped and the drop counter is incremented.
 func (e *OTLPHTTPExporter) ExportSpans(ctx context.Context, spans []SpanData) error {
@@ -1421,7 +1687,10 @@ func (e *OTLPHTTPExporter) ExportSpans(ctx context.Context, spans []SpanData) er
 	return nil
 }
 
-// Flush waits for queued and pending spans to be exported.
+// Flush waits for queued and pending spans to be exported. The lifecycle lock
+// is only held long enough to observe the closed flag; submitting the barrier
+// and waiting for its result both honor ctx and shutdown without blocking
+// Shutdown on a full barrier channel.
 func (e *OTLPHTTPExporter) Flush(ctx context.Context) error {
 	if e == nil {
 		return nil
@@ -1430,33 +1699,38 @@ func (e *OTLPHTTPExporter) Flush(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	e.mu.RLock()
-	if e.closed {
-		e.mu.RUnlock()
+	closed := e.closed
+	e.mu.RUnlock()
+	if closed {
 		return ErrExporterShutdown
 	}
 	req := flushRequest{ctx: ctx, resp: make(chan error, 1)}
 	select {
 	case e.flush <- req:
 	case <-e.done:
-		e.mu.RUnlock()
 		return ErrExporterShutdown
 	case <-ctx.Done():
-		e.mu.RUnlock()
 		return ctx.Err()
 	}
-	e.mu.RUnlock()
 	select {
 	case err := <-req.resp:
 		return err
 	case <-e.done:
-		return ErrExporterShutdown
+		// Prefer a result that arrived concurrently with shutdown.
+		select {
+		case err := <-req.resp:
+			return err
+		default:
+			return ErrExporterShutdown
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
 // Shutdown flushes pending spans and stops the exporter gracefully, respecting
-// ctx for the shutdown wait.
+// ctx for the shutdown wait. The final drain result (for example a failed
+// batch POST) is returned to callers.
 func (e *OTLPHTTPExporter) Shutdown(ctx context.Context) error {
 	if e == nil {
 		return nil
@@ -1472,7 +1746,10 @@ func (e *OTLPHTTPExporter) Shutdown(ctx context.Context) error {
 	e.mu.Unlock()
 	select {
 	case <-e.done:
-		return nil
+		e.mu.RLock()
+		err := e.shutdownErr
+		e.mu.RUnlock()
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -1511,23 +1788,48 @@ func (e *OTLPHTTPExporter) FailedExports() uint64 {
 	return e.failed.Load()
 }
 
+// RejectedSpans returns the number of spans a collector explicitly rejected in
+// a partial-success OTLP response.
+func (e *OTLPHTTPExporter) RejectedSpans() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.rejected.Load()
+}
+
 func (e *OTLPHTTPExporter) run() {
 	defer close(e.done)
 	ticker := time.NewTicker(e.cfg.FlushInterval)
 	defer ticker.Stop()
 	pending := make([]SpanData, 0, e.cfg.BatchSize)
 
-	flush := func(ctx context.Context) error {
+	// sendPending exports the current pending batch using an exporter-owned
+	// context bounded by cfg.Timeout. On failure the spans remain pending for a
+	// later retry or the final shutdown drain.
+	sendPending := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
 		batch := append([]SpanData(nil), pending...)
-		pending = pending[:0]
-		if err := e.sendBatch(ctx, batch); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), e.cfg.Timeout)
+		defer cancel()
+		rejected, err := e.sendBatch(ctx, batch)
+		if err != nil {
 			e.failed.Add(1)
 			return err
 		}
-		e.exported.Add(uint64(len(batch)))
+		if rejected < 0 {
+			rejected = 0
+		}
+		if rejected > len(batch) {
+			rejected = len(batch)
+		}
+		e.rejected.Add(uint64(rejected))
+		e.exported.Add(uint64(len(batch) - rejected))
+		for i := range pending {
+			pending[i] = SpanData{}
+		}
+		pending = pending[:0]
 		return nil
 	}
 
@@ -1535,29 +1837,24 @@ func (e *OTLPHTTPExporter) run() {
 		select {
 		case span, ok := <-e.queue:
 			if !ok {
-				ctx, cancel := context.WithTimeout(context.Background(), e.cfg.Timeout)
-				_ = flush(ctx)
-				cancel()
+				err := sendPending()
+				e.mu.Lock()
+				e.shutdownErr = err
+				e.mu.Unlock()
 				return
 			}
 			pending = append(pending, span)
 			if len(pending) >= e.cfg.BatchSize {
-				ctx, cancel := context.WithTimeout(context.Background(), e.cfg.Timeout)
-				_ = flush(ctx)
-				cancel()
+				_ = sendPending()
 			}
 		case <-ticker.C:
 			if len(pending) > 0 {
-				ctx, cancel := context.WithTimeout(context.Background(), e.cfg.Timeout)
-				_ = flush(ctx)
-				cancel()
+				_ = sendPending()
 			}
 		case req := <-e.flush:
-			ctx := req.ctx
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			// Drain any spans already queued so Flush has a clear boundary.
+			// Drain currently queued spans into pending without discarding them
+			// if the caller's context is canceled. The actual send uses the
+			// exporter-owned timeout so a canceled Flush cannot lose spans.
 		drain:
 			for {
 				select {
@@ -1570,40 +1867,97 @@ func (e *OTLPHTTPExporter) run() {
 					break drain
 				}
 			}
-			req.resp <- flush(ctx)
+			err := sendPending()
+			select {
+			case req.resp <- err:
+			default:
+			}
 		}
 	}
 }
 
-func (e *OTLPHTTPExporter) sendBatch(ctx context.Context, spans []SpanData) error {
+type otlpExportResponse struct {
+	PartialSuccess *struct {
+		RejectedSpans json.RawMessage `json:"rejectedSpans"`
+		ErrorMessage  string          `json:"errorMessage"`
+	} `json:"partialSuccess"`
+}
+
+func parseOTLPInt64(raw json.RawMessage) (int64, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return 0, err
+		}
+		if strings.TrimSpace(s) == "" {
+			return 0, nil
+		}
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		return v, nil
+	}
+	var v int64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func (e *OTLPHTTPExporter) sendBatch(ctx context.Context, spans []SpanData) (int, error) {
 	payload := buildOTLPPayload(e.cfg.ServiceName, spans)
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "cosi-driver-qumulo-observability/1")
-	for k, v := range e.cfg.Headers {
+	for k, v := range e.headersSnapshot() {
 		req.Header.Set(k, v)
 	}
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("observability: OTLP export returned HTTP %d", resp.StatusCode)
+	rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		return 0, readErr
 	}
-	return nil
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, fmt.Errorf("observability: OTLP export returned HTTP %d", resp.StatusCode)
+	}
+	if len(bytes.TrimSpace(rawResp)) == 0 {
+		return 0, nil
+	}
+	var parsed otlpExportResponse
+	if err := json.Unmarshal(rawResp, &parsed); err != nil {
+		return 0, fmt.Errorf("observability: decode OTLP export response: %w", err)
+	}
+	if parsed.PartialSuccess == nil {
+		return 0, nil
+	}
+	rejected, err := parseOTLPInt64(parsed.PartialSuccess.RejectedSpans)
+	if err != nil {
+		return 0, fmt.Errorf("observability: decode OTLP rejectedSpans: %w", err)
+	}
+	if rejected < 0 {
+		rejected = 0
+	}
+	return int(rejected), nil
 }
 
 // OTLP JSON wire structures (see opentelemetry-proto
@@ -1635,7 +1989,7 @@ type otlpSpan struct {
 	SpanID            string         `json:"spanId"`
 	ParentSpanID      string         `json:"parentSpanId,omitempty"`
 	Name              string         `json:"name"`
-	Kind              string         `json:"kind,omitempty"`
+	Kind              int            `json:"kind,omitempty"`
 	StartTimeUnixNano string         `json:"startTimeUnixNano"`
 	EndTimeUnixNano   string         `json:"endTimeUnixNano"`
 	Attributes        []otlpKeyValue `json:"attributes,omitempty"`
@@ -1650,7 +2004,7 @@ type otlpEvent struct {
 }
 
 type otlpStatus struct {
-	Code    string `json:"code,omitempty"`
+	Code    int    `json:"code,omitempty"`
 	Message string `json:"message,omitempty"`
 }
 
@@ -1674,7 +2028,8 @@ type otlpArray struct {
 func buildOTLPPayload(serviceName string, spans []SpanData) otlpExportRequest {
 	resourceAttrs := []otlpKeyValue{otlpAttribute("service.name", serviceName)}
 	outSpans := make([]otlpSpan, 0, len(spans))
-	for _, span := range spans {
+	for _, rawSpan := range spans {
+		span := sanitizeSpanData(rawSpan)
 		attrs := RedactAttributes(span.Attributes)
 		kv := make([]otlpKeyValue, 0, len(attrs))
 		for _, key := range sortedMapKeys(attrs) {
@@ -1699,9 +2054,9 @@ func buildOTLPPayload(serviceName string, spans []SpanData) otlpExportRequest {
 		}
 		if !seenException {
 			for _, recorded := range span.Errors {
+				// Raw error message text is intentionally omitted.
 				attrsMap := map[string]any{
-					"exception.type":    recorded.Type,
-					"exception.message": recorded.Message,
+					"exception.type": recorded.Type,
 				}
 				for k, v := range recorded.Attributes {
 					attrsMap[k] = v
@@ -1745,30 +2100,32 @@ func buildOTLPPayload(serviceName string, spans []SpanData) otlpExportRequest {
 }
 
 func otlpSpanStatus(span SpanData) otlpStatus {
+	message := redactStringValue(span.StatusDescription)
 	switch normalizeStatusCode(span.Status) {
 	case StatusOK:
-		return otlpStatus{Code: "STATUS_CODE_OK", Message: span.StatusDescription}
+		return otlpStatus{Code: 1, Message: message}
 	case StatusError:
-		return otlpStatus{Code: "STATUS_CODE_ERROR", Message: span.StatusDescription}
+		return otlpStatus{Code: 2, Message: message}
 	default:
-		return otlpStatus{Code: "STATUS_CODE_UNSET", Message: span.StatusDescription}
+		return otlpStatus{Code: 0, Message: message}
 	}
 }
 
-func otlpSpanKind(kind SpanKind) string {
+// OTLP span kind enum values (opentelemetry.proto.trace.v1.Span.SpanKind).
+func otlpSpanKind(kind SpanKind) int {
 	switch strings.ToLower(string(kind)) {
 	case "server", "span_kind_server":
-		return "SPAN_KIND_SERVER"
+		return 2
 	case "client", "span_kind_client":
-		return "SPAN_KIND_CLIENT"
+		return 3
 	case "producer", "span_kind_producer":
-		return "SPAN_KIND_PRODUCER"
+		return 4
 	case "consumer", "span_kind_consumer":
-		return "SPAN_KIND_CONSUMER"
+		return 5
 	case "internal", "span_kind_internal":
-		return "SPAN_KIND_INTERNAL"
+		return 1
 	default:
-		return "SPAN_KIND_INTERNAL"
+		return 1
 	}
 }
 
@@ -1856,6 +2213,82 @@ func sortedMapKeys(m map[string]any) []string {
 	return keys
 }
 
+// Standard OpenTelemetry SDK environment variables used for opt-in exporter
+// configuration. With no endpoint configured TracerFromEnv returns a tracer
+// with no exporter so tracing remains disabled by default.
+const (
+	EnvOTLPTracesEndpoint = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+	EnvOTLPEndpoint       = "OTEL_EXPORTER_OTLP_ENDPOINT"
+	EnvOTLPHeaders        = "OTEL_EXPORTER_OTLP_HEADERS"
+	EnvOTLPTimeout        = "OTEL_EXPORTER_OTLP_TIMEOUT"
+	EnvServiceName        = "OTEL_SERVICE_NAME"
+)
+
+func parseOTLPHeadersEnv(raw string) map[string]string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		if decoded, err := url.QueryUnescape(strings.TrimSpace(value)); err == nil {
+			value = decoded
+		}
+		out[key] = value
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// TracerFromEnv builds an opt-in tracer from standard OpenTelemetry
+// environment variables. Without an OTLP endpoint it returns a tracer with no
+// exporter. When configured, callers must call Shutdown after their gRPC
+// server stops accepting new work so the exporter can drain.
+func TracerFromEnv(defaultServiceName string) (*Tracer, error) {
+	serviceName := strings.TrimSpace(os.Getenv(EnvServiceName))
+	if serviceName == "" {
+		serviceName = defaultServiceName
+	}
+	endpoint := strings.TrimSpace(os.Getenv(EnvOTLPTracesEndpoint))
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(os.Getenv(EnvOTLPEndpoint))
+	}
+	if endpoint == "" {
+		return NewTracer(WithServiceName(serviceName)), nil
+	}
+	cfg := OTLPHTTPExporterConfig{
+		Endpoint:    endpoint,
+		ServiceName: serviceName,
+		Headers:     parseOTLPHeadersEnv(os.Getenv(EnvOTLPHeaders)),
+	}
+	if rawTimeout := strings.TrimSpace(os.Getenv(EnvOTLPTimeout)); rawTimeout != "" {
+		ms, err := strconv.Atoi(rawTimeout)
+		if err != nil || ms <= 0 {
+			return nil, fmt.Errorf("observability: invalid %s value %q", EnvOTLPTimeout, rawTimeout)
+		}
+		cfg.Timeout = time.Duration(ms) * time.Millisecond
+	}
+	exporter, err := NewOTLPHTTPExporter(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return NewTracer(WithExporter(exporter), WithServiceName(serviceName)), nil
+}
+
 // UnaryServerTracingInterceptor returns a gRPC unary server interceptor that
 // extracts an incoming W3C traceparent, starts a server span with rpc.method
 // and rpc.grpc.status_code attributes, records handler errors, and ends the
@@ -1895,7 +2328,9 @@ func UnaryServerTracingInterceptor(tracer *Tracer) grpc.UnaryServerInterceptor {
 		span.SetAttribute("rpc.grpc.status_code", code.String())
 		if err != nil {
 			span.RecordError(err)
-			span.SetStatus(StatusError, err.Error())
+			// Only the allowlisted gRPC status code is exported; raw error
+			// text can contain URLs or credentials from backend failures.
+			span.SetStatus(StatusError, code.String())
 		} else {
 			span.SetStatus(StatusOK)
 		}

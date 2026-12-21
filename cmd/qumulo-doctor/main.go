@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -35,9 +36,10 @@ Subcommands:
 Common flags:
   --endpoint HOST             Qumulo REST endpoint (or QUMULO_ENDPOINT)
   --rest-port PORT            Qumulo REST port (default 8000 or QUMULO_REST_PORT)
-  --token TOKEN               Qumulo access token (or QUMULO_TOKEN)
+  --token TOKEN               Qumulo access token (or QUMULO_TOKEN); use for GET-only
   --username USER             Qumulo username for session login (or QUMULO_USERNAME)
-  --password PASSWORD         Qumulo password for session login (or QUMULO_PASSWORD)
+  --password PASSWORD         Qumulo password for session login (creates a session; or QUMULO_PASSWORD)
+  --get-only                  Require a pre-issued token and forbid password session login
   --ca-file PATH              CA bundle PEM file (or QUMULO_CA_FILE)
   --insecure-skip-tls-verify  Disable TLS certificate verification (lab only)
   --probe-bucket NAME         Read-only bucket used for If-Match probing
@@ -68,6 +70,7 @@ type cliFlags struct {
 	jsonOutput         bool
 	timeout            time.Duration
 	output             string
+	getOnly            bool
 }
 
 func envDefault(key, def string) string {
@@ -81,11 +84,15 @@ func bindFlags(fs *flag.FlagSet) *cliFlags {
 	f := &cliFlags{}
 	fs.StringVar(&f.endpoint, "endpoint", envDefault("QUMULO_ENDPOINT", ""), "Qumulo REST endpoint")
 	fs.StringVar(&f.restPort, "rest-port", envDefault("QUMULO_REST_PORT", "8000"), "Qumulo REST port")
-	fs.StringVar(&f.token, "token", os.Getenv("QUMULO_TOKEN"), "Qumulo access token")
-	fs.StringVar(&f.username, "username", os.Getenv("QUMULO_USERNAME"), "Qumulo username")
-	fs.StringVar(&f.password, "password", os.Getenv("QUMULO_PASSWORD"), "Qumulo password")
+	// Secret-bearing flags deliberately default to empty so subcommand help
+	// never prints live credentials. Environment fallbacks are applied only
+	// after successful parsing when the flag was omitted.
+	fs.StringVar(&f.token, "token", "", "Qumulo access token")
+	fs.StringVar(&f.username, "username", "", "Qumulo username")
+	fs.StringVar(&f.password, "password", "", "Qumulo password")
 	fs.StringVar(&f.caFile, "ca-file", envDefault("QUMULO_CA_FILE", ""), "CA bundle PEM file")
 	fs.BoolVar(&f.insecureSkipVerify, "insecure-skip-tls-verify", false, "disable TLS verification (lab only)")
+	fs.BoolVar(&f.getOnly, "get-only", false, "require a pre-issued token and forbid password session login")
 	fs.StringVar(&f.probeBucket, "probe-bucket", "", "read-only bucket for If-Match probing")
 	fs.StringVar(&f.probeBucket, "bucket", "", "alias for --probe-bucket")
 	fs.StringVar(&f.profile, "profile", "cosi", "least-privilege profile: cosi, csi, or dual")
@@ -163,6 +170,7 @@ func buildProbe(f *cliFlags) (*doctor.HTTPProbe, error) {
 		InsecureSkipVerify: f.insecureSkipVerify,
 		Timeout:            f.timeout,
 		ProbeBucket:        f.probeBucket,
+		GetOnly:            f.getOnly,
 	}
 	return doctor.NewHTTPProbe(cfg)
 }
@@ -189,6 +197,25 @@ func parseFlags(command string, args []string, stderr io.Writer) (*cliFlags, int
 			return nil, exitOK
 		}
 		return nil, exitUsage
+	}
+	explicit := make(map[string]bool)
+	fs.Visit(func(fl *flag.Flag) {
+		explicit[fl.Name] = true
+	})
+	if !explicit["token"] {
+		if v := os.Getenv("QUMULO_TOKEN"); v != "" {
+			f.token = v
+		}
+	}
+	if !explicit["username"] {
+		if v := os.Getenv("QUMULO_USERNAME"); v != "" {
+			f.username = v
+		}
+	}
+	if !explicit["password"] {
+		if v := os.Getenv("QUMULO_PASSWORD"); v != "" {
+			f.password = v
+		}
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "unexpected argument %q for %s\n", fs.Arg(0), command)
@@ -293,7 +320,7 @@ func runSupportBundle(ctx context.Context, args []string, leadingJSON bool, stdo
 		}
 		return exitOK
 	}
-	if err := os.WriteFile(outPath, archive, 0o600); err != nil {
+	if err := writePrivateBundleFile(outPath, archive); err != nil {
 		fmt.Fprintf(stderr, "support-bundle: write %s: %v\n", outPath, err)
 		return exitFail
 	}
@@ -308,4 +335,50 @@ func runSupportBundle(ctx context.Context, args []string, leadingJSON bool, stdo
 		fmt.Fprintf(stdout, "Wrote sanitized support bundle to %s (%d bytes)\n", outPath, len(archive))
 	}
 	return exitOK
+}
+
+// writePrivateBundleFile creates a 0600 temporary file in the destination
+// directory and installs it atomically with rename. Renaming over an existing
+// path replaces a symlink entry itself rather than following it, and the
+// explicit chmod ensures an existing 0644 file cannot retain its permissions.
+func writePrivateBundleFile(outPath string, data []byte) error {
+	if strings.TrimSpace(outPath) == "" {
+		return fmt.Errorf("empty output path")
+	}
+	dir := filepath.Dir(outPath)
+	base := filepath.Base(outPath)
+	if base == "" || base == "." || base == string(os.PathSeparator) {
+		return fmt.Errorf("invalid output path %q", outPath)
+	}
+	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, outPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

@@ -191,14 +191,24 @@ type PrivilegeAudit struct {
 }
 
 // AuditPrivileges audits granted privileges for profile. Missing required
-// privileges always FAIL. Overbroad/dangerous privileges WARN, or FAIL when
-// strict is true.
-func AuditPrivileges(granted []string, profile RoleProfile, strict bool) PrivilegeAudit {
+// privileges always FAIL. Any grant outside the selected profile's allowed
+// set (plus extraAllowed, for example explicitly enabled snapshot grants) is
+// reported as overly broad and WARNs, or FAILs when strict is true.
+func AuditPrivileges(granted []string, profile RoleProfile, strict bool, extraAllowed ...string) PrivilegeAudit {
 	normalizedProfile, err := NormalizeProfile(profile)
 	if err != nil {
 		normalizedProfile = ProfileCOSI
 	}
 	required, _ := RequiredPrivileges(normalizedProfile)
+	allowed := make(map[string]struct{}, len(required)+len(extraAllowed))
+	for _, p := range required {
+		allowed[p] = struct{}{}
+	}
+	for _, p := range extraAllowed {
+		if p = strings.TrimSpace(p); p != "" {
+			allowed[p] = struct{}{}
+		}
+	}
 	present := make(map[string]struct{}, len(granted))
 	grantedCopy := make([]string, 0, len(granted))
 	wildcard := false
@@ -226,35 +236,40 @@ func AuditPrivileges(granted []string, profile RoleProfile, strict bool) Privile
 		}
 	}
 	dangerous := make([]string, 0)
+	overlyBroad := make([]string, 0)
 	for _, p := range grantedCopy {
 		if dangerousPrivilege(p) {
 			dangerous = append(dangerous, p)
+		}
+		if _, ok := allowed[p]; !ok {
+			overlyBroad = append(overlyBroad, p)
 		}
 	}
 	sort.Strings(required)
 	sort.Strings(missing)
 	sort.Strings(dangerous)
+	sort.Strings(overlyBroad)
 	audit := PrivilegeAudit{
 		Profile:     normalizedProfile,
 		Required:    append([]string(nil), required...),
 		Granted:     grantedCopy,
 		Missing:     missing,
 		Dangerous:   dangerous,
-		OverlyBroad: append([]string(nil), dangerous...),
+		OverlyBroad: overlyBroad,
 	}
 	switch {
 	case len(missing) > 0:
 		audit.Status = StatusFail
 		audit.Message = fmt.Sprintf("missing %d required privilege(s): %s", len(missing), strings.Join(missing, ", "))
-		if len(dangerous) > 0 {
-			audit.Message += fmt.Sprintf("; overly broad privileges present: %s", strings.Join(dangerous, ", "))
+		if len(overlyBroad) > 0 {
+			audit.Message += fmt.Sprintf("; overly broad privileges present: %s", strings.Join(overlyBroad, ", "))
 		}
-	case len(dangerous) > 0 && strict:
+	case len(overlyBroad) > 0 && strict:
 		audit.Status = StatusFail
-		audit.Message = fmt.Sprintf("strict mode rejects overly broad/dangerous privilege(s): %s", strings.Join(dangerous, ", "))
-	case len(dangerous) > 0:
+		audit.Message = fmt.Sprintf("strict mode rejects overly broad privilege(s): %s", strings.Join(overlyBroad, ", "))
+	case len(overlyBroad) > 0:
 		audit.Status = StatusWarn
-		audit.Message = fmt.Sprintf("overly broad/dangerous privilege(s) present: %s", strings.Join(dangerous, ", "))
+		audit.Message = fmt.Sprintf("overly broad privilege(s) present: %s", strings.Join(overlyBroad, ", "))
 	default:
 		audit.Status = StatusPass
 		audit.Message = fmt.Sprintf("all %d required %s privileges are present", len(required), normalizedProfile)
@@ -273,11 +288,13 @@ const (
 
 // IfMatchResult is returned by ClusterProbe.CheckIfMatch.
 type IfMatchResult struct {
-	Status      IfMatchStatus `json:"status"`
-	ProbePath   string        `json:"probe_path,omitempty"`
-	ETagPresent bool          `json:"etag_present,omitempty"`
-	Conditional bool          `json:"conditional_tested,omitempty"`
-	Reason      string        `json:"reason,omitempty"`
+	Status         IfMatchStatus `json:"status"`
+	ProbePath      string        `json:"probe_path,omitempty"`
+	ETagPresent    bool          `json:"etag_present,omitempty"`
+	Conditional    bool          `json:"conditional_tested,omitempty"`
+	WriteQualified bool          `json:"write_qualified,omitempty"`
+	Evidence       string        `json:"evidence,omitempty"`
+	Reason         string        `json:"reason,omitempty"`
 }
 
 // TLSInfo describes the observed TLS security posture of the cluster endpoint.
@@ -524,6 +541,13 @@ func (a *adaptedProbe) ConfigSummary() map[string]string {
 	}
 }
 
+func (a *adaptedProbe) RedactionSecrets() []string {
+	if p, ok := a.raw.(interface{ RedactionSecrets() []string }); ok {
+		return p.RedactionSecrets()
+	}
+	return nil
+}
+
 // FeatureSupport reports whether one Core feature is supported by the
 // observed Core version.
 type FeatureSupport struct {
@@ -708,14 +732,17 @@ func (d *Doctor) Run(ctx context.Context) (*Report, error) {
 	if !ok || probe == nil {
 		return nil, fmt.Errorf("doctor: value %T does not implement ClusterProbe", d.Probe)
 	}
-	d.probe = probe
+	// Keep the adapted probe run-local so concurrent Run calls on one Doctor
+	// never race on shared probe state.
+	run := *d
+	run.probe = probe
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	report := &Report{Status: StatusPass, Strict: d.Options.Strict}
+	report := &Report{Status: StatusPass, Strict: run.Options.Strict}
 
 	// 1. Core version and feature qualification.
-	versionCheck, versionReport := d.checkVersion(ctx)
+	versionCheck, versionReport := run.checkVersion(ctx)
 	report.Version = versionReport
 	if versionReport != nil {
 		report.Features = versionReport.Features
@@ -723,17 +750,17 @@ func (d *Doctor) Run(ctx context.Context) (*Report, error) {
 	report.Checks = append(report.Checks, versionCheck)
 
 	// 2. If-Match qualification.
-	ifMatchCheck, ifMatch := d.checkIfMatch(ctx)
+	ifMatchCheck, ifMatch := run.checkIfMatch(ctx)
 	report.IfMatch = ifMatch
 	report.Checks = append(report.Checks, ifMatchCheck)
 
 	// 3. Least-privilege role audit.
-	privCheck, privAudit := d.checkPrivileges(ctx)
+	privCheck, privAudit := run.checkPrivileges(ctx)
 	report.Privileges = privAudit
 	report.Checks = append(report.Checks, privCheck)
 
 	// 4. TLS and security posture.
-	tlsCheck, tlsResult := d.checkTLS(ctx)
+	tlsCheck, tlsResult := run.checkTLS(ctx)
 	report.TLS = tlsResult
 	report.Checks = append(report.Checks, tlsCheck)
 
@@ -762,8 +789,8 @@ func (d *Doctor) checkVersion(ctx context.Context) (Check, *VersionReport) {
 		check.Status = StatusFail
 		check.Message = fmt.Sprintf("failed to query Core version: %v", err)
 		report.Features = featureReportsFromVersion("")
-		for _, f := range report.Features {
-			report.FeatureList = append(report.FeatureList, f)
+		for _, name := range doctorFeatureOrder {
+			report.FeatureList = append(report.FeatureList, report.Features[name])
 		}
 		check.Details = map[string]any{"error": err.Error()}
 		return check, report
@@ -835,6 +862,17 @@ func (d *Doctor) checkIfMatch(ctx context.Context) (Check, *IfMatchResult) {
 		}
 	}
 	result.Status = IfMatchStatus(strings.ToLower(strings.TrimSpace(string(result.Status))))
+	// A read-only probe cannot establish that bucket-policy PUT rejects stale
+	// validators. Only evidence from the documented disposable-bucket test on
+	// the target Core build may qualify write enforcement.
+	if result.Status == IfMatchSupported && !result.WriteQualified {
+		result.Status = IfMatchInconclusive
+		if result.Reason == "" {
+			result.Reason = "write-qualified evidence from the documented disposable-bucket PUT test is required"
+		} else {
+			result.Reason += "; write-qualified evidence from the documented disposable-bucket PUT test is required"
+		}
+	}
 	switch result.Status {
 	case IfMatchUnsupported:
 		check.Status = StatusFail
@@ -844,9 +882,12 @@ func (d *Doctor) checkIfMatch(ctx context.Context) (Check, *IfMatchResult) {
 		}
 	case IfMatchSupported:
 		check.Status = StatusPass
-		check.Message = "Core If-Match/ETag behavior is supported"
+		check.Message = "Core If-Match/ETag behavior is write-qualified"
+		if result.Evidence != "" {
+			check.Message += ": " + result.Evidence
+		}
 		if result.ProbePath != "" {
-			check.Message += " on " + result.ProbePath
+			check.Message += " (" + result.ProbePath + ")"
 		}
 	default:
 		result.Status = IfMatchInconclusive
@@ -857,10 +898,13 @@ func (d *Doctor) checkIfMatch(ctx context.Context) (Check, *IfMatchResult) {
 		}
 	}
 	check.Details = map[string]any{
-		"status":       string(result.Status),
-		"probe_path":   result.ProbePath,
-		"etag_present": result.ETagPresent,
-		"reason":       result.Reason,
+		"status":          string(result.Status),
+		"probe_path":      result.ProbePath,
+		"etag_present":    result.ETagPresent,
+		"conditional":     result.Conditional,
+		"write_qualified": result.WriteQualified,
+		"evidence":        result.Evidence,
+		"reason":          result.Reason,
 	}
 	return check, &result
 }
@@ -888,43 +932,48 @@ func (d *Doctor) checkPrivileges(ctx context.Context) (Check, *PrivilegeAudit) {
 		check.Details = map[string]any{"profile": string(profile), "error": err.Error()}
 		return check, &audit
 	}
-	audit = AuditPrivileges(granted, profile, d.Options.Strict)
-	if d.Options.requireSnapshots() && (profile == ProfileCSI || profile == ProfileDual) {
-		extra := AuditPrivileges(granted, ProfileCSI, false)
-		_ = extra
-		required := append([]string(nil), audit.Required...)
-		hasSnapRead := false
-		hasSnapWrite := false
+	snapshotRequired := d.Options.requireSnapshots() && (profile == ProfileCSI || profile == ProfileDual)
+	var extraAllowed []string
+	if snapshotRequired {
+		// Explicitly enabled snapshot grants are part of the allowed set; when
+		// snapshot support is disabled they are reported as excess grants.
+		extraAllowed = []string{"PRIVILEGE_SNAPSHOT_READ", "PRIVILEGE_SNAPSHOT_WRITE"}
+	}
+	audit = AuditPrivileges(granted, profile, d.Options.Strict, extraAllowed...)
+	if snapshotRequired {
+		present := make(map[string]struct{}, len(granted))
 		for _, p := range granted {
-			switch strings.TrimSpace(p) {
-			case "PRIVILEGE_SNAPSHOT_READ":
-				hasSnapRead = true
-			case "PRIVILEGE_SNAPSHOT_WRITE":
-				hasSnapWrite = true
+			if p = strings.TrimSpace(p); p != "" {
+				present[p] = struct{}{}
 			}
 		}
-		if !hasSnapRead {
-			audit.Missing = append(audit.Missing, "PRIVILEGE_SNAPSHOT_READ")
+		var missingSnapshots []string
+		for _, p := range extraAllowed {
+			if _, ok := present[p]; !ok {
+				missingSnapshots = append(missingSnapshots, p)
+			}
 		}
-		if !hasSnapWrite {
-			audit.Missing = append(audit.Missing, "PRIVILEGE_SNAPSHOT_WRITE")
-		}
-		if len(audit.Missing) > 0 {
+		if len(missingSnapshots) > 0 {
+			audit.Missing = append(audit.Missing, missingSnapshots...)
 			sort.Strings(audit.Missing)
-			audit.Required = append(required, "PRIVILEGE_SNAPSHOT_READ", "PRIVILEGE_SNAPSHOT_WRITE")
+			audit.Required = append(audit.Required, extraAllowed...)
 			sort.Strings(audit.Required)
 			audit.Status = StatusFail
 			audit.Message = fmt.Sprintf("missing %d required privilege(s): %s", len(audit.Missing), strings.Join(audit.Missing, ", "))
+			if len(audit.OverlyBroad) > 0 {
+				audit.Message += fmt.Sprintf("; overly broad privileges present: %s", strings.Join(audit.OverlyBroad, ", "))
+			}
 		}
 	}
 	check.Status = audit.Status
 	check.Message = audit.Message
 	check.Details = map[string]any{
-		"profile":   string(audit.Profile),
-		"required":  audit.Required,
-		"granted":   audit.Granted,
-		"missing":   audit.Missing,
-		"dangerous": audit.Dangerous,
+		"profile":      string(audit.Profile),
+		"required":     audit.Required,
+		"granted":      audit.Granted,
+		"missing":      audit.Missing,
+		"dangerous":    audit.Dangerous,
+		"overly_broad": audit.OverlyBroad,
 	}
 	return check, &audit
 }
@@ -1090,6 +1139,12 @@ func RunPreflight(ctx context.Context, probe any, opts ...Options) (*Report, err
 // ---------------------------------------------------------------------------
 
 // HTTPProbeConfig configures the read-only HTTP/JSON cluster probe.
+//
+// Authentication with Username/Password creates an authentication session via
+// POST /v1/session/login (a server-side side effect) and may re-login when a
+// supplied token returns HTTP 401. For strictly GET-only invocations set
+// GetOnly=true together with a pre-issued Token; password login is then
+// rejected before any request is sent.
 type HTTPProbeConfig struct {
 	Endpoint           string
 	RESTPort           string
@@ -1105,9 +1160,12 @@ type HTTPProbeConfig struct {
 	PrivilegesPath     string
 	LogsPath           string
 	HTTPClient         *http.Client
+	GetOnly            bool
 }
 
 // HTTPProbe is a read-only Qumulo REST/JSON ClusterProbe implementation.
+// Password mode creates an authentication session and must not be used for a
+// GET-only invocation; supply a pre-issued token with GetOnly instead.
 type HTTPProbe struct {
 	cfg       HTTPProbeConfig
 	baseURL   *url.URL
@@ -1163,14 +1221,22 @@ func NewHTTPProbe(args ...any) (*HTTPProbe, error) {
 		return nil, fmt.Errorf("doctor: endpoint must not contain credentials")
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && scheme != "http" {
-		return nil, fmt.Errorf("doctor: endpoint must use HTTPS")
+	if scheme != "https" {
+		return nil, fmt.Errorf("doctor: endpoint must use HTTPS (plain HTTP is not allowed)")
 	}
 	if u.Path != "" && u.Path != "/" {
 		return nil, fmt.Errorf("doctor: endpoint must not contain a path")
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
 		return nil, fmt.Errorf("doctor: endpoint must not contain a query or fragment")
+	}
+	if cfg.GetOnly {
+		if strings.TrimSpace(cfg.Token) == "" {
+			return nil, fmt.Errorf("doctor: GET-only mode requires a pre-issued token (--token / QUMULO_TOKEN)")
+		}
+		if strings.TrimSpace(cfg.Username) != "" || strings.TrimSpace(cfg.Password) != "" {
+			return nil, fmt.Errorf("doctor: GET-only mode forbids username/password because password login creates a session")
+		}
 	}
 	port := u.Port()
 	if port == "" {
@@ -1231,7 +1297,11 @@ func NewHTTPProbe(args ...any) (*HTTPProbe, error) {
 		bearer:    strings.TrimSpace(cfg.Token),
 	}
 	if cfg.HTTPClient != nil {
-		p.client = cfg.HTTPClient
+		client, clientErr := cloneProbeHTTPClient(cfg.HTTPClient, tlsCfg, cfg.Timeout, u.Hostname())
+		if clientErr != nil {
+			return nil, clientErr
+		}
+		p.client = client
 	} else {
 		transport := &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
@@ -1244,9 +1314,53 @@ func NewHTTPProbe(args ...any) (*HTTPProbe, error) {
 			ExpectContinueTimeout: 1 * time.Second,
 			TLSClientConfig:       tlsCfg,
 		}
-		p.client = &http.Client{Transport: transport, Timeout: cfg.Timeout}
+		p.client = &http.Client{Transport: transport, Timeout: cfg.Timeout, CheckRedirect: denyProbeRedirects}
 	}
 	return p, nil
+}
+
+func denyProbeRedirects(*http.Request, []*http.Request) error {
+	return errors.New("doctor: redirects are disabled for authenticated probes")
+}
+
+// cloneProbeHTTPClient copies the caller's client, disables redirects so a
+// 307/308 cannot replay credentials to another origin, and enforces the
+// configured TLS minimum during the handshake without mutating the caller.
+func cloneProbeHTTPClient(base *http.Client, tlsCfg *tls.Config, timeout time.Duration, host string) (*http.Client, error) {
+	cp := *base
+	cp.CheckRedirect = denyProbeRedirects
+	if cp.Timeout <= 0 {
+		cp.Timeout = timeout
+	}
+	switch tr := base.Transport.(type) {
+	case nil:
+		cp.Transport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			TLSClientConfig:       tlsCfg.Clone(),
+		}
+	case *http.Transport:
+		cloned := tr.Clone()
+		if cloned.TLSClientConfig == nil {
+			cloned.TLSClientConfig = tlsCfg.Clone()
+		} else {
+			cloned.TLSClientConfig = cloned.TLSClientConfig.Clone()
+			if cloned.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+				cloned.TLSClientConfig.MinVersion = tls.VersionTLS12
+			}
+			if cloned.TLSClientConfig.ServerName == "" {
+				cloned.TLSClientConfig.ServerName = host
+			}
+		}
+		cp.Transport = cloned
+	}
+	return &cp, nil
 }
 
 // NewHTTPClusterProbe is an alias for NewHTTPProbe.
@@ -1335,6 +1449,9 @@ func mergeHTTPProbeConfig(base, overlay HTTPProbeConfig) HTTPProbeConfig {
 	if overlay.HTTPClient != nil {
 		base.HTTPClient = overlay.HTTPClient
 	}
+	if overlay.GetOnly {
+		base.GetOnly = true
+	}
 	return base
 }
 
@@ -1345,12 +1462,32 @@ type probeResponse struct {
 	TLS        *tls.ConnectionState
 }
 
+func (p *HTTPProbe) requireHTTPS() error {
+	if p == nil || p.baseURL == nil {
+		return errors.New("doctor: probe endpoint is not configured")
+	}
+	if !strings.EqualFold(p.baseURL.Scheme, "https") {
+		return fmt.Errorf("doctor: refusing request to non-HTTPS endpoint %q", p.baseURL.Scheme)
+	}
+	return nil
+}
+
+func validateProbeTLSState(state *tls.ConnectionState) error {
+	if state != nil && state.Version < tls.VersionTLS12 {
+		return fmt.Errorf("doctor: TLS handshake negotiated %s below required TLS1.2", tlsVersionLabel(state.Version))
+	}
+	return nil
+}
+
 func (p *HTTPProbe) ensureBearer(ctx context.Context) (string, error) {
 	p.mu.Lock()
 	token := p.bearer
 	p.mu.Unlock()
 	if token != "" {
 		return token, nil
+	}
+	if p.cfg.GetOnly {
+		return "", errors.New("doctor: GET-only mode requires a pre-issued token")
 	}
 	if strings.TrimSpace(p.cfg.Username) == "" || strings.TrimSpace(p.cfg.Password) == "" {
 		return "", nil
@@ -1365,6 +1502,12 @@ func (p *HTTPProbe) ensureBearer(ctx context.Context) (string, error) {
 }
 
 func (p *HTTPProbe) login(ctx context.Context) error {
+	if err := p.requireHTTPS(); err != nil {
+		return err
+	}
+	if p.cfg.GetOnly {
+		return errors.New("doctor: GET-only mode forbids password session login")
+	}
 	body, err := json.Marshal(map[string]string{
 		"username": p.cfg.Username,
 		"password": p.cfg.Password,
@@ -1386,6 +1529,9 @@ func (p *HTTPProbe) login(ctx context.Context) error {
 		return fmt.Errorf("doctor: login request: %w", err)
 	}
 	defer resp.Body.Close()
+	if err := validateProbeTLSState(resp.TLS); err != nil {
+		return err
+	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	p.recordTLS(resp.TLS)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1428,6 +1574,9 @@ func (p *HTTPProbe) do(ctx context.Context, path string, headers http.Header) (*
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := p.requireHTTPS(); err != nil {
+		return nil, err
+	}
 	u := *p.baseURL
 	u.Path = path
 	u.RawQuery = ""
@@ -1453,7 +1602,12 @@ func (p *HTTPProbe) do(ctx context.Context, path string, headers http.Header) (*
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusUnauthorized && strings.TrimSpace(p.cfg.Password) != "" {
+	if err := validateProbeTLSState(resp.TLS); err != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && !p.cfg.GetOnly && strings.TrimSpace(p.cfg.Password) != "" {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if loginErr := p.login(ctx); loginErr == nil {
@@ -1470,6 +1624,11 @@ func (p *HTTPProbe) do(ctx context.Context, path string, headers http.Header) (*
 			}
 			resp, err = p.client.Do(req2)
 			if err != nil {
+				return nil, err
+			}
+			if err := validateProbeTLSState(resp.TLS); err != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+				resp.Body.Close()
 				return nil, err
 			}
 		}
@@ -1523,9 +1682,11 @@ func isStrongETag(etag string) bool {
 	return etag != "" && !strings.HasPrefix(etag, "W/") && !strings.HasPrefix(etag, "w/")
 }
 
-// CheckIfMatch performs read-only GET/conditional-GET header probing. It
-// never sends a mutating method. It inspects a probe bucket first and falls
-// back to /v1/version when the bucket endpoint is unavailable.
+// CheckIfMatch performs read-only GET/conditional-GET header probing of the
+// actual bucket policy resource. It never sends a mutating method and never
+// reports write qualification: a 412 from a GET does not prove that a policy
+// PUT rejects stale validators, so the result is always inconclusive until
+// the documented disposable-bucket PUT test qualifies the Core build.
 func (p *HTTPProbe) CheckIfMatch(ctx context.Context, bucket string) (IfMatchResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1533,187 +1694,103 @@ func (p *HTTPProbe) CheckIfMatch(ctx context.Context, bucket string) (IfMatchRes
 	if strings.TrimSpace(bucket) == "" {
 		bucket = p.cfg.ProbeBucket
 	}
-	type target struct {
-		path string
+	if strings.TrimSpace(bucket) == "" {
+		return IfMatchResult{
+			Status: IfMatchInconclusive,
+			Reason: "no probe bucket configured for read-only policy resource probe",
+		}, nil
 	}
-	var candidates []target
-	if strings.TrimSpace(bucket) != "" {
-		candidates = append(candidates, target{path: "/v1/s3/buckets/" + url.PathEscape(bucket)})
+	path := "/v1/s3/buckets/" + url.PathEscape(bucket) + "/policy"
+	result := IfMatchResult{
+		Status:    IfMatchInconclusive,
+		ProbePath: path,
 	}
-	candidates = append(candidates, target{path: "/v1/version"})
-
-	var lastReason string
-	for _, candidate := range candidates {
-		resp, err := p.do(ctx, candidate.path, nil)
-		if err != nil {
-			lastReason = err.Error()
-			continue
-		}
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return IfMatchResult{
-				Status:    IfMatchInconclusive,
-				ProbePath: candidate.path,
-				Reason:    fmt.Sprintf("HTTP %d from only non-mutating GET probe", resp.StatusCode),
-			}, nil
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lastReason = fmt.Sprintf("GET %s returned HTTP %d", candidate.path, resp.StatusCode)
-			continue
-		}
-		etag := resp.Header.Get("ETag")
-		if candidate.path == "/v1/version" && strings.TrimSpace(etag) == "" {
-			lastReason = "probe resource did not return an ETag"
-			continue
-		}
-		if !isStrongETag(etag) {
-			reason := "probe resource returned no strong ETag"
-			if etag != "" {
-				reason = "probe resource returned only a weak or empty ETag"
-			}
-			return IfMatchResult{
-				Status:      IfMatchUnsupported,
-				ProbePath:   candidate.path,
-				ETagPresent: false,
-				Reason:      reason,
-			}, nil
-		}
-		// Conditional read with a deliberately stale validator: a Core
-		// implementation that honors If-Match must reject it with 412 and
-		// must not mutate anything for a GET.
-		condHeaders := make(http.Header)
-		condHeaders.Set("If-Match", `"qumulo-doctor-stale-validator"`)
-		condResp, condErr := p.do(ctx, candidate.path, condHeaders)
-		if condErr != nil {
-			return IfMatchResult{
-				Status:      IfMatchInconclusive,
-				ProbePath:   candidate.path,
-				ETagPresent: true,
-				Conditional: true,
-				Reason:      fmt.Sprintf("conditional GET failed: %v", condErr),
-			}, nil
-		}
-		switch {
-		case condResp.StatusCode == http.StatusPreconditionFailed:
-			return IfMatchResult{
-				Status:      IfMatchSupported,
-				ProbePath:   candidate.path,
-				ETagPresent: true,
-				Conditional: true,
-				Reason:      "stale If-Match rejected with HTTP 412",
-			}, nil
-		case condResp.StatusCode >= 200 && condResp.StatusCode < 300:
-			return IfMatchResult{
-				Status:      IfMatchUnsupported,
-				ProbePath:   candidate.path,
-				ETagPresent: true,
-				Conditional: true,
-				Reason:      fmt.Sprintf("stale If-Match was accepted with HTTP %d", condResp.StatusCode),
-			}, nil
-		case condResp.StatusCode == http.StatusBadRequest || condResp.StatusCode == http.StatusNotImplemented || condResp.StatusCode == http.StatusMethodNotAllowed:
-			return IfMatchResult{
-				Status:      IfMatchUnsupported,
-				ProbePath:   candidate.path,
-				ETagPresent: true,
-				Conditional: true,
-				Reason:      fmt.Sprintf("conditional GET returned HTTP %d", condResp.StatusCode),
-			}, nil
-		default:
-			return IfMatchResult{
-				Status:      IfMatchInconclusive,
-				ProbePath:   candidate.path,
-				ETagPresent: true,
-				Conditional: true,
-				Reason:      fmt.Sprintf("conditional GET returned unexpected HTTP %d", condResp.StatusCode),
-			}, nil
-		}
+	resp, err := p.do(ctx, path, nil)
+	if err != nil {
+		result.Reason = fmt.Sprintf("read-only policy GET failed: %v", err)
+		return result, nil
 	}
-	reason := lastReason
-	if reason == "" {
-		reason = "no readable probe resource"
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		result.Reason = fmt.Sprintf("HTTP %d from non-mutating GET %s", resp.StatusCode, path)
+		return result, nil
 	}
-	return IfMatchResult{Status: IfMatchInconclusive, Reason: reason}, nil
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		result.Reason = fmt.Sprintf("GET %s returned HTTP %d", path, resp.StatusCode)
+		return result, nil
+	}
+	etag := resp.Header.Get("ETag")
+	result.ETagPresent = isStrongETag(etag)
+	if !result.ETagPresent {
+		if etag == "" {
+			result.Reason = "policy resource returned no ETag; write enforcement remains inconclusive (run the documented disposable-bucket policy PUT test on this Core build)"
+		} else {
+			result.Reason = "policy resource returned only a weak or empty ETag; write enforcement remains inconclusive (run the documented disposable-bucket policy PUT test on this Core build)"
+		}
+		return result, nil
+	}
+	condHeaders := make(http.Header)
+	condHeaders.Set("If-Match", `"qumulo-doctor-stale-validator"`)
+	condResp, condErr := p.do(ctx, path, condHeaders)
+	if condErr != nil {
+		result.Reason = fmt.Sprintf("conditional GET of policy resource failed: %v; write enforcement remains inconclusive", condErr)
+		return result, nil
+	}
+	result.Conditional = true
+	switch {
+	case condResp.StatusCode == http.StatusPreconditionFailed:
+		result.Reason = "read-only policy GET rejected stale If-Match with HTTP 412, but write enforcement requires the documented disposable-bucket policy PUT test on this Core build"
+	case condResp.StatusCode >= 200 && condResp.StatusCode < 300:
+		result.Reason = fmt.Sprintf("read-only policy GET accepted stale If-Match with HTTP %d; write enforcement requires the documented disposable-bucket policy PUT test on this Core build", condResp.StatusCode)
+	default:
+		result.Reason = fmt.Sprintf("conditional GET of policy resource returned HTTP %d; write enforcement remains inconclusive", condResp.StatusCode)
+	}
+	return result, nil
 }
 
-// AssignedPrivileges reads privileges from read-only auth endpoints. When
-// PrivilegesPath is configured only that path is queried.
+// AssignedPrivileges queries the authenticated session identity endpoint and
+// decodes its typed privileges array. Cluster-wide role and privilege catalogs
+// are never treated as effective grants. When PrivilegesPath is configured
+// only that path is queried, but the response must still contain the typed
+// privileges array.
 func (p *HTTPProbe) AssignedPrivileges(ctx context.Context) ([]string, error) {
-	paths := []string{"/v1/auth/whoami", "/v1/auth/roles/", "/v1/auth/privileges/"}
-	if strings.TrimSpace(p.cfg.PrivilegesPath) != "" {
-		paths = []string{p.cfg.PrivilegesPath}
+	path := strings.TrimSpace(p.cfg.PrivilegesPath)
+	if path == "" {
+		path = "/v1/session/who-am-i"
 	}
-	collected := make(map[string]struct{})
-	successes := 0
-	var lastErr error
-	for _, path := range paths {
-		resp, err := p.do(ctx, path, nil)
-		if err != nil {
-			lastErr = err
+	resp, err := p.do(ctx, path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("doctor: inspect effective privileges: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("doctor: GET %s returned HTTP %d", path, resp.StatusCode)
+	}
+	var decoded struct {
+		Privileges *[]string `json:"privileges"`
+	}
+	if err := json.Unmarshal(resp.Body, &decoded); err != nil {
+		return nil, fmt.Errorf("doctor: decode effective privileges from %s: %w", path, err)
+	}
+	if decoded.Privileges == nil {
+		return nil, fmt.Errorf("doctor: %s response did not establish effective privileges (missing typed privileges array)", path)
+	}
+	seen := make(map[string]struct{}, len(*decoded.Privileges))
+	out := make([]string, 0, len(*decoded.Privileges))
+	for _, raw := range *decoded.Privileges {
+		pv := strings.TrimSpace(raw)
+		if pv == "" {
 			continue
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("GET %s returned HTTP %d", path, resp.StatusCode)
+		if pv != "*" && !strings.HasPrefix(pv, "PRIVILEGE_") {
+			return nil, fmt.Errorf("doctor: %s returned unexpected privilege value %q; effective grants cannot be established", path, pv)
+		}
+		if _, dup := seen[pv]; dup {
 			continue
 		}
-		successes++
-		extractPrivileges(resp.Body, collected)
-		if strings.TrimSpace(p.cfg.PrivilegesPath) != "" {
-			break
-		}
-	}
-	if successes == 0 {
-		if lastErr == nil {
-			lastErr = errors.New("no auth endpoint succeeded")
-		}
-		return nil, fmt.Errorf("doctor: inspect assigned privileges: %w", lastErr)
-	}
-	out := make([]string, 0, len(collected))
-	for p := range collected {
-		out = append(out, p)
+		seen[pv] = struct{}{}
+		out = append(out, pv)
 	}
 	sort.Strings(out)
 	return out, nil
-}
-
-func extractPrivileges(raw []byte, out map[string]struct{}) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return
-	}
-	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err == nil {
-		walkPrivileges(parsed, out)
-		return
-	}
-	for _, token := range strings.Fields(string(raw)) {
-		token = strings.Trim(token, "\"',[]{}:")
-		if strings.HasPrefix(token, "PRIVILEGE_") || token == "*" {
-			out[token] = struct{}{}
-		}
-	}
-}
-
-func walkPrivileges(value any, out map[string]struct{}) {
-	switch v := value.(type) {
-	case string:
-		trimmed := strings.TrimSpace(v)
-		if strings.HasPrefix(trimmed, "PRIVILEGE_") {
-			out[trimmed] = struct{}{}
-		} else if trimmed == "*" {
-			out[trimmed] = struct{}{}
-		}
-	case []any:
-		for _, item := range v {
-			walkPrivileges(item, out)
-		}
-	case map[string]any:
-		for k, item := range v {
-			if strings.EqualFold(k, "wildcard") {
-				if b, ok := item.(bool); ok && b {
-					out["*"] = struct{}{}
-				}
-			}
-			walkPrivileges(item, out)
-		}
-	}
 }
 
 // TLSInfo returns the observed TLS state from a read-only GET /v1/version.
@@ -1809,6 +1886,30 @@ func (p *HTTPProbe) ConfigSummary() map[string]string {
 	}
 }
 
+// RedactionSecrets returns the configured and issued credential material that
+// support-bundle redaction must replace literally.
+func (p *HTTPProbe) RedactionSecrets() []string {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	candidates := []string{p.cfg.Token, p.cfg.Password, p.bearer}
+	out := make([]string, 0, len(candidates))
+	seen := make(map[string]struct{}, len(candidates))
+	for _, s := range candidates {
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
 // ---------------------------------------------------------------------------
 // Support bundle generation and redaction
 // ---------------------------------------------------------------------------
@@ -1819,9 +1920,14 @@ type SupportBundleOptions struct {
 	Options   Options
 	RedactIPs bool
 	Config    map[string]string
-	Logs      map[string]string
-	LogLines  []string
-	Extra     map[string]string
+	// Logs, LogLines and probe-provided free-form logs are omitted from the
+	// bundle unless IncludeLogs is explicitly set. Free-form logs cannot be
+	// guaranteed to be safely sanitized.
+	Logs        map[string]string
+	LogLines    []string
+	Extra       map[string]string
+	Secrets     []string
+	IncludeLogs bool
 }
 
 // SupportBundle is the deterministic in-memory support-bundle contents.
@@ -1864,6 +1970,12 @@ func parseBundleArgs(args ...any) (SupportBundleOptions, error) {
 			if v.Extra != nil {
 				opts.Extra = v.Extra
 			}
+			if len(v.Secrets) > 0 {
+				opts.Secrets = append(opts.Secrets, v.Secrets...)
+			}
+			if v.IncludeLogs {
+				opts.IncludeLogs = true
+			}
 		case *SupportBundleOptions:
 			if v != nil {
 				parsed, _ := parseBundleArgs(*v)
@@ -1885,6 +1997,12 @@ func parseBundleArgs(args ...any) (SupportBundleOptions, error) {
 				}
 				if parsed.Extra != nil {
 					opts.Extra = parsed.Extra
+				}
+				if len(parsed.Secrets) > 0 {
+					opts.Secrets = append(opts.Secrets, parsed.Secrets...)
+				}
+				if parsed.IncludeLogs {
+					opts.IncludeLogs = true
 				}
 			}
 		case Options:
@@ -1911,9 +2029,85 @@ func parseBundleArgs(args ...any) (SupportBundleOptions, error) {
 	return opts, nil
 }
 
+// allowedBundleFields is the allowlist of structured configuration and
+// diagnostic keys serialized in a support bundle. Unknown fields, including
+// credential-like keys, are omitted before serialization.
+var allowedBundleFields = map[string]struct{}{
+	"endpoint":                 {},
+	"configured_endpoint":      {},
+	"scheme":                   {},
+	"rest_port":                {},
+	"insecure_skip_tls_verify": {},
+	"probe_bucket":             {},
+	"version":                  {},
+	"driver":                   {},
+	"mode":                     {},
+	"node_id":                  {},
+}
+
+func filterAllowedBundleMap(in map[string]string, redactIPs bool, secrets []string) map[string]string {
+	out := make(map[string]string)
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if _, ok := allowedBundleFields[k]; !ok {
+			continue
+		}
+		out[k] = RedactStringWithSecrets(in[k], redactIPs, secrets...)
+	}
+	return out
+}
+
+func looksSensitiveBundleKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	for _, token := range []string{"secret", "token", "password", "passwd", "credential", "authorization", "cookie", "grant", "access_key", "accesskey", "api_key", "apikey"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectBundleSecrets(probe any, opts SupportBundleOptions) []string {
+	raw := make([]string, 0, len(opts.Secrets)+8)
+	raw = append(raw, opts.Secrets...)
+	for _, m := range []map[string]string{opts.Config, opts.Extra} {
+		for k, v := range m {
+			if v != "" && looksSensitiveBundleKey(k) {
+				raw = append(raw, v)
+			}
+		}
+	}
+	if sp, ok := probe.(interface{ RedactionSecrets() []string }); ok {
+		raw = append(raw, sp.RedactionSecrets()...)
+	}
+	if opts.Probe != nil && opts.Probe != probe {
+		if sp, ok := opts.Probe.(interface{ RedactionSecrets() []string }); ok {
+			raw = append(raw, sp.RedactionSecrets()...)
+		}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
 // CollectSupportBundle builds the deterministic support-bundle structure
-// without archiving it. Secrets and, when RedactIPs is true, internal IPs are
-// redacted from all collected content.
+// without archiving it. Structured fields are restricted to an allowlist and
+// secrets and, when RedactIPs is true, internal IPs are redacted from all
+// collected content. Free-form logs are omitted unless IncludeLogs is set.
 func CollectSupportBundle(ctx context.Context, args ...any) (*SupportBundle, error) {
 	opts, err := parseBundleArgs(args...)
 	if err != nil {
@@ -1939,157 +2133,148 @@ func CollectSupportBundle(ctx context.Context, args ...any) (*SupportBundle, err
 			version = v
 		}
 	}
-	config := make(map[string]string)
+	configRaw := make(map[string]string)
 	if v, ok := probe.(ConfigSummaryProvider); ok {
 		for k, val := range v.ConfigSummary() {
-			config[k] = val
+			configRaw[k] = val
 		}
 	}
 	for k, v := range opts.Config {
-		config[k] = v
+		configRaw[k] = v
 	}
 	for k, v := range opts.Extra {
-		config[k] = v
+		configRaw[k] = v
 	}
 	if opts.Options.Endpoint != "" {
-		config["configured_endpoint"] = opts.Options.Endpoint
+		configRaw["configured_endpoint"] = opts.Options.Endpoint
 	}
-	diagnostics := make(map[string]string)
+	diagnosticsRaw := make(map[string]string)
 	if v, ok := probe.(DiagnosticProvider); ok {
 		if d, derr := v.Diagnostics(ctx); derr == nil {
 			for k, val := range d {
-				diagnostics[k] = val
+				diagnosticsRaw[k] = val
 			}
 		}
 	}
 	logs := make([]string, 0)
-	if v, ok := probe.(LogProvider); ok {
-		if lines, lerr := v.Logs(ctx); lerr == nil {
-			logs = append(logs, lines...)
+	if opts.IncludeLogs {
+		if v, ok := probe.(LogProvider); ok {
+			if lines, lerr := v.Logs(ctx); lerr == nil {
+				logs = append(logs, lines...)
+			}
 		}
-	}
-	logs = append(logs, opts.LogLines...)
-	if len(opts.Logs) > 0 {
-		keys := make([]string, 0, len(opts.Logs))
-		for k := range opts.Logs {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			lines := strings.Split(opts.Logs[k], "\n")
-			for _, line := range lines {
-				logs = append(logs, k+": "+line)
+		logs = append(logs, opts.LogLines...)
+		if len(opts.Logs) > 0 {
+			keys := make([]string, 0, len(opts.Logs))
+			for k := range opts.Logs {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				lines := strings.Split(opts.Logs[k], "\n")
+				for _, line := range lines {
+					logs = append(logs, k+": "+line)
+				}
 			}
 		}
 	}
-	if opts.RedactIPs {
-		for k, v := range config {
-			config[k] = RedactString(v, true)
-		}
-		for k, v := range diagnostics {
-			diagnostics[k] = RedactString(v, true)
-		}
-		for i := range logs {
-			logs[i] = RedactString(logs[i], true)
-		}
-	} else {
-		for k, v := range config {
-			config[k] = RedactString(v, false)
-		}
-		for k, v := range diagnostics {
-			diagnostics[k] = RedactString(v, false)
-		}
-		for i := range logs {
-			logs[i] = RedactString(logs[i], false)
-		}
+	// Collect configured and any newly issued credentials after all probe
+	// calls (password mode may have created a session during the checks).
+	secrets := collectBundleSecrets(probe, opts)
+	config := filterAllowedBundleMap(configRaw, opts.RedactIPs, secrets)
+	diagnostics := filterAllowedBundleMap(diagnosticsRaw, opts.RedactIPs, secrets)
+	for i := range logs {
+		logs[i] = RedactStringWithSecrets(logs[i], opts.RedactIPs, secrets...)
 	}
 	// Always sanitize the report's diagnostic strings as well.
-	sanitizeReport(report, opts.RedactIPs)
+	sanitizeReport(report, opts.RedactIPs, secrets...)
 	return &SupportBundle{
 		Report:      report,
-		Version:     version,
+		Version:     RedactStringWithSecrets(version, opts.RedactIPs, secrets...),
 		Config:      config,
 		Logs:        logs,
 		Diagnostics: diagnostics,
 	}, nil
 }
 
-func sanitizeReport(report *Report, redactIPs bool) {
+func sanitizeReport(report *Report, redactIPs bool, secrets ...string) {
 	if report == nil {
 		return
 	}
 	for i := range report.Checks {
-		report.Checks[i].Message = RedactString(report.Checks[i].Message, redactIPs)
+		report.Checks[i].Message = RedactStringWithSecrets(report.Checks[i].Message, redactIPs, secrets...)
 		if len(report.Checks[i].Details) > 0 {
 			sanitized := make(map[string]any, len(report.Checks[i].Details))
 			for k, v := range report.Checks[i].Details {
-				sanitized[k] = sanitizeAny(v, redactIPs)
+				sanitized[k] = sanitizeAny(v, redactIPs, secrets...)
 			}
 			report.Checks[i].Details = sanitized
 		}
 	}
 	if report.IfMatch != nil {
-		report.IfMatch.Reason = RedactString(report.IfMatch.Reason, redactIPs)
-		report.IfMatch.ProbePath = RedactString(report.IfMatch.ProbePath, redactIPs)
+		report.IfMatch.Reason = RedactStringWithSecrets(report.IfMatch.Reason, redactIPs, secrets...)
+		report.IfMatch.ProbePath = RedactStringWithSecrets(report.IfMatch.ProbePath, redactIPs, secrets...)
+		report.IfMatch.Evidence = RedactStringWithSecrets(report.IfMatch.Evidence, redactIPs, secrets...)
 	}
 	if report.Privileges != nil {
-		report.Privileges.Message = RedactString(report.Privileges.Message, redactIPs)
+		report.Privileges.Message = RedactStringWithSecrets(report.Privileges.Message, redactIPs, secrets...)
 	}
 	if report.TLS != nil {
-		report.TLS.Message = RedactString(report.TLS.Message, redactIPs)
-		report.TLS.Info.Endpoint = RedactString(report.TLS.Info.Endpoint, redactIPs)
-		report.TLS.Info.Error = RedactString(report.TLS.Info.Error, redactIPs)
+		report.TLS.Message = RedactStringWithSecrets(report.TLS.Message, redactIPs, secrets...)
+		report.TLS.Info.Endpoint = RedactStringWithSecrets(report.TLS.Info.Endpoint, redactIPs, secrets...)
+		report.TLS.Info.ServerName = RedactStringWithSecrets(report.TLS.Info.ServerName, redactIPs, secrets...)
+		report.TLS.Info.Error = RedactStringWithSecrets(report.TLS.Info.Error, redactIPs, secrets...)
 	}
 	if report.Version != nil {
-		report.Version.Version = RedactString(report.Version.Version, redactIPs)
+		report.Version.Version = RedactStringWithSecrets(report.Version.Version, redactIPs, secrets...)
 		for name, feature := range report.Version.Features {
-			feature.Detail = RedactString(feature.Detail, redactIPs)
+			feature.Detail = RedactStringWithSecrets(feature.Detail, redactIPs, secrets...)
 			report.Version.Features[name] = feature
 		}
 		for i := range report.Version.FeatureList {
-			report.Version.FeatureList[i].Detail = RedactString(report.Version.FeatureList[i].Detail, redactIPs)
+			report.Version.FeatureList[i].Detail = RedactStringWithSecrets(report.Version.FeatureList[i].Detail, redactIPs, secrets...)
 		}
 	}
 	if report.Features != nil {
 		for name, feature := range report.Features {
-			feature.Detail = RedactString(feature.Detail, redactIPs)
+			feature.Detail = RedactStringWithSecrets(feature.Detail, redactIPs, secrets...)
 			report.Features[name] = feature
 		}
 	}
 }
 
-func sanitizeAny(v any, redactIPs bool) any {
+func sanitizeAny(v any, redactIPs bool, secrets ...string) any {
 	switch x := v.(type) {
 	case string:
-		return RedactString(x, redactIPs)
+		return RedactStringWithSecrets(x, redactIPs, secrets...)
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			out[k] = sanitizeAny(val, redactIPs)
+			out[k] = sanitizeAny(val, redactIPs, secrets...)
 		}
 		return out
 	case map[string]string:
 		out := make(map[string]string, len(x))
 		for k, val := range x {
-			out[k] = RedactString(val, redactIPs)
+			out[k] = RedactStringWithSecrets(val, redactIPs, secrets...)
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
 		for i := range x {
-			out[i] = sanitizeAny(x[i], redactIPs)
+			out[i] = sanitizeAny(x[i], redactIPs, secrets...)
 		}
 		return out
 	case []string:
 		out := make([]string, len(x))
 		for i := range x {
-			out[i] = RedactString(x[i], redactIPs)
+			out[i] = RedactStringWithSecrets(x[i], redactIPs, secrets...)
 		}
 		return out
 	case map[string]FeatureSupport:
 		out := make(map[string]FeatureSupport, len(x))
 		for k, feature := range x {
-			feature.Detail = RedactString(feature.Detail, redactIPs)
+			feature.Detail = RedactStringWithSecrets(feature.Detail, redactIPs, secrets...)
 			out[k] = feature
 		}
 		return out
@@ -2111,43 +2296,46 @@ func GenerateSupportBundle(ctx context.Context, args ...any) ([]byte, error) {
 		return nil, err
 	}
 	redactIPs := false
+	secrets := []string(nil)
 	if opts, perr := parseBundleArgs(args...); perr == nil {
 		redactIPs = opts.RedactIPs
+		probe, _ := adaptProbe(opts.Probe)
+		secrets = collectBundleSecrets(probe, opts)
 	}
-	return archiveSupportBundle(bundle, redactIPs)
+	return archiveSupportBundle(bundle, redactIPs, secrets...)
 }
 
-func archiveSupportBundle(bundle *SupportBundle, redactIPs bool) ([]byte, error) {
+func archiveSupportBundle(bundle *SupportBundle, redactIPs bool, secrets ...string) ([]byte, error) {
 	files := make(map[string][]byte)
 	reportBytes, err := json.MarshalIndent(bundle.Report, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	reportBytes = append(reportBytes, '\n')
-	files["report.json"] = []byte(RedactString(string(reportBytes), redactIPs))
+	files["report.json"] = []byte(RedactStringWithSecrets(string(reportBytes), redactIPs, secrets...))
 	versionText := bundle.Version
 	if versionText != "" && !strings.HasSuffix(versionText, "\n") {
 		versionText += "\n"
 	}
-	files["version.txt"] = []byte(RedactString(versionText, redactIPs))
+	files["version.txt"] = []byte(RedactStringWithSecrets(versionText, redactIPs, secrets...))
 	configBytes, err := json.MarshalIndent(bundle.Config, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	configBytes = append(configBytes, '\n')
-	files["config.json"] = []byte(RedactString(string(configBytes), redactIPs))
-	logText := strings.Join(bundle.Logs, "\n")
-	if logText != "" {
+	files["config.json"] = []byte(RedactStringWithSecrets(string(configBytes), redactIPs, secrets...))
+	if len(bundle.Logs) > 0 {
+		logText := strings.Join(bundle.Logs, "\n")
 		logText += "\n"
+		files["logs.txt"] = []byte(RedactStringWithSecrets(logText, redactIPs, secrets...))
 	}
-	files["logs.txt"] = []byte(RedactString(logText, redactIPs))
 	if len(bundle.Diagnostics) > 0 {
 		diagBytes, derr := json.MarshalIndent(bundle.Diagnostics, "", "  ")
 		if derr != nil {
 			return nil, derr
 		}
 		diagBytes = append(diagBytes, '\n')
-		files["diagnostics.json"] = []byte(RedactString(string(diagBytes), redactIPs))
+		files["diagnostics.json"] = []byte(RedactStringWithSecrets(string(diagBytes), redactIPs, secrets...))
 	}
 	names := make([]string, 0, len(files))
 	for name := range files {
@@ -2167,7 +2355,7 @@ func archiveSupportBundle(bundle *SupportBundle, redactIPs bool) ([]byte, error)
 		content := files[name]
 		header := &tar.Header{
 			Name:     name,
-			Mode:     0o644,
+			Mode:     0o600,
 			Size:     int64(len(content)),
 			ModTime:  fixedTime,
 			Typeflag: tar.TypeReg,
@@ -2196,19 +2384,50 @@ func archiveSupportBundle(bundle *SupportBundle, redactIPs bool) ([]byte, error)
 var (
 	privateKeyRE = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	urlCredsRE   = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^/\s@]+)@`)
-	bearerRE     = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
+	bearerRE     = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"',;}\]]+`)
 	awsKeyRE     = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
-	sensitiveKV  = regexp.MustCompile(`(?i)((?:"?(?:secret(?:[_ -]?key)?|access[_ -]?key(?:[_ -]?id)?|secret[_ -]?access[_ -]?key|token|bearer[_ -]?token|password|passwd|grant[_ -]?key|cookie|credential(?:s)?|authorization|api[_ -]?key)"?)\s*[:=]\s*)(?:(?:bearer|basic)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)`)
+	sensitiveKV  = regexp.MustCompile(`(?i)((?:"?(?:[a-z0-9_.-]*(?:secret|token|password|passwd|credential|cookie|authorization|api[_ -]?key)|grant[_ -]?key|access[_ -]?key(?:[_ -]?id)?|secret[_ -]?access[_ -]?key)"?)\s*[:=]\s*)(?:(?:bearer|basic)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)`)
 	ipv4RE       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 )
 
 // RedactString removes secrets (always) and RFC1918/loopback/link-local IPv4
 // addresses (when redactIPs is true) from arbitrary text.
 func RedactString(input string, redactIPs bool) string {
+	return RedactStringWithSecrets(input, redactIPs)
+}
+
+// RedactStringWithSecrets removes pattern-detected secrets, every supplied
+// configured or issued credential literally, and optionally internal IPv4
+// addresses from arbitrary text.
+func RedactStringWithSecrets(input string, redactIPs bool, secrets ...string) string {
 	if input == "" {
 		return input
 	}
-	out := privateKeyRE.ReplaceAllString(input, "[REDACTED PRIVATE KEY]")
+	out := input
+	if len(secrets) > 0 {
+		seen := make(map[string]struct{}, len(secrets))
+		ordered := make([]string, 0, len(secrets))
+		for _, s := range secrets {
+			if s == "" {
+				continue
+			}
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			seen[s] = struct{}{}
+			ordered = append(ordered, s)
+		}
+		sort.Slice(ordered, func(i, j int) bool {
+			if len(ordered[i]) != len(ordered[j]) {
+				return len(ordered[i]) > len(ordered[j])
+			}
+			return ordered[i] < ordered[j]
+		})
+		for _, secret := range ordered {
+			out = strings.ReplaceAll(out, secret, "[REDACTED]")
+		}
+	}
+	out = privateKeyRE.ReplaceAllString(out, "[REDACTED PRIVATE KEY]")
 	out = urlCredsRE.ReplaceAllString(out, "${1}[REDACTED]@")
 	out = sensitiveKV.ReplaceAllString(out, `${1}"[REDACTED]"`)
 	out = bearerRE.ReplaceAllStringFunc(out, func(match string) string {

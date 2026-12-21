@@ -3,12 +3,14 @@ package observability
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,10 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
+
+func pemEncodeCert(raw []byte) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw})
+}
 
 const testTraceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
@@ -162,11 +168,14 @@ func TestSpanLifecycleRedactionAndContext(t *testing.T) {
 	if childData.Status != StatusError || childData.StatusDescription != "boom" {
 		t.Fatalf("child status = %q/%q", childData.Status, childData.StatusDescription)
 	}
-	if len(childData.Errors) != 1 || childData.Errors[0].Message != "boom" {
+	if len(childData.Errors) != 1 || childData.Errors[0].Message != "" || childData.Errors[0].Type != "error" {
 		t.Fatalf("child errors = %+v", childData.Errors)
 	}
 	if len(childData.Events) != 1 || childData.Events[0].Name != "exception" {
 		t.Fatalf("child events = %+v", childData.Events)
+	}
+	if _, ok := childData.Events[0].Attributes["exception.message"]; ok {
+		t.Fatalf("raw exception.message exported: %+v", childData.Events[0].Attributes)
 	}
 	// Exported snapshots are defensive copies.
 	spans[0].Attributes["bucket"] = "mutated"
@@ -295,29 +304,54 @@ func TestOTLPHTTPExporterPayloadAndTLS(t *testing.T) {
 	if ct := <-ctCh; !strings.HasPrefix(ct, "application/json") {
 		t.Fatalf("content-type = %q", ct)
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
 		t.Fatalf("OTLP payload is not JSON: %v\n%s", err, body)
 	}
+	spans := otlpSpansFromPayload(t, decoded)
+	if len(spans) != 1 {
+		t.Fatalf("spans = %d, want 1", len(spans))
+	}
+	if kind, ok := spans[0]["kind"].(float64); !ok || kind != 3 {
+		t.Fatalf("kind = %#v, want numeric enum 3", spans[0]["kind"])
+	}
+	statusMap, ok := spans[0]["status"].(map[string]any)
+	if !ok {
+		t.Fatalf("status = %#v", spans[0]["status"])
+	}
+	if code, ok := statusMap["code"].(float64); !ok || code != 2 {
+		t.Fatalf("status.code = %#v, want numeric enum 2", statusMap["code"])
+	}
 	text := string(body)
-	for _, want := range []string{`"service.name"`, `"unit-test"`, `"otlp-span"`, `"b1"`, `"must-redact"`} {
-		_ = want
-	}
-	if !strings.Contains(text, `"unit-test"`) || !strings.Contains(text, `"otlp-span"`) || !strings.Contains(text, `"b1"`) {
-		t.Fatalf("OTLP payload missing expected fields: %s", body)
-	}
-	if strings.Contains(text, "must-redact") {
-		t.Fatalf("OTLP payload leaked sensitive attribute: %s", body)
-	}
-	if !strings.Contains(text, redactedValue) {
-		t.Fatalf("OTLP payload missing redaction marker: %s", body)
-	}
-	if !strings.Contains(text, "STATUS_CODE_ERROR") {
-		t.Fatalf("OTLP payload missing error status: %s", body)
+	if strings.Contains(text, "STATUS_CODE_ERROR") || strings.Contains(text, "SPAN_KIND_CLIENT") {
+		t.Fatalf("OTLP payload used enum names: %s", body)
 	}
 	if err := exporter.Shutdown(context.Background()); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
+}
+
+func otlpSpansFromPayload(t *testing.T, payload map[string]any) []map[string]any {
+	t.Helper()
+	rs, ok := payload["resourceSpans"].([]any)
+	if !ok || len(rs) != 1 {
+		t.Fatalf("resourceSpans = %#v", payload["resourceSpans"])
+	}
+	rs0 := rs[0].(map[string]any)
+	ss, ok := rs0["scopeSpans"].([]any)
+	if !ok || len(ss) != 1 {
+		t.Fatalf("scopeSpans = %#v", rs0["scopeSpans"])
+	}
+	ss0 := ss[0].(map[string]any)
+	rawSpans, ok := ss0["spans"].([]any)
+	if !ok {
+		t.Fatalf("spans = %#v", ss0["spans"])
+	}
+	out := make([]map[string]any, 0, len(rawSpans))
+	for _, raw := range rawSpans {
+		out = append(out, raw.(map[string]any))
+	}
+	return out
 }
 
 func TestOTLPHTTPExporterQueueDropAndShutdown(t *testing.T) {
@@ -506,5 +540,565 @@ func TestStartSpanPackageHelperAndSnapshot(t *testing.T) {
 	}
 	if DefaultTracer() == nil {
 		t.Fatal("DefaultTracer nil")
+	}
+}
+
+func TestSpanRedactionOmitsRawErrorsAndSensitiveValues(t *testing.T) {
+	mem := NewMemorySpanExporter()
+	tracer := NewTracer(mem)
+	bearerSecret := "qumulo-token-id:super-secret-part"
+	urlSecret := "https://admin:topsecret@10.20.30.40:8000/v1/version"
+	err := errors.New("mount failed at " + urlSecret + " Authorization: Bearer " + bearerSecret + " password=swordfish")
+	span := tracer.StartSpan(context.Background(), "upload",
+		WithAttribute("endpoint", "https://user:pass@10.1.2.3:8000/path"),
+		WithAttribute("note", "Bearer "+bearerSecret),
+	)
+	span.RecordError(err)
+	span.SetAttribute("detail", "backend 192.168.5.6 token=leaktoken")
+	span.SetStatus(StatusError, "failed at "+urlSecret+" Bearer "+bearerSecret)
+	span.End()
+
+	data := mem.Spans()[0]
+	encoded, _ := json.Marshal(data)
+	text := string(encoded)
+	for _, leaked := range []string{
+		"super-secret-part", "qumulo-token-id", "topsecret", "swordfish",
+		"10.20.30.40", "10.1.2.3", "192.168.5.6", "leaktoken", "user:pass",
+	} {
+		if strings.Contains(text, leaked) {
+			t.Errorf("exported span leaked %q: %s", leaked, text)
+		}
+	}
+	if len(data.Errors) != 1 {
+		t.Fatalf("errors = %+v", data.Errors)
+	}
+	if data.Errors[0].Message != "" {
+		t.Fatalf("raw error message exported: %q", data.Errors[0].Message)
+	}
+	if data.Errors[0].Type != "error" {
+		t.Fatalf("error type = %q, want allowlisted class error", data.Errors[0].Type)
+	}
+	if _, ok := data.Errors[0].Attributes["exception.message"]; ok {
+		t.Fatalf("error attributes include raw exception.message: %+v", data.Errors[0].Attributes)
+	}
+	if len(data.Events) != 1 {
+		t.Fatalf("events = %+v", data.Events)
+	}
+	if _, ok := data.Events[0].Attributes["exception.message"]; ok {
+		t.Fatalf("event attributes include raw exception.message: %+v", data.Events[0].Attributes)
+	}
+	if data.StatusDescription == "" || strings.Contains(data.StatusDescription, "topsecret") {
+		t.Fatalf("status description = %q", data.StatusDescription)
+	}
+}
+
+func TestInterceptorExportsAllowlistedErrorClassAndStatus(t *testing.T) {
+	mem := NewMemorySpanExporter()
+	tracer := NewTracer(mem)
+	interceptor := UnaryServerTracingInterceptor(tracer)
+	secret := "https://user:pass@10.10.10.10/base"
+	_, err := interceptor(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: "/svc/M"}, func(ctx context.Context, req any) (any, error) {
+		return nil, status.Error(codes.PermissionDenied, "denied accessing "+secret+" Bearer id:secret")
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("handler error code = %v", status.Code(err))
+	}
+	data := mem.Spans()[0]
+	if data.Attributes["rpc.grpc.status_code"] != "PermissionDenied" {
+		t.Fatalf("rpc status attr = %v", data.Attributes["rpc.grpc.status_code"])
+	}
+	if data.Status != StatusError || data.StatusDescription != "PermissionDenied" {
+		t.Fatalf("status = %q/%q", data.Status, data.StatusDescription)
+	}
+	if len(data.Errors) != 1 || data.Errors[0].Type != "PermissionDenied" || data.Errors[0].Message != "" {
+		t.Fatalf("errors = %+v", data.Errors)
+	}
+	encoded, _ := json.Marshal(data)
+	for _, leaked := range []string{"user:pass", "10.10.10.10", "id:secret", "denied accessing"} {
+		if strings.Contains(string(encoded), leaked) {
+			t.Errorf("interceptor span leaked %q: %s", leaked, encoded)
+		}
+	}
+}
+
+func TestOTLPHTTPExporterRejectsRedirectsAndQueryCredentials(t *testing.T) {
+	var hits, redirectHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/v1/traces" {
+			http.Redirect(w, r, "/redirect-target", http.StatusTemporaryRedirect)
+			return
+		}
+		redirectHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	certPEM := pemEncodeCert(srv.Certificate().Raw)
+	exporter, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:      srv.URL,
+		CABundlePEM:   certPEM,
+		BatchSize:     1,
+		Timeout:       3 * time.Second,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewOTLPHTTPExporter: %v", err)
+	}
+	span := SpanData{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b7", Name: "s"}
+	if err := exporter.ExportSpans(context.Background(), []SpanData{span}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exporter.Flush(context.Background()); err == nil {
+		t.Fatal("expected redirect to fail export")
+	}
+	if got := hits.Load(); got == 0 {
+		t.Fatal("initial export never reached server")
+	}
+	if got := redirectHits.Load(); got != 0 {
+		t.Fatalf("redirect target followed: hits=%d, want 0", got)
+	}
+	_ = exporter.Shutdown(context.Background())
+
+	// Injected clients are copied with redirects disabled too.
+	var injectedHits, badHostHits atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		injectedHits.Add(1)
+		if req.URL.Host != "collector.example.com" {
+			badHostHits.Add(1)
+		}
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Header:     http.Header{"Location": []string{"https://evil.example.com/v1/traces"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    req,
+		}, nil
+	})}
+	inj, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:   "https://collector.example.com",
+		HTTPClient: client,
+		BatchSize:  1,
+		Timeout:    2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("injected client exporter: %v", err)
+	}
+	if client.CheckRedirect != nil {
+		t.Fatal("caller's HTTP client was mutated")
+	}
+	if err := inj.ExportSpans(context.Background(), []SpanData{span}); err != nil {
+		t.Fatal(err)
+	}
+	if err := inj.Flush(context.Background()); err == nil {
+		t.Fatal("expected injected-client redirect to fail export")
+	}
+	if injectedHits.Load() == 0 {
+		t.Fatal("injected transport was never called")
+	}
+	if badHostHits.Load() != 0 {
+		t.Fatalf("injected client redirect followed: evil hits=%d", badHostHits.Load())
+	}
+	_ = inj.Shutdown(context.Background())
+
+	for _, endpoint := range []string{
+		"https://collector.example.com/v1/traces?token=abc",
+		"https://collector.example.com/v1/traces?api_key=abc",
+		"https://collector.example.com/v1/traces#frag",
+	} {
+		if exp, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{Endpoint: endpoint}); err == nil {
+			_ = exp.Shutdown(context.Background())
+			t.Errorf("endpoint with query/fragment accepted: %q", endpoint)
+		}
+	}
+	if exp, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:           "https://collector.example.com",
+		InsecureSkipVerify: true,
+	}); err == nil {
+		_ = exp.Shutdown(context.Background())
+		t.Fatal("production HTTPS with InsecureSkipVerify accepted")
+	}
+}
+
+func TestOTLPHTTPExporterPartialSuccessCountsRejectedSpans(t *testing.T) {
+	var batches atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		batches.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"partialSuccess":{"rejectedSpans":"2","errorMessage":"too old"}}`)),
+			Request:    req,
+		}, nil
+	})}
+	exporter, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:      "https://collector.example.com",
+		HTTPClient:    client,
+		BatchSize:     3,
+		QueueSize:     8,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spans := []SpanData{
+		{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b7", Name: "a"},
+		{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b8", Name: "b"},
+		{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b9", Name: "c"},
+	}
+	if err := exporter.ExportSpans(context.Background(), spans); err != nil {
+		t.Fatal(err)
+	}
+	if err := exporter.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if batches.Load() == 0 {
+		t.Fatal("no batch posted")
+	}
+	if got := exporter.ExportedSpans(); got != 1 {
+		t.Fatalf("ExportedSpans = %d, want 1 accepted", got)
+	}
+	if got := exporter.RejectedSpans(); got != 2 {
+		t.Fatalf("RejectedSpans = %d, want 2", got)
+	}
+	if got := exporter.FailedExports(); got != 0 {
+		t.Fatalf("FailedExports = %d, want 0", got)
+	}
+	if err := exporter.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOTLPHTTPExporterConcurrentFlushDoesNotBlockShutdown(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		once.Do(func() { close(started) })
+		<-release
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    req,
+		}, nil
+	})}
+	exporter, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:      "https://collector.example.com",
+		HTTPClient:    client,
+		BatchSize:     1,
+		QueueSize:     4,
+		FlushInterval: time.Hour,
+		Timeout:       5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	span := SpanData{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b7", Name: "s"}
+	if err := exporter.ExportSpans(context.Background(), []SpanData{span}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial export did not start")
+	}
+	flush1Done := make(chan error, 1)
+	flush2Done := make(chan error, 1)
+	go func() { flush1Done <- exporter.Flush(context.Background()) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(exporter.flush) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	go func() { flush2Done <- exporter.Flush(context.Background()) }()
+	time.Sleep(20 * time.Millisecond)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = exporter.Shutdown(shutdownCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		close(release)
+		t.Fatalf("Shutdown error = %v, want deadline exceeded while send blocked", err)
+	}
+	if elapsed > time.Second {
+		close(release)
+		t.Fatalf("Shutdown exceeded deadline by too much: %v", elapsed)
+	}
+	close(release)
+	select {
+	case <-flush1Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Flush did not complete")
+	}
+	select {
+	case <-flush2Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second Flush did not complete")
+	}
+}
+
+func TestOTLPHTTPExporterCanceledFlushDoesNotDropSpans(t *testing.T) {
+	var requests atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var received atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		n := requests.Add(1)
+		if n == 1 {
+			once.Do(func() { close(started) })
+			<-release
+		}
+		received.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    req,
+		}, nil
+	})}
+	exporter, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:      "https://collector.example.com",
+		HTTPClient:    client,
+		BatchSize:     1,
+		QueueSize:     8,
+		FlushInterval: time.Hour,
+		Timeout:       5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	span1 := SpanData{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b7", Name: "one"}
+	span2 := SpanData{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b8", Name: "two"}
+	if err := exporter.ExportSpans(context.Background(), []SpanData{span1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first export did not start")
+	}
+	if err := exporter.ExportSpans(context.Background(), []SpanData{span2}); err != nil {
+		t.Fatal(err)
+	}
+	flushCtx, cancel := context.WithCancel(context.Background())
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- exporter.Flush(flushCtx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(exporter.flush) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-flushDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Flush error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled Flush did not return")
+	}
+	close(release)
+	if err := exporter.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if got := exporter.ExportedSpans(); got != 2 {
+		t.Fatalf("ExportedSpans = %d, want 2 (canceled flush lost spans)", got)
+	}
+}
+
+func TestOTLPHTTPExporterShutdownReturnsFinalSendError(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("boom")),
+			Request:    req,
+		}, nil
+	})}
+	exporter, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:      "https://collector.example.com",
+		HTTPClient:    client,
+		BatchSize:     100,
+		QueueSize:     8,
+		FlushInterval: time.Hour,
+		Timeout:       2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	span := SpanData{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b7", Name: "s"}
+	if err := exporter.ExportSpans(context.Background(), []SpanData{span}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err = exporter.Shutdown(ctx)
+	if err == nil {
+		t.Fatal("Shutdown returned nil despite failed final export")
+	}
+	if !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("Shutdown error = %v, want HTTP 500 detail", err)
+	}
+}
+
+type countingExporter struct {
+	count atomic.Uint64
+}
+
+func (c *countingExporter) ExportSpans(context.Context, []SpanData) error {
+	c.count.Add(1)
+	return nil
+}
+func (c *countingExporter) Shutdown(context.Context) error { return nil }
+
+func TestTracerExporterPublicationRace(t *testing.T) {
+	exp1 := &countingExporter{}
+	exp2 := &countingExporter{}
+	tracer := NewTracer(exp1)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(offset int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				if (j+offset)%2 == 0 {
+					tracer.SetExporter(exp1)
+				} else {
+					tracer.SetExporter(exp2)
+				}
+			}
+		}(i)
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				span := tracer.StartSpan(context.Background(), "race", WithAttribute("k", "v"))
+				span.End()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 100; j++ {
+			_ = tracer.Shutdown(context.Background())
+		}
+	}()
+	wg.Wait()
+	if exp1.count.Load()+exp2.count.Load() == 0 {
+		t.Fatal("no spans exported during race test")
+	}
+}
+
+func TestOTLPHTTPExporterHeadersAreCopiedAndSynchronized(t *testing.T) {
+	headers := map[string]string{"Authorization": "Bearer original"}
+	var seenMu sync.Mutex
+	seen := map[string]int{}
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		seenMu.Lock()
+		seen[req.Header.Get("Authorization")]++
+		seenMu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    req,
+		}, nil
+	})}
+	exporter, err := NewOTLPHTTPExporter(OTLPHTTPExporterConfig{
+		Endpoint:      "https://collector.example.com",
+		HTTPClient:    client,
+		Headers:       headers,
+		BatchSize:     1,
+		QueueSize:     16,
+		FlushInterval: time.Hour,
+		Timeout:       2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mutating the caller's map after construction must not affect exports.
+	if err := exporter.ExportSpans(context.Background(), []SpanData{{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b7", Name: "s"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exporter.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	seenMu.Lock()
+	if seen["Bearer original"] == 0 {
+		seenMu.Unlock()
+		t.Fatalf("expected original header, saw %v", seen)
+	}
+	seenMu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			headers["Authorization"] = "Bearer mutated"
+			headers["X-Extra"] = "mutated"
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			exporter.SetHeaders(map[string]string{"Authorization": "Bearer refreshed", "X-Round": strings.Repeat("x", 1)})
+		}
+	}()
+	for i := 0; i < 30; i++ {
+		_ = exporter.ExportSpans(context.Background(), []SpanData{{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "00f067aa0ba902b7", Name: "s"}})
+		_ = exporter.Flush(context.Background())
+	}
+	wg.Wait()
+	if err := exporter.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTracerFromEnvOptIn(t *testing.T) {
+	t.Setenv(EnvOTLPTracesEndpoint, "")
+	t.Setenv(EnvOTLPEndpoint, "")
+	t.Setenv(EnvOTLPHeaders, "")
+	t.Setenv(EnvOTLPTimeout, "")
+	t.Setenv(EnvServiceName, "env-svc")
+	tracer, err := TracerFromEnv("fallback")
+	if err != nil {
+		t.Fatalf("TracerFromEnv disabled: %v", err)
+	}
+	if tracer.Exporter() != nil {
+		t.Fatal("exporter enabled without endpoint")
+	}
+	if tracer.ServiceName() != "env-svc" {
+		t.Fatalf("service name = %q", tracer.ServiceName())
+	}
+	t.Setenv(EnvOTLPEndpoint, "http://collector.example.com:4318")
+	if _, err := TracerFromEnv("fallback"); err == nil {
+		t.Fatal("non-loopback plaintext endpoint accepted from env")
+	}
+	t.Setenv(EnvOTLPEndpoint, "https://collector.example.com:4318")
+	t.Setenv(EnvOTLPHeaders, "Authorization=Bearer%20id%3Asecret,X-Test=1")
+	t.Setenv(EnvOTLPTimeout, "2500")
+	tracer, err = TracerFromEnv("fallback")
+	if err != nil {
+		t.Fatalf("TracerFromEnv enabled: %v", err)
+	}
+	exp, ok := tracer.Exporter().(*OTLPHTTPExporter)
+	if !ok {
+		t.Fatalf("exporter type = %T", tracer.Exporter())
+	}
+	headers := exp.Headers()
+	if headers["Authorization"] != "Bearer id:secret" || headers["X-Test"] != "1" {
+		t.Fatalf("headers = %v", headers)
+	}
+	if err := tracer.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvOTLPTimeout, "not-a-number")
+	if _, err := TracerFromEnv("fallback"); err == nil {
+		t.Fatal("invalid timeout accepted")
 	}
 }

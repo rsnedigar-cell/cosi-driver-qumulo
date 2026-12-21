@@ -4,10 +4,7 @@ kind: PrometheusRule
 metadata:
   name: {{ include "cosi-driver-qumulo.fullname" . }}
   labels:
-    {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
-    {{- with .Values.metrics.prometheusRule.additionalLabels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- include "cosi-driver-qumulo.renderLabels" (dict "root" . "custom" .Values.metrics.prometheusRule.additionalLabels "kind" "metrics.prometheusRule.additionalLabels") | nindent 4 }}
 spec:
   groups:
     - name: {{ include "cosi-driver-qumulo.fullname" . }}.rpc
@@ -15,122 +12,63 @@ spec:
         - alert: QumuloCOSIRPCErrorRateHigh
           expr: |
             (
-              sum by (method) (rate(qumulo_cosi_rpc_total{code!="OK"}[5m]))
+              sum by (release, method) (rate(qumulo_cosi_rpc_total{release="{{ .Release.Name }}", code!="OK"}[5m]))
               /
-              clamp_min(sum by (method) (rate(qumulo_cosi_rpc_total[5m])), 1e-9)
+              clamp_min(sum by (release, method) (rate(qumulo_cosi_rpc_total{release="{{ .Release.Name }}"}[5m])), 1e-9)
             ) > 0.05
           for: 5m
           labels:
             severity: warning
             component: cosi-driver
+            release: {{ .Release.Name | quote }}
           annotations:
-            summary: "COSI RPC error rate is above 5% for {{`{{ $labels.method }}`}}"
+            summary: "COSI RPC error rate is above 5% for {{`{{ $labels.method }}`}} on release {{`{{ $labels.release }}`}}"
             description: "The Qumulo COSI driver is returning non-OK gRPC responses at an elevated rate."
         - alert: QumuloCSIRPCErrorRateHigh
           expr: |
             (
-              sum by (method) (rate(qumulo_csi_operations_total{code!="OK"}[5m]))
+              sum by (release, method) (rate(qumulo_csi_operations_total{release="{{ .Release.Name }}", code!="OK"}[5m]))
               /
-              clamp_min(sum by (method) (rate(qumulo_csi_operations_total[5m])), 1e-9)
+              clamp_min(sum by (release, method) (rate(qumulo_csi_operations_total{release="{{ .Release.Name }}"}[5m])), 1e-9)
             ) > 0.05
           for: 5m
           labels:
             severity: warning
             component: csi-driver
+            release: {{ .Release.Name | quote }}
           annotations:
-            summary: "CSI RPC error rate is above 5% for {{`{{ $labels.method }}`}}"
+            summary: "CSI RPC error rate is above 5% for {{`{{ $labels.method }}`}} on release {{`{{ $labels.release }}`}}"
             description: "The Qumulo CSI controller is returning non-OK gRPC responses at an elevated rate."
-    - name: {{ include "cosi-driver-qumulo.fullname" . }}.operations
+    - name: {{ include "cosi-driver-qumulo.fullname" . }}.capacity
       rules:
-        - alert: QumuloCSIHungNFSLazyUnmounts
-          expr: |
-            max(
-              increase(qumulo_csi_nfs_lazy_unmount_total[10m])
-              or increase(qumulo_csi_nfs_lazy_unmounts_total[10m])
-              or increase(qumulo_csi_hung_unmounts_total[10m])
-            ) > 0
-          for: 5m
-          labels:
-            severity: warning
-            component: csi-node
-          annotations:
-            summary: "CSI node is reporting hung NFS lazy unmounts"
-            description: "A node could not complete NFS lazy unmount cleanup; investigate wedged mounts on the affected node."
         - alert: QumuloNamespaceQuotaWarning
           expr: |
-            max by (namespace) (
-              qumulo_namespace_quota_utilization_ratio
-              or qumulo_csi_namespace_quota_utilization_ratio
-              or qumulo_cosi_quota_utilization_ratio
+            max by (release, namespace) (
+              sum by (release, namespace, tier) (qumulo_namespace_used_bytes{release="{{ .Release.Name }}"})
+              /
+              sum by (release, namespace, tier) (qumulo_namespace_quota_bytes{release="{{ .Release.Name }}"} > 0)
             ) > {{ .Values.metrics.prometheusRule.quotaWarningRatio }}
           for: 10m
           labels:
             severity: warning
             component: quota
+            release: {{ .Release.Name | quote }}
           annotations:
-            summary: "Namespace quota utilization is above the warning threshold in {{`{{ $labels.namespace }}`}}"
-            description: "Namespace quota usage has crossed {{ .Values.metrics.prometheusRule.quotaWarningRatio }} of the configured limit."
+            summary: "Namespace quota utilization is above the warning threshold in {{`{{ $labels.namespace }}`}} on release {{`{{ $labels.release }}`}}"
+            description: "Namespace quota usage has crossed {{ .Values.metrics.prometheusRule.quotaWarningRatio }} of the configured positive quota limit."
         - alert: QumuloNamespaceQuotaCritical
           expr: |
-            max by (namespace) (
-              qumulo_namespace_quota_utilization_ratio
-              or qumulo_csi_namespace_quota_utilization_ratio
-              or qumulo_cosi_quota_utilization_ratio
+            max by (release, namespace) (
+              sum by (release, namespace, tier) (qumulo_namespace_used_bytes{release="{{ .Release.Name }}"})
+              /
+              sum by (release, namespace, tier) (qumulo_namespace_quota_bytes{release="{{ .Release.Name }}"} > 0)
             ) > {{ .Values.metrics.prometheusRule.quotaCriticalRatio }}
           for: 5m
           labels:
             severity: critical
             component: quota
+            release: {{ .Release.Name | quote }}
           annotations:
-            summary: "Namespace quota utilization is critical in {{`{{ $labels.namespace }}`}}"
-            description: "Namespace quota usage has crossed {{ .Values.metrics.prometheusRule.quotaCriticalRatio }} of the configured limit."
-        - alert: QumuloCircuitBreakerOpen
-          expr: |
-            max by (endpoint) (
-              qumulo_circuit_breaker_open
-              or qumulo_cosi_circuit_breaker_open
-              or qumulo_csi_circuit_breaker_open
-              or qumulo_circuit_breaker_state{state="open"}
-            ) > 0
-          for: 1m
-          labels:
-            severity: critical
-            component: qumulo-rest
-          annotations:
-            summary: "Qumulo REST circuit breaker is open for {{`{{ $labels.endpoint }}`}}"
-            description: "Requests to the Qumulo cluster are being rejected by an open circuit breaker."
-        - alert: QumuloGrantRotationExpiring
-          expr: |
-            (
-              min by (grant) (
-                qumulo_cosi_grant_rotation_expires_timestamp_seconds
-                or qumulo_grant_rotation_expires_timestamp_seconds
-              ) - time()
-            ) < 86400
-            or
-            max by (grant) (
-              qumulo_cosi_grant_rotation_expiring
-              or qumulo_grant_rotation_expiring
-            ) > 0
-          for: 10m
-          labels:
-            severity: warning
-            component: credentials
-          annotations:
-            summary: "COSI grant rotation is expiring for {{`{{ $labels.grant }}`}}"
-            description: "A COSI grant credential rotation window is about to expire or is already overdue."
-        - alert: QumuloPolicyAuditFailures
-          expr: |
-            sum(
-              increase(qumulo_policy_audit_failures_total[5m])
-              or increase(qumulo_cosi_audit_failures_total[5m])
-              or increase(qumulo_csi_audit_failures_total[5m])
-            ) > 0
-          for: 1m
-          labels:
-            severity: critical
-            component: audit
-          annotations:
-            summary: "Qumulo policy audit failures detected"
-            description: "One or more tamper-evident policy audit appends or verifications failed."
+            summary: "Namespace quota utilization is critical in {{`{{ $labels.namespace }}`}} on release {{`{{ $labels.release }}`}}"
+            description: "Namespace quota usage has crossed {{ .Values.metrics.prometheusRule.quotaCriticalRatio }} of the configured positive quota limit."
 {{- end }}

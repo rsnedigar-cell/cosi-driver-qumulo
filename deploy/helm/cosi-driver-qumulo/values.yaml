@@ -231,6 +231,9 @@ csi:
     # collide on a shared host; the livenessprobe endpoint and both node
     # probes follow this value. Keep deploy/csi/base/node.yaml 9809 in sync.
     livenessPort: 9809
+    # CSI node HTTP metrics listener port exported by the node metrics
+    # ServiceMonitor/Service when metrics.serviceMonitor.enabled is true.
+    metricsPort: 9092
     registrarImage: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0@sha256:f9de845b170155199f2a2a3f9531cf13d78e31235e9db6b6582a8b0db0a50dad
     livenessImage: registry.k8s.io/sig-storage/livenessprobe:v2.19.0@sha256:06da0d5b8908072f2e4522692aee8dc119fba7247a9658497e1153992cd777e9
     kubeletPath: /var/lib/kubelet

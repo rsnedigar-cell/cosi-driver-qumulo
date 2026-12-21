@@ -69,7 +69,7 @@ func goodProbe() *fakeProbe {
 	privs, _ := RequiredPrivileges(ProfileCOSI)
 	return &fakeProbe{
 		version:    "Qumulo Core 7.9.2.2",
-		ifMatch:    IfMatchResult{Status: IfMatchSupported, ProbePath: "/v1/s3/buckets/probe", ETagPresent: true, Conditional: true},
+		ifMatch:    IfMatchResult{Status: IfMatchSupported, ProbePath: "/v1/s3/buckets/probe/policy", ETagPresent: true, Conditional: true, WriteQualified: true, Evidence: "disposable-bucket stale PUT rejected with HTTP 412"},
 		privileges: privs,
 		tlsInfo: TLSInfo{
 			Endpoint:       "qumulo.example.com",
@@ -288,7 +288,8 @@ func TestDoctorIfMatchStatuses(t *testing.T) {
 		err    error
 		want   Status
 	}{
-		{"supported", IfMatchResult{Status: IfMatchSupported}, nil, StatusPass},
+		{"supported with write evidence", IfMatchResult{Status: IfMatchSupported, WriteQualified: true, Evidence: "disposable-bucket PUT rejected stale validator"}, nil, StatusPass},
+		{"supported without write evidence is downgraded", IfMatchResult{Status: IfMatchSupported, Conditional: true}, nil, StatusWarn},
 		{"unsupported", IfMatchResult{Status: IfMatchUnsupported}, nil, StatusFail},
 		{"inconclusive", IfMatchResult{Status: IfMatchInconclusive}, nil, StatusWarn},
 		{"probe error", IfMatchResult{Status: IfMatchSupported}, errors.New("timeout"), StatusWarn},
@@ -413,19 +414,20 @@ func TestGenerateSupportBundleDeterministicSanitizedTarGz(t *testing.T) {
 		"scheme":   "https",
 		"note":     "token=config-secret-token",
 	}
-	probe.diagnostics = map[string]string{"path": "192.168.99.10", "password": "diag-secret"}
+	probe.diagnostics = map[string]string{"version": "192.168.99.10", "password": "diag-secret"}
 	probe.logs = []string{
-		"started on 10.0.0.5 with Authorization: Bearer log-bearer-token",
+		"started on 10.0.0.5 with Authorization: Bearer log:bearer:token",
 		"password=log-password-value",
 		"AWS access key " + exampleAWSAccessKey,
 		"-----BEGIN PRIVATE KEY-----\nYWJjZGVmZ2hpamts\n-----END PRIVATE KEY-----",
 		"customer public IP 203.0.113.5",
 	}
 	opts := SupportBundleOptions{
-		Probe:     probe,
-		Options:   Options{Profile: ProfileCOSI},
-		RedactIPs: true,
-		Logs:      map[string]string{"driver": "token=override-secret"},
+		Probe:       probe,
+		Options:     Options{Profile: ProfileCOSI},
+		RedactIPs:   true,
+		IncludeLogs: true,
+		Logs:        map[string]string{"driver": "token=override-secret"},
 	}
 	archive1, err := GenerateSupportBundle(context.Background(), opts)
 	if err != nil {
@@ -464,6 +466,9 @@ func TestGenerateSupportBundleDeterministicSanitizedTarGz(t *testing.T) {
 		if hdr.Typeflag != tar.TypeReg {
 			t.Fatalf("unexpected tar entry type %v", hdr.Typeflag)
 		}
+		if hdr.Mode != 0o600 {
+			t.Fatalf("tar entry %s mode = %#o, want 0600", hdr.Name, hdr.Mode)
+		}
 		content, err := io.ReadAll(tr)
 		if err != nil {
 			t.Fatal(err)
@@ -498,12 +503,15 @@ func TestGenerateSupportBundleDeterministicSanitizedTarGz(t *testing.T) {
 	textOut := text.String()
 	for _, leaked := range []string{
 		"10.11.12.13", "192.168.99.10", "10.0.0.5", "config-secret-token",
-		"diag-secret", "log-bearer-token", "log-password-value",
+		"diag-secret", "log-bearer-token", "log:bearer:token", "log-password-value",
 		"AKIA" + "1234567890ABCDEF", "YWJjZGVmZ2hpamts", "override-secret",
 	} {
 		if strings.Contains(textOut, leaked) {
 			t.Errorf("support bundle leaked %q:\n%s", leaked, textOut)
 		}
+	}
+	if _, ok := files["logs.txt"]; !ok {
+		t.Error("logs.txt missing when IncludeLogs is explicitly enabled")
 	}
 	if strings.Contains(all, "log-password-value") {
 		t.Error("compressed bundle contains plaintext secret")
@@ -567,19 +575,14 @@ func TestHTTPProbeReadOnlyQualificationAndTLS(t *testing.T) {
 		case "/v1/version":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"revision_id":"Qumulo Core 7.9.2.2"}`)
-		case "/v1/s3/buckets/probe-bucket":
+		case "/v1/s3/buckets/probe-bucket/policy":
 			if r.Header.Get("If-Match") == "" {
-				w.Header().Set("ETag", `"bucket-etag-1"`)
-				_, _ = io.WriteString(w, `{"name":"probe-bucket"}`)
-				return
-			}
-			if r.Header.Get("If-Match") == `"bucket-etag-1"` {
-				w.Header().Set("ETag", `"bucket-etag-1"`)
-				_, _ = io.WriteString(w, `{"name":"probe-bucket"}`)
+				w.Header().Set("ETag", `"policy-etag-1"`)
+				_, _ = io.WriteString(w, `{"Id":"bucket-policy"}`)
 				return
 			}
 			w.WriteHeader(http.StatusPreconditionFailed)
-		case "/v1/auth/whoami":
+		case "/v1/session/who-am-i":
 			_ = json.NewEncoder(w).Encode(map[string]any{"privileges": privs})
 		case "/v1/audit/logs/":
 			_, _ = io.WriteString(w, "line one token=log-token 10.1.2.3\nline two\n")
@@ -609,8 +612,11 @@ func TestHTTPProbeReadOnlyQualificationAndTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckIfMatch: %v", err)
 	}
-	if ifMatch.Status != IfMatchSupported || !ifMatch.ETagPresent || !ifMatch.Conditional {
+	if ifMatch.Status != IfMatchInconclusive || !ifMatch.ETagPresent || !ifMatch.Conditional || ifMatch.WriteQualified {
 		t.Fatalf("if-match = %+v", ifMatch)
+	}
+	if ifMatch.ProbePath != "/v1/s3/buckets/probe-bucket/policy" {
+		t.Fatalf("if-match path = %q", ifMatch.ProbePath)
 	}
 	gotPrivs, err := probe.AssignedPrivileges(context.Background())
 	if err != nil {
@@ -635,8 +641,11 @@ func TestHTTPProbeReadOnlyQualificationAndTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunDoctor: %v", err)
 	}
-	if report.Status != StatusPass {
-		t.Fatalf("report failed: %+v", report)
+	if report.Status != StatusWarn {
+		t.Fatalf("read-only policy probe report = %+v", report)
+	}
+	if report.IfMatch == nil || report.IfMatch.Status != IfMatchInconclusive {
+		t.Fatalf("read-only if-match must be inconclusive: %+v", report.IfMatch)
 	}
 
 	mu.Lock()
@@ -648,21 +657,43 @@ func TestHTTPProbeReadOnlyQualificationAndTLS(t *testing.T) {
 	}
 }
 
-func TestHTTPProbeIfMatchUnsupportedInconclusiveAndURLValidation(t *testing.T) {
+func TestHTTPProbeIfMatchReadOnlyPolicyProbeIsAlwaysInconclusive(t *testing.T) {
+	var mu sync.Mutex
+	paths := map[string]int{}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/s3/buckets/ignore-if-match", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/s3/buckets/ignore-if-match/policy", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths[r.URL.Path]++
+		mu.Unlock()
 		w.Header().Set("ETag", `"v1"`)
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	})
-	mux.HandleFunc("/v1/s3/buckets/missing", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/s3/buckets/missing/policy", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths[r.URL.Path]++
+		mu.Unlock()
 		http.NotFound(w, r)
 	})
 	mux.HandleFunc("/v1/version", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths[r.URL.Path]++
+		mu.Unlock()
+		w.Header().Set("ETag", `"version-etag"`)
+		if r.Header.Get("If-Match") != "" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
 		_, _ = io.WriteString(w, `{"revision_id":"Qumulo Core 7.2.0"}`)
+	})
+	mux.HandleFunc("/v1/s3/buckets/ignore-if-match", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths[r.URL.Path]++
+		mu.Unlock()
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = io.WriteString(w, `{"ok":true}`)
 	})
 	srv := httptest.NewTLSServer(mux)
 	defer srv.Close()
-	// Use srv.Client() only with an HTTPS endpoint; TLSInfo uses the injected client.
 	probe, err := NewHTTPProbe(HTTPProbeConfig{
 		Endpoint:   srv.URL,
 		Token:      "t",
@@ -676,8 +707,11 @@ func TestHTTPProbeIfMatchUnsupportedInconclusiveAndURLValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Status != IfMatchUnsupported {
+	if res.Status != IfMatchInconclusive || res.WriteQualified {
 		t.Fatalf("ignored If-Match status = %q (%s)", res.Status, res.Reason)
+	}
+	if res.ProbePath != "/v1/s3/buckets/ignore-if-match/policy" {
+		t.Fatalf("probe path = %q, want policy resource", res.ProbePath)
 	}
 	probe2, _ := NewHTTPProbe(HTTPProbeConfig{Endpoint: srv.URL, Token: "t", HTTPClient: srv.Client(), Timeout: 5 * time.Second})
 	res, err = probe2.CheckIfMatch(context.Background(), "missing")
@@ -685,26 +719,18 @@ func TestHTTPProbeIfMatchUnsupportedInconclusiveAndURLValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if res.Status != IfMatchInconclusive {
-		t.Fatalf("no-ETag status = %q", res.Status)
+		t.Fatalf("missing policy status = %q", res.Status)
 	}
-
-	// Plain HTTP endpoint is allowed to construct so TLS check can fail, not
-	// crash; Doctor must reject its posture.
-	httpProbe, err := NewHTTPProbe(HTTPProbeConfig{Endpoint: "http://127.0.0.1:8000", Token: "t"})
-	if err != nil {
-		t.Fatalf("construct loopback http probe: %v", err)
+	mu.Lock()
+	if paths["/v1/version"] != 0 || paths["/v1/s3/buckets/ignore-if-match"] != 0 {
+		mu.Unlock()
+		t.Fatalf("read-only probe queried non-policy resources: %v", paths)
 	}
-	info, err := httpProbe.TLSInfo(context.Background())
-	if err != nil || info.Scheme != "http" {
-		t.Fatalf("http TLSInfo = %+v, %v", info, err)
-	}
-	report, _ := RunDoctor(context.Background(), httpProbe, Options{Profile: ProfileCOSI})
-	if report.TLS == nil || report.TLS.Status != StatusFail {
-		t.Fatalf("http TLS check = %+v", report.TLS)
-	}
+	mu.Unlock()
 
 	for _, bad := range []HTTPProbeConfig{
 		{},
+		{Endpoint: "http://127.0.0.1:8000", Token: "t"},
 		{Endpoint: "ftp://qumulo.example.com"},
 		{Endpoint: "https://user:pass@qumulo.example.com"},
 		{Endpoint: "https://qumulo.example.com/path"},
@@ -794,5 +820,429 @@ func TestCollectSupportBundleSanitizesReportAndErrors(t *testing.T) {
 	}
 	if _, err := CollectSupportBundle(context.Background(), 123); err == nil {
 		t.Fatal("unsupported bundle arg should error")
+	}
+}
+
+func TestHTTPProbeHTTPSOnlyNoRedirectsAndTLSMinimum(t *testing.T) {
+	// Plain HTTP endpoints are rejected at construction before any request.
+	for _, endpoint := range []string{"http://127.0.0.1:8000", "http://qumulo.example.com"} {
+		if p, err := NewHTTPProbe(HTTPProbeConfig{Endpoint: endpoint, Token: "t"}); err == nil {
+			_ = p
+			t.Errorf("plaintext endpoint accepted: %s", endpoint)
+		}
+	}
+	// Client cloning enforces TLS >= 1.2 and disables redirects without
+	// mutating the injected client or its transport.
+	base := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS10, InsecureSkipVerify: true}}}
+	cloned, err := cloneProbeHTTPClient(base, &tls.Config{MinVersion: tls.VersionTLS12}, time.Second, "qumulo.example.com")
+	if err != nil {
+		t.Fatalf("cloneProbeHTTPClient: %v", err)
+	}
+	if cloned.CheckRedirect == nil || base.CheckRedirect != nil {
+		t.Fatal("redirects were not disabled only on the cloned client")
+	}
+	clonedTLS := cloned.Transport.(*http.Transport).TLSClientConfig
+	if clonedTLS == nil || clonedTLS.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("cloned TLS minimum = %v", clonedTLS)
+	}
+	if base.Transport.(*http.Transport).TLSClientConfig.MinVersion != tls.VersionTLS10 {
+		t.Fatal("caller transport was mutated")
+	}
+
+	var mu sync.Mutex
+	targetHits := 0
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		targetHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	redirectServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirectServer.Close()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: redirectServer.Certificate().Raw})
+
+	tokenProbe, err := NewHTTPProbe(HTTPProbeConfig{
+		Endpoint:    redirectServer.URL,
+		Token:       "secret-token",
+		CABundlePEM: certPEM,
+		Timeout:     3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("token probe: %v", err)
+	}
+	if _, err := tokenProbe.Version(context.Background()); err == nil {
+		t.Fatal("redirect-following GET unexpectedly succeeded")
+	}
+
+	passwordProbe, err := NewHTTPProbe(HTTPProbeConfig{
+		Endpoint:    redirectServer.URL,
+		Username:    "user",
+		Password:    "password-body-secret",
+		CABundlePEM: certPEM,
+		Timeout:     3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("password probe: %v", err)
+	}
+	if _, err := passwordProbe.Version(context.Background()); err == nil {
+		t.Fatal("redirected login unexpectedly succeeded")
+	}
+
+	injectedClient := redirectServer.Client()
+	injectedProbe, err := NewHTTPProbe(HTTPProbeConfig{
+		Endpoint:   redirectServer.URL,
+		Token:      "secret-token",
+		HTTPClient: injectedClient,
+		Timeout:    3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("injected probe: %v", err)
+	}
+	if injectedClient.CheckRedirect != nil {
+		t.Fatal("injected client was mutated")
+	}
+	if _, err := injectedProbe.Version(context.Background()); err == nil {
+		t.Fatal("redirect-following injected client unexpectedly succeeded")
+	}
+	mu.Lock()
+	gotHits := targetHits
+	mu.Unlock()
+	if gotHits != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", gotHits)
+	}
+}
+
+func TestSupportBundleRedactsQumuloBearerKnownSecretsAndOmitsLogs(t *testing.T) {
+	bearer := "qumulo-credential-id:super-secret-credential-value"
+	plainBearer := RedactString("prefix Bearer "+bearer+" suffix", true)
+	for _, leaked := range []string{"qumulo-credential-id", "super-secret-credential-value"} {
+		if strings.Contains(plainBearer, leaked) {
+			t.Fatalf("bearer redaction leaked %q: %s", leaked, plainBearer)
+		}
+	}
+	if got := RedactStringWithSecrets("opaque-value-123 and opaque-value-123", false, "opaque-value-123"); strings.Contains(got, "opaque-value-123") {
+		t.Fatalf("known secret literal survived: %s", got)
+	}
+
+	probe := goodProbe()
+	probe.logs = []string{"Authorization: Bearer " + bearer, "opaque-log-secret-value"}
+	probe.config = map[string]string{
+		"endpoint":       "10.20.30.40",
+		"note":           "unknown-field-secret",
+		"token":          "structured-token-secret",
+		"scheme":         "https",
+		"unknown-secret": "dropped",
+	}
+	probe.diagnostics = map[string]string{
+		"version":  "10.20.30.40",
+		"path":     "unknown-path-secret",
+		"password": "structured-password-secret",
+	}
+	bundle, err := CollectSupportBundle(context.Background(), SupportBundleOptions{
+		Probe:     probe,
+		Options:   Options{Profile: ProfileCOSI},
+		RedactIPs: true,
+	})
+	if err != nil {
+		t.Fatalf("CollectSupportBundle: %v", err)
+	}
+	if len(bundle.Logs) != 0 {
+		t.Fatalf("free-form logs included by default: %v", bundle.Logs)
+	}
+	if _, ok := bundle.Config["note"]; ok {
+		t.Fatal("unknown config field was serialized")
+	}
+	if _, ok := bundle.Config["token"]; ok {
+		t.Fatal("token config field was serialized")
+	}
+	if _, ok := bundle.Diagnostics["password"]; ok {
+		t.Fatal("password diagnostic field was serialized")
+	}
+	if _, ok := bundle.Diagnostics["path"]; ok {
+		t.Fatal("unknown diagnostic field was serialized")
+	}
+	if bundle.Config["endpoint"] == "" || bundle.Diagnostics["version"] == "" {
+		t.Fatalf("allowlisted fields missing: config=%v diag=%v", bundle.Config, bundle.Diagnostics)
+	}
+	encoded, _ := json.Marshal(bundle)
+	for _, leaked := range []string{
+		"unknown-field-secret", "structured-token-secret", "unknown-path-secret",
+		"structured-password-secret", "10.20.30.40", "opaque-log-secret-value",
+		"super-secret-credential-value",
+	} {
+		if strings.Contains(string(encoded), leaked) {
+			t.Errorf("bundle leaked %q: %s", leaked, encoded)
+		}
+	}
+
+	bundleWithLogs, err := CollectSupportBundle(context.Background(), SupportBundleOptions{
+		Probe:       probe,
+		Options:     Options{Profile: ProfileCOSI},
+		RedactIPs:   true,
+		IncludeLogs: true,
+		Secrets:     []string{"opaque-log-secret-value"},
+	})
+	if err != nil {
+		t.Fatalf("CollectSupportBundle logs: %v", err)
+	}
+	if len(bundleWithLogs.Logs) == 0 {
+		t.Fatal("logs missing when explicitly requested")
+	}
+	logText := strings.Join(bundleWithLogs.Logs, "\n")
+	for _, leaked := range []string{"qumulo-credential-id", "super-secret-credential-value", "opaque-log-secret-value"} {
+		if strings.Contains(logText, leaked) {
+			t.Errorf("included logs leaked %q: %s", leaked, logText)
+		}
+	}
+}
+
+func TestHTTPProbeRedactionSecretsIncludesConfiguredAndIssued(t *testing.T) {
+	p := &HTTPProbe{
+		cfg:    HTTPProbeConfig{Token: "configured-token:part", Password: "configured-password"},
+		bearer: "issued-session-token:part",
+	}
+	got := p.RedactionSecrets()
+	for _, want := range []string{"configured-token:part", "configured-password", "issued-session-token:part"} {
+		found := false
+		for _, s := range got {
+			if s == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("RedactionSecrets missing %q: %v", want, got)
+		}
+	}
+}
+
+func TestHTTPProbePrivilegesUsesSessionWhoAmIOnly(t *testing.T) {
+	var mu sync.Mutex
+	paths := map[string]int{}
+	whoamiPrivs := []string{"PRIVILEGE_S3_BUCKETS_READ", "PRIVILEGE_QUOTA_READ"}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths[r.URL.Path]++
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/v1/session/who-am-i":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":       "driver",
+				"privileges": whoamiPrivs,
+			})
+		case "/v1/auth/whoami", "/v1/auth/roles/", "/v1/auth/privileges/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"privileges": []string{"PRIVILEGE_CLUSTER_ADMIN", "PRIVILEGE_FS_DELETE_TREE_WRITE"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	probe, err := NewHTTPProbe(HTTPProbeConfig{
+		Endpoint:   srv.URL,
+		Token:      "t",
+		HTTPClient: srv.Client(),
+		Timeout:    3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	privs, err := probe.AssignedPrivileges(context.Background())
+	if err != nil {
+		t.Fatalf("AssignedPrivileges: %v", err)
+	}
+	if !reflect.DeepEqual(privs, []string{"PRIVILEGE_QUOTA_READ", "PRIVILEGE_S3_BUCKETS_READ"}) {
+		t.Fatalf("effective privileges = %v, want only session who-am-i grants", privs)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if paths["/v1/session/who-am-i"] != 1 {
+		t.Fatalf("who-am-i not queried: %v", paths)
+	}
+	for _, catalog := range []string{"/v1/auth/whoami", "/v1/auth/roles/", "/v1/auth/privileges/"} {
+		if paths[catalog] != 0 {
+			t.Errorf("cluster catalog endpoint %s was queried: %v", catalog, paths)
+		}
+	}
+}
+
+func TestHTTPProbePrivilegesFailsClosedWithoutTypedArray(t *testing.T) {
+	responses := []string{
+		`{"name":"driver","roles":["PRIVILEGE_CLUSTER_ADMIN"]}`,
+		`{"privileges":{"wildcard":true}}`,
+		`{"privileges":null}`,
+		`not-json`,
+	}
+	for _, body := range responses {
+		body := body
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, body)
+			}))
+			defer srv.Close()
+			probe, err := NewHTTPProbe(HTTPProbeConfig{Endpoint: srv.URL, Token: "t", HTTPClient: srv.Client(), Timeout: 3 * time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if privs, err := probe.AssignedPrivileges(context.Background()); err == nil {
+				t.Fatalf("AssignedPrivileges accepted response %q: %v", body, privs)
+			}
+		})
+	}
+}
+
+func TestStrictPrivilegeAuditRejectsEveryExcessGrant(t *testing.T) {
+	cosi := mustPrivileges(t, ProfileCOSI)
+	granted := append(append([]string{}, cosi...), "PRIVILEGE_FS_DELETE_TREE_WRITE", "PRIVILEGE_SMB_SHARE_WRITE")
+	audit := AuditPrivileges(granted, ProfileCOSI, false)
+	if audit.Status != StatusWarn {
+		t.Fatalf("non-strict excess status = %q: %+v", audit.Status, audit)
+	}
+	wantExcess := []string{"PRIVILEGE_FS_DELETE_TREE_WRITE", "PRIVILEGE_SMB_SHARE_WRITE"}
+	if !reflect.DeepEqual(audit.OverlyBroad, wantExcess) {
+		t.Fatalf("OverlyBroad = %v, want %v", audit.OverlyBroad, wantExcess)
+	}
+	strict := AuditPrivileges(granted, ProfileCOSI, true)
+	if strict.Status != StatusFail {
+		t.Fatalf("strict excess status = %q: %+v", strict.Status, strict)
+	}
+	probe := goodProbe()
+	probe.privileges = granted
+	report, err := RunDoctor(context.Background(), probe, Options{Profile: ProfileCOSI, Strict: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != StatusFail || report.Privileges == nil || report.Privileges.Status != StatusFail {
+		t.Fatalf("strict doctor report = %+v", report)
+	}
+
+	// Snapshot grants are allowed only when explicitly enabled.
+	csi := mustPrivileges(t, ProfileCSI)
+	csiSnap := append(append([]string{}, csi...), "PRIVILEGE_SNAPSHOT_READ", "PRIVILEGE_SNAPSHOT_WRITE")
+	allowed := AuditPrivileges(csiSnap, ProfileCSI, true, "PRIVILEGE_SNAPSHOT_READ", "PRIVILEGE_SNAPSHOT_WRITE")
+	if allowed.Status != StatusPass || len(allowed.OverlyBroad) != 0 {
+		t.Fatalf("enabled snapshot grants rejected: %+v", allowed)
+	}
+	denied := AuditPrivileges(csiSnap, ProfileCSI, true)
+	if denied.Status != StatusFail || len(denied.OverlyBroad) != 2 {
+		t.Fatalf("disabled snapshot grants not treated as excess: %+v", denied)
+	}
+}
+
+func TestDoctorConcurrentRunRace(t *testing.T) {
+	doc := New(goodProbe(), Options{Profile: ProfileCOSI})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			report, err := doc.Run(context.Background())
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if report.Status != StatusPass {
+				errCh <- errors.New("unexpected report status " + string(report.Status))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestDoctorVersionErrorFeatureOrderDeterministic(t *testing.T) {
+	probe := goodProbe()
+	probe.versionErr = errors.New("unreachable")
+	for i := 0; i < 20; i++ {
+		report, err := RunDoctor(context.Background(), probe, Options{Profile: ProfileCOSI})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Version == nil {
+			t.Fatal("missing version report")
+		}
+		if len(report.Version.FeatureList) != len(doctorFeatureOrder) {
+			t.Fatalf("FeatureList len = %d, want %d", len(report.Version.FeatureList), len(doctorFeatureOrder))
+		}
+		for j, name := range doctorFeatureOrder {
+			if report.Version.FeatureList[j].Name != name {
+				t.Fatalf("FeatureList[%d] = %q, want %q (list=%v)", j, report.Version.FeatureList[j].Name, name, report.Version.FeatureList)
+			}
+		}
+	}
+}
+
+func TestHTTPProbeGetOnlyForbidsPasswordSessionLogin(t *testing.T) {
+	if p, err := NewHTTPProbe(HTTPProbeConfig{Endpoint: "https://qumulo.example.com", GetOnly: true}); err == nil {
+		_ = p
+		t.Fatal("GET-only probe without pre-issued token accepted")
+	}
+	if p, err := NewHTTPProbe(HTTPProbeConfig{
+		Endpoint: "https://qumulo.example.com",
+		Token:    "preissued",
+		Username: "user",
+		Password: "pass",
+		GetOnly:  true,
+	}); err == nil {
+		_ = p
+		t.Fatal("GET-only probe with password credentials accepted")
+	}
+
+	var mu sync.Mutex
+	logins := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/session/login" {
+			mu.Lock()
+			logins++
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"bearer_token":"session-token"}`)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer preissued" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"revision_id":"Qumulo Core 7.9.2.2"}`)
+	}))
+	defer srv.Close()
+	probe, err := NewHTTPProbe(HTTPProbeConfig{
+		Endpoint:   srv.URL,
+		Token:      "preissued",
+		GetOnly:    true,
+		HTTPClient: srv.Client(),
+		Timeout:    3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probe.Version(context.Background()); err != nil {
+		t.Fatalf("GET-only Version: %v", err)
+	}
+	// A token that receives 401 must not fall back to a session login.
+	badProbe, err := NewHTTPProbe(HTTPProbeConfig{
+		Endpoint:   srv.URL,
+		Token:      "wrong-token",
+		GetOnly:    true,
+		HTTPClient: srv.Client(),
+		Timeout:    3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badProbe.Version(context.Background()); err == nil {
+		t.Fatal("401 token unexpectedly succeeded")
+	}
+	mu.Lock()
+	gotLogins := logins
+	mu.Unlock()
+	if gotLogins != 0 {
+		t.Fatalf("GET-only probe created %d sessions, want 0", gotLogins)
 	}
 }
