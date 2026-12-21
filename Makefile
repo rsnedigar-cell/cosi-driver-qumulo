@@ -3,15 +3,18 @@ TAG ?= 0.2.0
 VERSION ?= $(TAG)
 GO ?= go
 BIN_DIR ?= bin
+CHART_DIR ?= deploy/helm/cosi-driver-qumulo
+CHART_DIST ?= dist
+OCI_REGISTRY ?=
 
-.PHONY: all build build-cosi build-csi test race vet lint image integration kind-e2e kind-e2e-cluster tidy
+.PHONY: all build build-cosi build-csi build-doctor test race vet lint image integration kind-e2e kind-e2e-cluster tidy vulncheck helm-package-oci cve-scan release-verify
 
 all: vet test build
 
 tidy:
 	$(GO) mod tidy
 
-build: build-cosi build-csi
+build: build-cosi build-csi build-doctor
 
 $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
@@ -21,6 +24,9 @@ build-cosi: | $(BIN_DIR)
 
 build-csi: | $(BIN_DIR)
 	$(GO) build -trimpath -ldflags="-X main.version=$(VERSION)" -o $(BIN_DIR)/qumulo-csi-driver ./cmd/qumulo-csi-driver
+
+build-doctor: | $(BIN_DIR)
+	$(GO) build -trimpath -ldflags="-X main.version=$(VERSION)" -o $(BIN_DIR)/qumulo-doctor ./cmd/qumulo-doctor
 
 vet:
 	$(GO) vet ./...
@@ -34,9 +40,48 @@ race:
 lint:
 	golangci-lint run ./...
 
+vulncheck:
+	govulncheck ./...
+
 image:
 	docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=$(VERSION) -t $(IMAGE):$(TAG) .
 	docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=$(VERSION) -t $(IMAGE):$(TAG)-csi .
+
+# Package the Helm chart for an immutable semver release. Mutable labels
+# (latest/dev/main or an empty value) are rejected before linting/packaging.
+# Set OCI_REGISTRY (for example ghcr.io/<owner>) to push to
+# oci://$(OCI_REGISTRY)/charts; omit it to package locally only.
+helm-package-oci:
+	@set -eu; \
+	version="$(VERSION)"; \
+	case "$$version" in \
+	  ""|latest|dev|main|master|edge|nightly|stable|canary) \
+	    echo "helm-package-oci: VERSION must be an immutable semver (got '$$version')" >&2; \
+	    exit 1;; \
+	esac; \
+	if ! printf '%s\n' "$$version" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$$'; then \
+	  echo "helm-package-oci: VERSION '$$version' is not an immutable semver" >&2; \
+	  exit 1; \
+	fi; \
+	version="$${version#v}"; \
+	helm lint --strict $(CHART_DIR) --set qumulo.endpoint=qumulo.example.com; \
+	mkdir -p $(CHART_DIST); \
+	helm package $(CHART_DIR) \
+	  --version "$$version" \
+	  --app-version "$$version" \
+	  --destination $(CHART_DIST); \
+	if [ -n "$(OCI_REGISTRY)" ]; then \
+	  helm push "$(CHART_DIST)/cosi-driver-qumulo-$$version.tgz" \
+	    "oci://$(OCI_REGISTRY)/charts"; \
+	fi
+
+# Fail the build on fixable or unfixed HIGH/CRITICAL image vulnerabilities.
+cve-scan:
+	trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed=false $(IMAGE):$(TAG)
+	trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed=false $(IMAGE):$(TAG)-csi
+
+release-verify:
+	./hack/verify-release-hygiene.sh
 
 integration:
 	$(GO) test -tags=integration ./test/integration

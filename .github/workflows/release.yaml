@@ -1,0 +1,289 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Immutable semver release tag (vMAJOR.MINOR.PATCH)"
+        required: true
+        type: string
+
+# Least privilege: read source, publish GHCR images/charts, and mint the
+# GitHub OIDC token used for keyless cosign signing.
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
+  GOVULNCHECK_VERSION: v1.11.0
+  KUBECONFORM_VERSION: v0.8.0
+  TRIVY_VERSION: v0.58.1
+
+jobs:
+  validate-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27.5"
+          check-latest: false
+          cache: true
+      - name: Enforce immutable semver release tag
+        id: version
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            raw="${REQUESTED_VERSION}"
+          else
+            raw="${GITHUB_REF_NAME}"
+          fi
+          raw="${raw//[[:space:]]/}"
+          case "${raw}" in
+            ""|latest|main|master|dev|edge|nightly|stable|canary)
+              echo "::error::release requires an immutable semver tag, got '${raw}'" >&2
+              exit 1
+              ;;
+          esac
+          # Strict immutable semver tag:
+          # ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$
+          if [[ ! "${raw}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release tag '${raw}' must match ^v[0-9]+.[0-9]+.[0-9]+(-[0-9A-Za-z.-]+)?$" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            echo "::error::release push events must be semver tags, not branches" >&2
+            exit 1
+          fi
+          tag="${raw}"
+          version="${tag#v}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "Validated immutable release tag ${tag} (image/chart version ${version})"
+      - name: Verify release hygiene
+        run: ./hack/verify-release-hygiene.sh
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION} ./...
+
+  build-and-scan:
+    needs: validate-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: cosi
+            tag_suffix: ""
+          - target: csi
+            tag_suffix: "-csi"
+          - target: doctor
+            tag_suffix: "-doctor"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Resolve immutable image reference
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          version="${{ needs.validate-tag.outputs.version }}"
+          ref="${IMAGE}:${version}${{ matrix.tag_suffix }}"
+          echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
+          echo "archive=dist/${{ matrix.target }}-oci.tar" >> "${GITHUB_OUTPUT}"
+      - name: Build ${{ matrix.target }} multi-arch image (not pushed)
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=oci,dest=dist/${{ matrix.target }}-oci.tar
+          tags: ${{ steps.image.outputs.ref }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.validate-tag.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            VERSION=${{ needs.validate-tag.outputs.version }}
+            VCS_REF=${{ github.sha }}
+          pull: true
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+      - name: Trivy image CVE gate — ${{ matrix.target }} (before push)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trivy image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed=false \
+            --input "dist/${{ matrix.target }}-oci.tar"
+      - name: Generate SPDX SBOM — ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          trivy image --format spdx-json \
+            --input "dist/${{ matrix.target }}-oci.tar" \
+            --output "dist/${{ matrix.target }}.spdx.json"
+      - name: Upload SPDX SBOM — ${{ matrix.target }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ matrix.target }}
+          path: dist/${{ matrix.target }}.spdx.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Login to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push immutable semver image to GHCR — ${{ matrix.target }}
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.image.outputs.ref }}
+          labels: |
+            ${{ steps.build.outputs.labels }}
+            org.opencontainers.image.version=${{ needs.validate-tag.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            VERSION=${{ needs.validate-tag.outputs.version }}
+            VCS_REF=${{ github.sha }}
+          pull: true
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+      - name: Sign ${{ matrix.target }} image by digest (keyless OIDC)
+        shell: bash
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          set -euo pipefail
+          digest="${{ steps.push.outputs.digest }}"
+          if [[ -z "${digest}" ]]; then
+            echo "::error::buildx did not report an image digest to sign" >&2
+            exit 1
+          fi
+          cosign sign --yes "${IMAGE}@${digest}"
+
+  helm-oci:
+    needs: validate-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      CHART_DIR: deploy/helm/cosi-driver-qumulo
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27.5"
+          check-latest: false
+          cache: true
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: "v3.18.6"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Lint Helm chart
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm lint --strict "${CHART_DIR}" \
+            --set qumulo.endpoint=qumulo.example.com
+          helm lint --strict "${CHART_DIR}" \
+            --set csi.enabled=true \
+            --set csi.snapshots.enabled=true \
+            --set qumulo.endpoint=qumulo.example.com \
+            --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
+            --set csi.storageClasses.smb.credentialsSecret=qumulo-smb-credentials
+      - name: Render and kubeconform-validate Helm chart
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          helm template release "${CHART_DIR}" \
+            --namespace qumulo-cosi \
+            --set csi.enabled=true \
+            --set csi.snapshots.enabled=true \
+            --set qumulo.endpoint=qumulo.example.com \
+            --set-string 'csi.allowedNetworks[0]=10.0.0.0/8' \
+            --set csi.storageClasses.smb.credentialsSecret=qumulo-smb-credentials \
+            > dist/helm-rendered.yaml
+          go run github.com/yannh/kubeconform/cmd/kubeconform@${KUBECONFORM_VERSION} \
+            -strict -summary -kubernetes-version 1.25.0 dist/helm-rendered.yaml
+          go run github.com/yannh/kubeconform/cmd/kubeconform@${KUBECONFORM_VERSION} \
+            -strict -summary -kubernetes-version 1.38.0 dist/helm-rendered.yaml
+      - name: Package Helm chart with immutable release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.validate-tag.outputs.version }}"
+          helm package "${CHART_DIR}" \
+            --version "${version}" \
+            --app-version "${version}" \
+            --destination dist
+      - name: Login to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push OCI Helm chart and sign digest
+        shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          set -euo pipefail
+          version="${{ needs.validate-tag.outputs.version }}"
+          owner="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          package="dist/cosi-driver-qumulo-${version}.tgz"
+          output="$(helm push "${package}" "oci://ghcr.io/${owner}/charts")"
+          printf '%s\n' "${output}"
+          digest="$(printf '%s\n' "${output}" | awk '/^Digest: / {print $2; exit}')"
+          if [[ -z "${digest}" ]]; then
+            echo "::error::helm push did not report a chart digest" >&2
+            exit 1
+          fi
+          cosign sign --yes "ghcr.io/${owner}/charts/cosi-driver-qumulo@${digest}"

@@ -1,0 +1,42 @@
+# Default owner for everything not matched below.
+* @rsnedigar-cell
+
+# Core Qumulo REST API client, auth/TLS, pagination, and version compatibility.
+/internal/qumulo/ @rsnedigar-cell
+
+# COSI driver (s3.qumulo.com): buckets, grants, rotation, and lifecycle state.
+/internal/driver/ @rsnedigar-cell
+/internal/naming/ @rsnedigar-cell
+/internal/journal/ @rsnedigar-cell
+/internal/config/ @rsnedigar-cell
+/cmd/qumulo-cosi-driver/ @rsnedigar-cell
+
+# CSI driver (file.qumulo.com): controller, node, mounts, snapshots, identity.
+/internal/csidriver/ @rsnedigar-cell
+/cmd/qumulo-csi-driver/ @rsnedigar-cell
+
+# Dual-protocol dataset binding across S3 COSI and NFS/SMB CSI.
+/internal/dataset/ @rsnedigar-cell
+
+# Policy-as-code, tenant guardrails, compliance profiles, Object Lock, audit.
+/internal/policy/ @rsnedigar-cell
+
+# Observability (tracing/metrics) and the qumulo-doctor CLI.
+/internal/observability/ @rsnedigar-cell
+/internal/doctor/ @rsnedigar-cell
+/cmd/qumulo-doctor/ @rsnedigar-cell
+
+# Deployment, Helm, Kustomize, and OpenShift-facing manifests.
+/deploy/ @rsnedigar-cell
+/Dockerfile @rsnedigar-cell
+/Makefile @rsnedigar-cell
+
+# CI, release workflows, verification scripts, and tests.
+/.github/ @rsnedigar-cell
+/hack/ @rsnedigar-cell
+/test/ @rsnedigar-cell
+
+# Documentation and release hygiene records.
+/docs/ @rsnedigar-cell
+/README.md @rsnedigar-cell
+/CHANGELOG.md @rsnedigar-cell
