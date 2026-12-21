@@ -859,6 +859,7 @@ var (
 		"readOnlyRootFilesystem": true, "runAsUser": true, "seLinuxContext": true,
 		"fsGroup": true, "supplementalGroups": true, "volumes": true,
 		"priority": true, "users": true, "groups": true,
+		"seccompProfiles": true, "defaultAllowPrivilegeEscalation": true,
 	}
 	allowedSCCRangeKeys = map[string]bool{"type": true, "uid": true, "gid": true}
 	allowedSELinuxKeys  = map[string]bool{"type": true, "seLinuxOptions": true}
@@ -888,58 +889,17 @@ func TestOpenShiftDeployYAMLDocumentsParseAndMatchContract(t *testing.T) {
 	t.Parallel()
 	root := filepath.Join("..", "..", "deploy", "openshift")
 
-	t.Run("CRD", func(t *testing.T) {
+	t.Run("OLM bundle and CRD removed", func(t *testing.T) {
 		t.Parallel()
-		doc := readYAMLMap(t, filepath.Join(root, "crd-qumulodriver.yaml"))
-		if got := yamlString(t, doc, "apiVersion"); got != "apiextensions.k8s.io/v1" {
-			t.Fatalf("apiVersion = %q", got)
+		// Tier-3 P1-1: v1.0 ships no OLM operator and no QumuloDriver CRD.
+		for _, rel := range []string{"crd-qumulodriver.yaml", "bundle"} {
+			if _, err := os.Stat(filepath.Join(root, rel)); !os.IsNotExist(err) {
+				t.Fatalf("deploy/openshift/%s must not ship in v1.0 (err=%v)", rel, err)
+			}
 		}
-		if got := yamlString(t, doc, "kind"); got != "CustomResourceDefinition" {
-			t.Fatalf("kind = %q", got)
-		}
-		meta := yamlMap(t, doc, "metadata")
-		if got := yamlString(t, meta, "name"); got != "qumulodrivers.storage.qumulo.com" {
-			t.Fatalf("metadata.name = %q", got)
-		}
-		spec := yamlMap(t, doc, "spec")
-		if got := yamlString(t, spec, "group"); got != "storage.qumulo.com" {
-			t.Fatalf("spec.group = %q", got)
-		}
-		if got := yamlString(t, spec, "scope"); got != "Namespaced" {
-			t.Fatalf("spec.scope = %q", got)
-		}
-		versions := yamlSlice(t, spec, "versions")
-		if len(versions) != 1 {
-			t.Fatalf("versions len = %d, want 1", len(versions))
-		}
-		version, ok := versions[0].(map[string]any)
-		if !ok {
-			t.Fatalf("version entry is %T", versions[0])
-		}
-		if got := yamlString(t, version, "name"); got != "v1alpha1" {
-			t.Fatalf("version.name = %q", got)
-		}
-		schema := yamlMap(t, version, "schema")
-		openAPI := yamlMap(t, schema, "openAPIV3Schema")
-		rootProps := yamlMap(t, openAPI, "properties")
-		specProps := yamlMap(t, yamlMap(t, rootProps, "spec"), "properties")
-		for _, field := range []string{"endpoint", "tls", "cosi", "csi", "openshift", "selinuxContext"} {
-			yamlMap(t, specProps, field)
-		}
-		openshiftProps := yamlMap(t, yamlMap(t, specProps, "openshift"), "properties")
-		sccMode := yamlMap(t, openshiftProps, "sccMode")
-		if sccMode["type"] != "string" {
-			t.Fatalf("openshift.sccMode schema = %#v", sccMode)
-		}
-		if yamlString(t, yamlMap(t, openshiftProps, "selinuxContext"), "type") != "string" {
-			t.Fatalf("openshift.selinuxContext must be a string")
-		}
-		// Every top-level deploy/openshift YAML document has a supported apiVersion/kind.
-		for _, file := range []string{"crd-qumulodriver.yaml", "scc-csi-node.yaml"} {
-			for _, d := range readYAMLDocuments(t, filepath.Join(root, file)) {
-				if yamlString(t, d, "apiVersion") == "" || yamlString(t, d, "kind") == "" {
-					t.Fatalf("%s missing apiVersion/kind", file)
-				}
+		for _, d := range readYAMLDocuments(t, filepath.Join(root, "scc-csi-node.yaml")) {
+			if yamlString(t, d, "apiVersion") == "" || yamlString(t, d, "kind") == "" {
+				t.Fatalf("scc-csi-node.yaml missing apiVersion/kind")
 			}
 		}
 	})
@@ -1001,172 +961,21 @@ func TestOpenShiftDeployYAMLDocumentsParseAndMatchContract(t *testing.T) {
 			t.Fatalf("volumes = %#v, missing hostPath", volumes)
 		}
 	})
-
-	t.Run("OLM annotations", func(t *testing.T) {
-		t.Parallel()
-		doc := readYAMLMap(t, filepath.Join(root, "bundle", "metadata", "annotations.yaml"))
-		ann := yamlMap(t, doc, "annotations")
-		want := map[string]string{
-			"operators.operatorframework.io.bundle.mediatype.v1":       "registry+v1",
-			"operators.operatorframework.io.bundle.manifests.v1":       "manifests/",
-			"operators.operatorframework.io.bundle.metadata.v1":        "metadata/",
-			"operators.operatorframework.io.bundle.package.v1":         "qumulo-cosi-csi-operator",
-			"operators.operatorframework.io.bundle.channels.v1":        "stable",
-			"operators.operatorframework.io.bundle.channel.default.v1": "stable",
-			"com.redhat.openshift.versions":                            "v4.22-v5.0",
-		}
-		for k, v := range want {
-			if got := yamlString(t, ann, k); got != v {
-				t.Errorf("annotation %s = %q, want %q", k, got, v)
-			}
-		}
-	})
-
-	t.Run("CSV", func(t *testing.T) {
-		t.Parallel()
-		doc := readYAMLMap(t, filepath.Join(root, "bundle", "manifests", "qumulo-cosi-csi-operator.clusterserviceversion.yaml"))
-		if got := yamlString(t, doc, "apiVersion"); got != "operators.coreos.com/v1alpha1" {
-			t.Fatalf("apiVersion = %q", got)
-		}
-		if got := yamlString(t, doc, "kind"); got != "ClusterServiceVersion" {
-			t.Fatalf("kind = %q", got)
-		}
-		meta := yamlMap(t, doc, "metadata")
-		if got := yamlString(t, meta, "name"); got != "qumulo-cosi-csi-operator.v1.0.0" {
-			t.Fatalf("metadata.name = %q", got)
-		}
-		ann := yamlMap(t, meta, "annotations")
-		if got := yamlString(t, ann, "com.redhat.openshift.versions"); got != "v4.22-v5.0" {
-			t.Fatalf("com.redhat.openshift.versions = %q", got)
-		}
-		spec := yamlMap(t, doc, "spec")
-		if got := yamlString(t, spec, "version"); got != "1.0.0" {
-			t.Fatalf("spec.version = %q", got)
-		}
-		install := yamlMap(t, spec, "install")
-		if got := yamlString(t, install, "strategy"); got != "deployment" {
-			t.Fatalf("install.strategy = %q", got)
-		}
-		crds := yamlMap(t, spec, "customresourcedefinitions")
-		owned := yamlSlice(t, crds, "owned")
-		if len(owned) != 1 {
-			t.Fatalf("owned CRDs len = %d, want 1", len(owned))
-		}
-		ownedCRD, ok := owned[0].(map[string]any)
-		if !ok {
-			t.Fatalf("owned entry is %T", owned[0])
-		}
-		if got := yamlString(t, ownedCRD, "name"); got != "qumulodrivers.storage.qumulo.com" {
-			t.Fatalf("owned CRD name = %q", got)
-		}
-		if got := yamlString(t, ownedCRD, "kind"); got != "QumuloDriver" {
-			t.Fatalf("owned CRD kind = %q", got)
-		}
-		if got := yamlString(t, ownedCRD, "version"); got != "v1alpha1" {
-			t.Fatalf("owned CRD version = %q", got)
-		}
-		installSpec := yamlMap(t, install, "spec")
-		if len(yamlSlice(t, installSpec, "deployments")) == 0 {
-			t.Fatalf("CSV deployments must not be empty")
-		}
-	})
 }
 
-// F1 P0: the OLM service account must not be able to mutate cluster SCCs or
-// write/watch Secrets.
-func TestCSVLeastPrivilegePermissionsAndDigestImage(t *testing.T) {
+// Tier-3 P1-1: the OLM bundle installed an operator that does not exist, so
+// v1.0 removes it. Guard against it being reintroduced.
+func TestOLMBundleAndCRDRemovedFromV1(t *testing.T) {
 	t.Parallel()
 	root := filepath.Join("..", "..", "deploy", "openshift")
-	doc := readYAMLMap(t, filepath.Join(root, "bundle", "manifests", "qumulo-cosi-csi-operator.clusterserviceversion.yaml"))
-	spec := yamlMap(t, doc, "spec")
-	install := yamlMap(t, spec, "install")
-	installSpec := yamlMap(t, install, "spec")
-
-	clusterPerms := yamlSlice(t, installSpec, "clusterPermissions")
-	sccRules := 0
-	for _, raw := range clusterPerms {
-		perm, ok := raw.(map[string]any)
-		if !ok {
-			t.Fatalf("clusterPermission entry is %T", raw)
+	for _, rel := range []string{
+		"crd-qumulodriver.yaml",
+		filepath.Join("bundle", "manifests", "qumulo-cosi-csi-operator.clusterserviceversion.yaml"),
+		filepath.Join("bundle", "metadata", "annotations.yaml"),
+	} {
+		if _, err := os.Stat(filepath.Join(root, rel)); !os.IsNotExist(err) {
+			t.Fatalf("deploy/openshift/%s must not ship in v1.0 (err=%v)", rel, err)
 		}
-		for _, ruleRaw := range yamlSlice(t, perm, "rules") {
-			rule, ok := ruleRaw.(map[string]any)
-			if !ok {
-				t.Fatalf("rule entry is %T", ruleRaw)
-			}
-			groups := yamlStringSlice(t, rule, "apiGroups")
-			resources := yamlStringSlice(t, rule, "resources")
-			verbs := yamlStringSlice(t, rule, "verbs")
-			for _, group := range groups {
-				if group == "*" {
-					t.Fatalf("clusterPermission has wildcard apiGroup: %#v", rule)
-				}
-			}
-			if !hasStringValue(groups, "security.openshift.io") {
-				continue
-			}
-			sccRules++
-			if !hasStringValue(resources, "securitycontextconstraints") || hasStringValue(resources, "*") {
-				t.Fatalf("unexpected security.openshift.io resources: %#v", resources)
-			}
-			if !reflect.DeepEqual(verbs, []string{"get"}) {
-				t.Fatalf("SCC verbs = %#v, want only [get]", verbs)
-			}
-			if !reflect.DeepEqual(yamlStringSlice(t, rule, "resourceNames"), []string{"qumulo-csi-node"}) {
-				t.Fatalf("SCC rule must be limited to resourceNames [qumulo-csi-node]: %#v", rule)
-			}
-		}
-	}
-	if sccRules != 1 {
-		t.Fatalf("security.openshift.io SCC rules = %d, want exactly 1 read-only rule", sccRules)
-	}
-
-	perms := yamlSlice(t, installSpec, "permissions")
-	for _, raw := range perms {
-		perm, ok := raw.(map[string]any)
-		if !ok {
-			t.Fatalf("permission entry is %T", raw)
-		}
-		for _, ruleRaw := range yamlSlice(t, perm, "rules") {
-			rule, ok := ruleRaw.(map[string]any)
-			if !ok {
-				t.Fatalf("rule entry is %T", ruleRaw)
-			}
-			resources := yamlStringSlice(t, rule, "resources")
-			if !hasStringValue(resources, "secrets") {
-				continue
-			}
-			verbs := yamlStringSlice(t, rule, "verbs")
-			for _, forbidden := range []string{"create", "delete", "patch", "update", "watch", "*"} {
-				if hasStringValue(verbs, forbidden) {
-					t.Fatalf("Secret rule grants %q: %#v", forbidden, verbs)
-				}
-			}
-			if len(yamlStringSlice(t, rule, "resourceNames")) == 0 {
-				t.Fatalf("Secret rule must be resourceNames-scoped: %#v", rule)
-			}
-		}
-	}
-
-	meta := yamlMap(t, doc, "metadata")
-	ann := yamlMap(t, meta, "annotations")
-	containerImage := yamlString(t, ann, "containerImage")
-	if !digestImagePattern.MatchString(containerImage) {
-		t.Fatalf("containerImage %q is not digest-pinned", containerImage)
-	}
-	deployments := yamlSlice(t, installSpec, "deployments")
-	dep := deployments[0].(map[string]any)
-	depSpec := yamlMap(t, dep, "spec")
-	template := yamlMap(t, depSpec, "template")
-	templateSpec := yamlMap(t, template, "spec")
-	containers := yamlSlice(t, templateSpec, "containers")
-	manager := containers[0].(map[string]any)
-	managerImage := yamlString(t, manager, "image")
-	if !digestImagePattern.MatchString(managerImage) {
-		t.Fatalf("manager image %q is not digest-pinned", managerImage)
-	}
-	if managerImage != containerImage {
-		t.Fatalf("manager image %q != containerImage annotation %q", managerImage, containerImage)
 	}
 }
 
@@ -1406,74 +1215,18 @@ func TestSCCAdmitsNodeWorkloadAndNamespaceControllerIdentity(t *testing.T) {
 	}
 }
 
-// F4 P1: Kubernetes rejects additionalProperties: false on objects with
-// declared properties in a CRD schema.
-func TestCRDSchemaHasNoAdditionalPropertiesFalse(t *testing.T) {
+// Tier-3 P1-1: the SCC must allow the RuntimeDefault seccomp profile that the
+// shipped node DaemonSets request.
+func TestSCCAllowsRuntimeDefaultSeccomp(t *testing.T) {
 	t.Parallel()
 	root := filepath.Join("..", "..", "deploy", "openshift")
-	doc := readYAMLMap(t, filepath.Join(root, "crd-qumulodriver.yaml"))
-	assertNoAdditionalPropertiesFalse(t, doc, "crd")
-	spec := yamlMap(t, doc, "spec")
-	version := yamlSlice(t, spec, "versions")[0].(map[string]any)
-	openAPI := yamlMap(t, yamlMap(t, version, "schema"), "openAPIV3Schema")
-	specObj := yamlMap(t, yamlMap(t, openAPI, "properties"), "spec")
-	specProps := yamlMap(t, specObj, "properties")
-	csiProps := yamlMap(t, yamlMap(t, specProps, "csi"), "properties")
-	nodeSelector := yamlMap(t, csiProps, "nodeSelector")
-	if got := yamlString(t, nodeSelector, "type"); got != "object" {
-		t.Fatalf("csi.nodeSelector.type = %q, want object", got)
+	docs := readYAMLDocuments(t, filepath.Join(root, "scc-csi-node.yaml"))
+	scc := findDocument(docs, "SecurityContextConstraints", "qumulo-csi-node")
+	if scc == nil {
+		t.Fatal("missing SecurityContextConstraints qumulo-csi-node")
 	}
-	additional := yamlMap(t, nodeSelector, "additionalProperties")
-	if got := yamlString(t, additional, "type"); got != "string" {
-		t.Fatalf("csi.nodeSelector.additionalProperties.type = %q, want string", got)
-	}
-	statusProps := yamlMap(t, yamlMap(t, openAPI, "properties"), "status")
-	statusProps = yamlMap(t, statusProps, "properties")
-	tier := yamlMap(t, statusProps, "supportTier")
-	tiers := yamlStringSlice(t, tier, "enum")
-	if !hasStringValue(tiers, string(SupportTierUnsupported)) {
-		t.Fatalf("status.supportTier enum = %#v, missing %q", tiers, SupportTierUnsupported)
-	}
-}
-
-// F5 P1: the bundle must carry the corrected CRD, a digest-pinned image, and
-// publication instructions requiring validation plus an InstallPlan smoke test.
-func TestOLMBundleContainsCRDAndPublicationGates(t *testing.T) {
-	t.Parallel()
-	root := filepath.Join("..", "..", "deploy", "openshift")
-	docs := readYAMLDocuments(t, filepath.Join(root, "bundle", "manifests", "qumulo-cosi-csi-operator.clusterserviceversion.yaml"))
-	csvDoc := findDocument(docs, "ClusterServiceVersion", "qumulo-cosi-csi-operator.v1.0.0")
-	if csvDoc == nil {
-		t.Fatal("missing ClusterServiceVersion document in bundle manifests")
-	}
-	crdInBundle := findDocument(docs, "CustomResourceDefinition", "qumulodrivers.storage.qumulo.com")
-	if crdInBundle == nil {
-		t.Fatal("bundle manifests do not contain the owned QumuloDriver CRD")
-	}
-	assertNoAdditionalPropertiesFalse(t, crdInBundle, "bundleCRD")
-
-	install := yamlMap(t, yamlMap(t, csvDoc, "spec"), "install")
-	installSpec := yamlMap(t, install, "spec")
-	dep := yamlSlice(t, installSpec, "deployments")[0].(map[string]any)
-	templateSpec := yamlMap(t, yamlMap(t, yamlMap(t, dep, "spec"), "template"), "spec")
-	manager := yamlSlice(t, templateSpec, "containers")[0].(map[string]any)
-	if image := yamlString(t, manager, "image"); !digestImagePattern.MatchString(image) {
-		t.Fatalf("manager image %q is not digest-pinned", image)
-	}
-
-	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(readme)
-	for _, want := range []string{
-		"operator-sdk bundle validate",
-		"InstallPlan",
-		"kubectl apply --dry-run=server -f deploy/openshift/crd-qumulodriver.yaml",
-	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("README.md missing publication/validation gate %q", want)
-		}
+	if !hasStringValue(yamlStringSlice(t, scc, "seccompProfiles"), "runtime/default") {
+		t.Fatalf("SCC seccompProfiles = %#v, want to include runtime/default", scc["seccompProfiles"])
 	}
 }
 
