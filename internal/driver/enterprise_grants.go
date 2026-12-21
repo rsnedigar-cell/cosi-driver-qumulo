@@ -169,38 +169,76 @@ func (d *Driver) preflightRotatedGrant(ctx context.Context, conn *qumulo.Connect
 	return err
 }
 
-func (d *Driver) issueRotatedGrantKey(ctx context.Context, conn *qumulo.Connection, local *qumulo.LocalUser, bucketName string) (*qumulo.AccessKey, error) {
-	mgr, err := d.rotationManagerFor(conn)
-	if err != nil {
-		return nil, err
+func grantRotationDue(rec *GrantRotationRecord, now time.Time, interval time.Duration) bool {
+	if rec == nil || rec.Primary == nil || rec.Secondary != nil || rec.DeliveryPending || interval <= 0 {
+		return false
 	}
-	grantID := d.rotationGrantID(local.Name, local.ID, bucketName)
-	now := time.Now().UTC()
-	owner := qumulo.Identity{AuthID: local.ID}
-	rec, err := mgr.EnsureInitialKey(ctx, EnsureInitialKeyRequest{
-		GrantID:     grantID,
-		ClusterID:   conn.ClusterKey(),
-		TenantID:    "cosi",
-		BucketID:    bucketName,
-		Owner:       owner,
-		GracePeriod: DefaultRotationGracePeriod,
-		Now:         now,
-	})
+	activated := rec.Primary.ActivatedAt
+	if activated.IsZero() {
+		activated = rec.Primary.CreatedAt
+	}
+	// Older durable records did not record activation time. Rotate those once
+	// rather than keeping an unbounded-lifetime credential indefinitely.
+	if activated.IsZero() {
+		return true
+	}
+	return !now.Before(activated.Add(interval))
+}
+
+// rotatedGrantForDelivery is the production rotation state machine used by
+// DriverGrantBucketAccess. Replays return the authenticated durable primary;
+// only a stable primary older than interval enters BeginRotation. A secondary
+// or unconfirmed delivery always suppresses another rotation.
+func rotatedGrantForDelivery(ctx context.Context, mgr *RotationManager, req EnsureInitialKeyRequest, interval time.Duration) (*GrantRotationRecord, error) {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+		req.Now = now
+	}
+	rec, err := mgr.EnsureInitialKey(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	if rec == nil || rec.Primary == nil {
 		return nil, fmt.Errorf("%w: rotation record has no primary key", ErrGrantRecordIntegrity)
 	}
-	rec, err = mgr.ConfirmCredentialDelivery(ctx, grantID, rec.Primary.AccessKeyID, now)
-	if err != nil {
-		return nil, err
+	if grantRotationDue(rec, now, interval) {
+		rec, err = mgr.BeginRotation(ctx, req.GrantID, now)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if rec == nil || rec.Primary == nil {
 		return nil, fmt.Errorf("%w: rotation record lost its primary key", ErrGrantRecordIntegrity)
 	}
-	if rec.Primary.AccessKeyID == "" || rec.Primary.SecretAccessKey == "" {
+	rec, err = mgr.ConfirmCredentialDelivery(ctx, req.GrantID, rec.Primary.AccessKeyID, now)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.Primary == nil || rec.Primary.AccessKeyID == "" || rec.Primary.SecretAccessKey == "" {
 		return nil, fmt.Errorf("%w: rotation primary key is incomplete", ErrGrantRecordIntegrity)
+	}
+	return rec, nil
+}
+
+func (d *Driver) issueRotatedGrantKey(ctx context.Context, conn *qumulo.Connection, local *qumulo.LocalUser, bucketName string) (*qumulo.AccessKey, error) {
+	mgr, err := d.rotationManagerFor(conn)
+	if err != nil {
+		return nil, err
+	}
+	grantID := d.rotationGrantID(local.Name, local.ID, bucketName)
+	owner := qumulo.Identity{AuthID: local.ID}
+	rec, err := rotatedGrantForDelivery(ctx, mgr, EnsureInitialKeyRequest{
+		GrantID:     grantID,
+		ClusterID:   conn.ClusterKey(),
+		TenantID:    "cosi",
+		BucketID:    bucketName,
+		Owner:       owner,
+		GracePeriod: DefaultRotationGracePeriod,
+		Now:         time.Now().UTC(),
+	}, d.cfg.EffectiveGrantRotationInterval())
+	if err != nil {
+		return nil, err
 	}
 	return &qumulo.AccessKey{
 		AccessKeyID:     rec.Primary.AccessKeyID,

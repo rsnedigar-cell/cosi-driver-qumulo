@@ -59,6 +59,7 @@ const (
 	// expose the same names.
 	EnvEnableGrantRotation   = "QUMULO_COSI_ENABLE_GRANT_ROTATION"
 	EnvGrantRotationStateDir = "QUMULO_COSI_GRANT_ROTATION_STATE_DIR"
+	EnvGrantRotationInterval = "QUMULO_COSI_GRANT_ROTATION_INTERVAL"
 	EnvGrantSecretFileDir    = "QUMULO_COSI_GRANT_SECRET_FILE_DIR"
 	EnvEnableGuardrails      = "QUMULO_COSI_ENABLE_GUARDRAILS"
 	EnvGuardrailProfile      = "QUMULO_COSI_GUARDRAIL_PROFILE"
@@ -85,6 +86,11 @@ const (
 // Defaults for leader-election timings. They match client-go's core
 // controller defaults and satisfy LeaseDuration > RenewDeadline >
 // RetryPeriod*JitterFactor (1.2).
+// DefaultGrantRotationInterval is the maximum age of a stable primary COSI
+// credential before the next idempotent grant reconciliation rotates it. The
+// old credential remains valid for the separate delivery grace period.
+const DefaultGrantRotationInterval = 30 * 24 * time.Hour
+
 const (
 	DefaultLeaderElectionLeaseDuration = 15 * time.Second
 	DefaultLeaderElectionRenewDeadline = 10 * time.Second
@@ -122,10 +128,11 @@ var strictBoolEnvs = []string{
 	EnvLeaderElection,
 }
 
-// leaderDurationEnvs are the duration switches LoadFromEnv validates
+// strictDurationEnvs are the duration switches LoadFromEnv validates
 // strictly: a set-but-unparsable value is a startup error, never a silent
 // fall-back to the default timing.
-var leaderDurationEnvs = []string{
+var strictDurationEnvs = []string{
+	EnvGrantRotationInterval,
 	EnvLeaderElectionLeaseDuration,
 	EnvLeaderElectionRenewDeadline,
 	EnvLeaderElectionRetryPeriod,
@@ -179,6 +186,7 @@ type Driver struct {
 	// Enterprise opt-in features (all disabled by default).
 	EnableGrantRotation   bool
 	GrantRotationStateDir string
+	GrantRotationInterval time.Duration
 	GrantSecretFileDir    string
 	EnableGuardrails      bool
 	GuardrailProfile      string
@@ -319,6 +327,7 @@ func FromEnv() Driver {
 
 		EnableGrantRotation:   envBool(EnvEnableGrantRotation),
 		GrantRotationStateDir: strings.TrimSpace(os.Getenv(EnvGrantRotationStateDir)),
+		GrantRotationInterval: envDuration(EnvGrantRotationInterval, DefaultGrantRotationInterval),
 		GrantSecretFileDir:    strings.TrimSpace(os.Getenv(EnvGrantSecretFileDir)),
 		EnableGuardrails:      envBool(EnvEnableGuardrails),
 		GuardrailProfile:      strings.TrimSpace(os.Getenv(EnvGuardrailProfile)),
@@ -374,7 +383,7 @@ func LoadFromEnv() (Driver, error) {
 			errs = append(errs, fmt.Errorf("%w: %s=%q is not a boolean (use true or false)", ErrInvalidDriverConfig, key, raw))
 		}
 	}
-	for _, key := range leaderDurationEnvs {
+	for _, key := range strictDurationEnvs {
 		raw, set := os.LookupEnv(key)
 		raw = strings.TrimSpace(raw)
 		if !set || raw == "" {
@@ -458,6 +467,7 @@ func (d Driver) Validate() error {
 		env string
 		dur time.Duration
 	}{
+		{EnvGrantRotationInterval, d.GrantRotationInterval},
 		{EnvLeaderElectionLeaseDuration, d.LeaseDuration},
 		{EnvLeaderElectionRenewDeadline, d.RenewDeadline},
 		{EnvLeaderElectionRetryPeriod, d.RetryPeriod},
@@ -477,6 +487,15 @@ func (d Driver) Validate() error {
 		errs = append(errs, fmt.Errorf("%w: %s (%s) must be greater than %s (%s) by the leader-election jitter factor", ErrInvalidDriverConfig, EnvLeaderElectionRenewDeadline, renew, EnvLeaderElectionRetryPeriod, retry))
 	}
 	return errors.Join(errs...)
+}
+
+// EffectiveGrantRotationInterval returns the configured primary-key lifetime,
+// or the conservative 30-day default when a Config literal leaves it unset.
+func (d Driver) EffectiveGrantRotationInterval() time.Duration {
+	if d.GrantRotationInterval > 0 {
+		return d.GrantRotationInterval
+	}
+	return DefaultGrantRotationInterval
 }
 
 // EffectiveGuardrailProfile returns the configured guardrail profile or the

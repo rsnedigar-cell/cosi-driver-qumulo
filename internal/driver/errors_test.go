@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -86,6 +87,20 @@ func TestToStatusMapsTypedErrors(t *testing.T) {
 	}
 	if toStatus(nil) != nil {
 		t.Fatal("nil must stay nil")
+	}
+}
+
+func TestToStatusRedactsPreconstructedStatusMessages(t *testing.T) {
+	const secret = "synthetic-status-secret"
+	err := toStatus(status.Error(codes.InvalidArgument, "backend rejected Authorization: Bearer "+secret))
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("status code changed during redaction: %v", err)
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(status.Convert(err).Message(), secret) {
+		t.Fatalf("preconstructed status leaked credential: %v", err)
+	}
+	if !strings.Contains(status.Convert(err).Message(), "[REDACTED]") {
+		t.Fatalf("redacted status gives no safe explanation: %v", err)
 	}
 }
 

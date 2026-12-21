@@ -242,6 +242,56 @@ func TestRESTStrictConsistencyReadsAlwaysReachCore(t *testing.T) {
 	}
 }
 
+func TestRESTBucketOwnershipLookupBypassesInventoryCache(t *testing.T) {
+	clearRESTResilienceEnv(t)
+	var listCalls, directCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/s3/buckets/b":
+			directCalls.Add(1)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = w.Write([]byte(`{"error_class":"rest_invalid_request_error","description":"direct lookup unsupported"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/s3/buckets/":
+			call := listCalls.Add(1)
+			path := "/datasets/original"
+			if call > 1 {
+				path = "/datasets/replacement"
+			}
+			_, _ = w.Write([]byte(`{"buckets":[{"name":"b","path":"` + path + `"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	conn, err := NewConnection(DialConfig{
+		Endpoint:    srv.URL,
+		Credentials: Credentials{Token: "token"},
+		EnableCache: true,
+		Cache:       CacheConfig{TTL: time.Minute, MaxEntries: 16},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := conn.GetBucket(context.Background(), "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := conn.GetBucket(context.Background(), "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Path != "/datasets/original" || second.Path != "/datasets/replacement" {
+		t.Fatalf("ownership lookups used stale inventory: first=%+v second=%+v", first, second)
+	}
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("authoritative bucket-list calls = %d, want 2", got)
+	}
+	if got := directCalls.Load(); got != 2 {
+		t.Fatalf("direct bucket probes = %d, want 2", got)
+	}
+}
+
 func TestRESTBreakerTripsOn5xxAndFailsFast(t *testing.T) {
 	clearRESTResilienceEnv(t)
 	var calls atomic.Int32

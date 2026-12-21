@@ -59,9 +59,9 @@ func defaultUserAgent() string {
 
 // Credentials authenticates the driver to the Qumulo REST API.
 type Credentials struct {
-	Token    string
-	Username string
-	Password string
+	Token    string `json:"-"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"-"`
 	GrantKey string `json:"-"` // optional, independent COSI replay encryption material
 }
 
@@ -158,14 +158,18 @@ type loginCall struct {
 }
 
 // NewConnection dials a cluster. TLS is verified by default.
-func NewConnection(cfg DialConfig) (*Connection, error) {
+func NewConnection(cfg DialConfig) (result *Connection, err error) {
+	// Endpoint parser, trust, and environment errors are outward-facing too.
+	// Keep one final scrub at the constructor boundary so an uncommon error
+	// branch cannot echo a credential-bearing endpoint or malformed secret.
+	defer func() { err = RedactError(err) }()
 	if strings.TrimSpace(cfg.Endpoint) == "" {
 		return nil, fmt.Errorf("qumulo endpoint is required")
 	}
 	if !cfg.Credentials.HasToken() && !cfg.Credentials.HasPassword() {
 		return nil, fmt.Errorf("qumulo credentials: provide an access token or username/password")
 	}
-	cfg, err := applyRESTResilienceEnv(cfg)
+	cfg, err = applyRESTResilienceEnv(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -367,22 +371,39 @@ func (c *Connection) DedicatedGrantKey() ([]byte, error) {
 // rejected request was not authorized; one replay after refreshing the
 // session is safe.
 func (c *Connection) DoJSON(ctx context.Context, method, pth string, query url.Values, headers http.Header, in, out any) (http.Header, error) {
+	return c.doJSON(ctx, true, method, pth, query, headers, in, out)
+}
+
+// doJSONStrict bypasses the inventory cache for an ownership, CAS, or other
+// read-after-write decision. Mutations still invalidate the cache through the
+// same path, but no cached response can satisfy the request itself.
+func (c *Connection) doJSONStrict(ctx context.Context, method, pth string, query url.Values, headers http.Header, in, out any) (http.Header, error) {
+	return c.doJSON(ctx, false, method, pth, query, headers, in, out)
+}
+
+func (c *Connection) doJSON(ctx context.Context, allowCache bool, method, pth string, query url.Values, headers http.Header, in, out any) (result http.Header, err error) {
+	defer func() { err = RedactError(err) }()
 	var body []byte
-	var err error
 	if in != nil {
 		body, err = json.Marshal(in)
 		if err != nil {
-			return nil, fmt.Errorf("marshal request: %w", err)
+			return nil, fmt.Errorf("marshal request: %w", RedactError(err))
 		}
 	}
-	return c.doRequest(ctx, method, pth, query, headers, body, "application/json", out)
+	return c.doRequestWithCachePolicy(ctx, allowCache, method, pth, query, headers, body, "application/json", out)
 }
 
 // doRequest also carries opaque encrypted file data. Only the response
-// decoder and media type differ from ordinary JSON API requests.
-func (c *Connection) doRequest(ctx context.Context, method, pth string, query url.Values, headers http.Header, body []byte, mediaType string, out any) (http.Header, error) {
+// decoder and media type differ from ordinary JSON API requests. Journal file
+// reads and writes always use strict consistency.
+func (c *Connection) doRequest(ctx context.Context, method, pth string, query url.Values, headers http.Header, body []byte, mediaType string, out any) (result http.Header, err error) {
+	defer func() { err = RedactError(err) }()
+	return c.doRequestWithCachePolicy(ctx, false, method, pth, query, headers, body, mediaType, out)
+}
+
+func (c *Connection) doRequestWithCachePolicy(ctx context.Context, allowCache bool, method, pth string, query url.Values, headers http.Header, body []byte, mediaType string, out any) (http.Header, error) {
 	if c.cache != nil {
-		if cacheableGET(method, pth, mediaType, body) {
+		if allowCache && cacheableGET(method, pth, mediaType, body) {
 			key := requestCacheKey(method, pth, query, headers)
 			cached, err := c.cache.GetOrLoad(ctx, key, func(loadCtx context.Context) (cachedGETResponse, error) {
 				hdr, respBody, err := c.executeWithResilience(loadCtx, method, pth, query, headers, body, mediaType)
@@ -443,7 +464,7 @@ func (c *Connection) executeRequest(ctx context.Context, method, pth string, que
 		}
 		req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, RedactError(err)
 		}
 		// Core's file data PUT consumes octets but returns JSON. Only
 		// a data GET returns the raw contents of the file.
@@ -484,7 +505,7 @@ func (c *Connection) executeRequest(ctx context.Context, method, pth string, que
 			respBody, err = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 			_ = resp.Body.Close()
 			if err != nil {
-				return resp.Header, nil, fmt.Errorf("read file data: %w", err)
+				return resp.Header, nil, fmt.Errorf("read file data: %w", RedactError(err))
 			}
 			if len(respBody) > 1<<20 || resp.StatusCode != http.StatusOK {
 				return resp.Header, nil, fmt.Errorf("invalid file data response")
@@ -495,7 +516,7 @@ func (c *Connection) executeRequest(ctx context.Context, method, pth string, que
 			_ = resp.Body.Close()
 			if readErr != nil && resp.StatusCode < 400 {
 				// Never decode a truncated or unreadable success body.
-				return resp.Header, nil, fmt.Errorf("qumulo response from %s: %w", pth, readErr)
+				return resp.Header, nil, fmt.Errorf("qumulo response from %s: %w", RedactSensitiveText(pth), RedactError(readErr))
 			}
 		}
 
@@ -648,7 +669,7 @@ func (c *Connection) doLogin(ctx context.Context) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
 	if err != nil {
-		return err
+		return RedactError(err)
 	}
 	req.Header.Set(headerContentType, "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -663,10 +684,10 @@ func (c *Connection) doLogin(ctx context.Context) error {
 		return parseAPIError(resp.StatusCode, b)
 	}
 	if readErr != nil {
-		return fmt.Errorf("login: %w", readErr)
+		return fmt.Errorf("login: %w", RedactError(readErr))
 	}
 	if err := json.Unmarshal(b, &out); err != nil {
-		return fmt.Errorf("decode login: %w", err)
+		return fmt.Errorf("decode login: %w", RedactError(err))
 	}
 	if out.BearerToken == "" {
 		return fmt.Errorf("login returned empty bearer_token")

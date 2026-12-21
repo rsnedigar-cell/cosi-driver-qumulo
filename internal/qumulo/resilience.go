@@ -250,7 +250,7 @@ func decodeRESTResponse(headers http.Header, body []byte, pth, mediaType string,
 	}
 	if out != nil && len(body) > 0 {
 		if err := json.Unmarshal(body, out); err != nil {
-			return headers, fmt.Errorf("decode response from %s: %w", pth, err)
+			return headers, fmt.Errorf("decode response from %s: %w", RedactSensitiveText(pth), RedactError(err))
 		}
 	}
 	return headers, nil

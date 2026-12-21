@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"path"
 	"strconv"
@@ -35,23 +36,23 @@ const (
 )
 
 type csiEnterpriseConfig struct {
-	enableJournal          bool
-	journalRemoteDir       string
-	enableDataset          bool
-	enableGuardrails       bool
-	guardrailProfile       string
-	enableAudit            bool
-	auditFile              string
-	auditSigningKeyFile    string
-	enableTracing          bool
-	traceExporter          string
-	otlpEndpoint           string
-	enableShowback         bool
-	floatingIPs            []string
-	floatingIPsFlag        string
-	enableMultiArray       bool
-	policyIfMatchVerified  bool
-	configErrors           []error
+	enableJournal         bool
+	journalRemoteDir      string
+	enableDataset         bool
+	enableGuardrails      bool
+	guardrailProfile      string
+	enableAudit           bool
+	auditFile             string
+	auditSigningKeyFile   string
+	enableTracing         bool
+	traceExporter         string
+	otlpEndpoint          string
+	enableShowback        bool
+	floatingIPs           []string
+	floatingIPsFlag       string
+	enableMultiArray      bool
+	policyIfMatchVerified bool
+	configErrors          []error
 }
 
 func strictCSIBoolEnv(key string) (bool, error) {
@@ -95,6 +96,7 @@ func csiEnterpriseConfigFromEnv() csiEnterpriseConfig {
 	cfg.traceExporter = strings.ToLower(strings.TrimSpace(os.Getenv(envCSITraceExporter)))
 	cfg.otlpEndpoint = firstNonemptyEnvironment(observability.EnvOTLPTracesEndpoint, observability.EnvOTLPEndpoint)
 	cfg.floatingIPs = splitList(os.Getenv(envCSIFloatingIPs))
+	cfg.floatingIPsFlag = strings.Join(cfg.floatingIPs, ",")
 	return cfg
 }
 
@@ -118,6 +120,7 @@ func (c *csiEnterpriseConfig) bindFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.auditSigningKeyFile, "audit-signing-key-file", c.auditSigningKeyFile, "CSI audit signing key file ("+envCSIAuditSigningKeyFile+")")
 	fs.BoolVar(&c.enableTracing, "enable-tracing", c.enableTracing, "enable CSI tracing ("+envCSIEnableTracing+")")
 	fs.StringVar(&c.traceExporter, "trace-exporter", c.traceExporter, "CSI trace exporter: none, memory, or otlp ("+envCSITraceExporter+")")
+	fs.StringVar(&c.otlpEndpoint, "otlp-endpoint", c.otlpEndpoint, "OTLP/HTTP collector endpoint ("+observability.EnvOTLPTracesEndpoint+" or "+observability.EnvOTLPEndpoint+")")
 	fs.BoolVar(&c.enableShowback, "enable-showback", c.enableShowback, "enable CSI namespace showback collection ("+envCSIEnableShowback+")")
 	fs.StringVar(&c.floatingIPsFlag, "floating-ips", strings.Join(c.floatingIPs, ","), "comma-separated CSI floating data-plane IP addresses ("+envCSIFloatingIPs+")")
 	fs.BoolVar(&c.enableMultiArray, "enable-multi-array", c.enableMultiArray, "enable verified per-request Qumulo array selection ("+envCSIEnableMultiArray+")")
@@ -142,6 +145,12 @@ func validCSIProcessPath(name, value string, remote bool) error {
 func (c *csiEnterpriseConfig) validate(allowUnverifiedNodeHandles bool) error {
 	errs := append([]error(nil), c.configErrors...)
 	c.floatingIPs = splitList(c.floatingIPsFlag)
+	for _, value := range c.floatingIPs {
+		if net.ParseIP(value) == nil {
+			errs = append(errs, fmt.Errorf("%s entry %q is not a valid IP address", envCSIFloatingIPs, value))
+		}
+	}
+	c.otlpEndpoint = strings.TrimSpace(c.otlpEndpoint)
 	if value := strings.TrimSpace(c.journalRemoteDir); value != "" {
 		if err := validCSIProcessPath(envCSIJournalRemoteDir, value, true); err != nil {
 			errs = append(errs, err)

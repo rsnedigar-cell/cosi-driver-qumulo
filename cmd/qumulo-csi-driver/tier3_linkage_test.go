@@ -91,8 +91,14 @@ func TestEnterpriseAndResilienceCodeIsLinked(t *testing.T) {
 	if len(missing) > 0 {
 		keys := make([]string, 0, len(counts))
 		for k := range counts {
-			if strings.HasPrefix(k, "internal/") {
-				keys = append(keys, k)
+			for _, prefix := range []string{
+				"internal/csidriver/", "internal/qumulo/", "internal/policy/",
+				"internal/observability/", "internal/journal/", "internal/dataset/",
+			} {
+				if strings.HasPrefix(k, prefix) {
+					keys = append(keys, k)
+					break
+				}
 			}
 		}
 		sort.Strings(keys)

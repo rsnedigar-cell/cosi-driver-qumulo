@@ -13,11 +13,13 @@ import (
 	"syscall"
 
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/csidriver"
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
 var version = "1.0.0"
 
 func main() {
+	qumulo.DriverVersion = version
 	cfg := csidriver.ConfigFromEnv(version)
 	enterprise := csiEnterpriseConfigFromEnv()
 	flags := flag.NewFlagSet("qumulo-csi-driver", flag.ExitOnError)

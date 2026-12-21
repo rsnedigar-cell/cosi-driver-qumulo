@@ -2,6 +2,7 @@ package qumulo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,12 +20,14 @@ func TestRedactSensitiveTextCoversCredentialShapes(t *testing.T) {
 		"synthetic-signature-value",
 		"synthetic-query-token-value",
 		"synthetic-flag-token-value",
+		"AKIAABCDEFGHIJKLMNOP",
 	}
 	input := `password=synthetic-password-value ` +
 		`"secret_access_key":"synthetic-secret-key-value" ` +
 		`Authorization: Bearer synthetic-bearer-value ` +
 		`https://operator:synthetic-userinfo-value@qumulo.example.com/object?X-Amz-Signature=synthetic-signature-value&X-Amz-Security-Token=synthetic-query-token-value ` +
-		`--token synthetic-flag-token-value`
+		`--token synthetic-flag-token-value ` +
+		`access_key_id=AKIAABCDEFGHIJKLMNOP`
 	got := RedactSensitiveText(input)
 	for _, secret := range secrets {
 		if strings.Contains(got, secret) {
@@ -88,6 +91,15 @@ func TestCredentialsFormattingNeverPrintsSecretMaterial(t *testing.T) {
 			if strings.Contains(formatted, secret) {
 				t.Errorf("credential formatting leaked %q: %s", secret, formatted)
 			}
+		}
+	}
+	raw, err := json.Marshal(creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{creds.Token, creds.Password, creds.GrantKey} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("credential JSON leaked %q: %s", secret, raw)
 		}
 	}
 }

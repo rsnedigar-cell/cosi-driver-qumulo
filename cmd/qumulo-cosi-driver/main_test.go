@@ -39,6 +39,7 @@ func setSwitchEnv(t *testing.T, kv map[string]string) {
 		config.EnvLeaderElectionRetryPeriod,
 		config.EnvEnableGrantRotation,
 		config.EnvGrantRotationStateDir,
+		config.EnvGrantRotationInterval,
 		config.EnvGrantSecretFileDir,
 		config.EnvEnableGuardrails,
 		config.EnvGuardrailProfile,
@@ -90,6 +91,7 @@ func TestLoadConfigReadsEnterpriseEnvAndFlags(t *testing.T) {
 	setSwitchEnv(t, map[string]string{
 		"QUMULO_COSI_ENABLE_GRANT_ROTATION":    "true",
 		"QUMULO_COSI_GRANT_ROTATION_STATE_DIR": "/var/lib/cosi/rotation",
+		"QUMULO_COSI_GRANT_ROTATION_INTERVAL":  "6h",
 		"QUMULO_COSI_GRANT_SECRET_FILE_DIR":    "/var/lib/cosi/grants",
 		"QUMULO_COSI_ENABLE_GUARDRAILS":        "true",
 		"QUMULO_COSI_GUARDRAIL_PROFILE":        "hipaa",
@@ -104,6 +106,7 @@ func TestLoadConfigReadsEnterpriseEnvAndFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !cfg.EnableGrantRotation || cfg.GrantRotationStateDir != "/var/lib/cosi/rotation" ||
+		cfg.GrantRotationInterval != 6*time.Hour ||
 		cfg.GrantSecretFileDir != "/var/lib/cosi/grants" || !cfg.EnableGuardrails ||
 		cfg.GuardrailProfile != "hipaa" || !cfg.EnableAudit ||
 		cfg.AuditFile != "/var/log/cosi/audit.jsonl" || cfg.AuditSigningKeyFile != "/etc/cosi/audit.key" ||

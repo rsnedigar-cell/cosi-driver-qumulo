@@ -110,6 +110,7 @@ func loadConfig(args []string) (config.Driver, int, error) {
 	fs.StringVar(&cfg.LeaderElectionIdentity, "leader-election-identity", cfg.LeaderElectionIdentity, "leader-election holder identity for this replica (defaults to POD_NAME or hostname) ("+config.EnvLeaderElectionIdentity+")")
 	fs.BoolVar(&cfg.EnableGrantRotation, "enable-grant-rotation", cfg.EnableGrantRotation, "enable hardened two-key grant rotation state ("+config.EnvEnableGrantRotation+")")
 	fs.StringVar(&cfg.GrantRotationStateDir, "grant-rotation-state-dir", cfg.GrantRotationStateDir, "directory for durable grant rotation state ("+config.EnvGrantRotationStateDir+")")
+	fs.DurationVar(&cfg.GrantRotationInterval, "grant-rotation-interval", cfg.EffectiveGrantRotationInterval(), "primary grant credential lifetime before rotation ("+config.EnvGrantRotationInterval+")")
 	fs.StringVar(&cfg.GrantSecretFileDir, "grant-secret-file-dir", cfg.GrantSecretFileDir, "directory for the file-backed off-filesystem grant secret store ("+config.EnvGrantSecretFileDir+")")
 	fs.BoolVar(&cfg.EnableGuardrails, "enable-guardrails", cfg.EnableGuardrails, "enable policy guardrail evaluation before bucket/grant mutations ("+config.EnvEnableGuardrails+")")
 	fs.StringVar(&cfg.GuardrailProfile, "guardrail-profile", cfg.GuardrailProfile, "built-in guardrail compliance profile ("+config.EnvGuardrailProfile+")")

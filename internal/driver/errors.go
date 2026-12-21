@@ -31,8 +31,15 @@ func toStatus(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := status.FromError(err); ok {
-		return err
+	if st, ok := status.FromError(err); ok {
+		msg := qumulo.RedactSensitiveText(st.Message())
+		if msg == st.Message() {
+			return err
+		}
+		// Preserve both the wire code and the original error chain while
+		// ensuring a status constructed by a lower layer cannot bypass the same
+		// credential scrubbing applied to every other RPC error.
+		return &grpcStatusError{status: status.New(st.Code(), msg), cause: err}
 	}
 	msg := qumulo.RedactSensitiveText(err.Error())
 	switch {

@@ -29,17 +29,18 @@ import (
 // manager. The integrity and key errors deliberately wrap qumulo.ErrGrantRecord
 // so callers and error mapping treat them as unrecoverable persistence errors.
 var (
-	ErrGrantRecordIntegrity = fmt.Errorf("%w: grant record integrity check failed", qumulo.ErrGrantRecord)
-	ErrGrantKeyInvalid      = fmt.Errorf("%w: dedicated grant.key is missing or invalid", qumulo.ErrGrantRecord)
-	ErrGrantPermissions     = fmt.Errorf("%w: grant store permissions are too permissive or invalid", qumulo.ErrGrantRecord)
-	ErrGrantRecordNotFound  = errors.New("grant record not found")
-	ErrRevisionConflict     = fmt.Errorf("%w: grant record revision conflict", qumulo.ErrConcurrentModification)
-	ErrRotationInProgress   = errors.New("credential rotation already in progress")
-	ErrAccessKeyNotFound    = errors.New("S3 access key not found")
-	ErrGrantRevoking        = errors.New("grant revocation is in progress")
-	ErrGrantCleanupPending  = errors.New("grant key cleanup is pending")
-	ErrGrantUnauthorized    = errors.New("grant rotation reconciliation is not authorized")
-	ErrBindingMismatch      = fmt.Errorf("%w: grant binding does not match", ErrGrantRecordIntegrity)
+	ErrGrantRecordIntegrity   = fmt.Errorf("%w: grant record integrity check failed", qumulo.ErrGrantRecord)
+	ErrGrantKeyInvalid        = fmt.Errorf("%w: dedicated grant.key is missing or invalid", qumulo.ErrGrantRecord)
+	ErrGrantPermissions       = fmt.Errorf("%w: grant store permissions are too permissive or invalid", qumulo.ErrGrantRecord)
+	ErrGrantRecordNotFound    = errors.New("grant record not found")
+	ErrRevisionConflict       = fmt.Errorf("%w: grant record revision conflict", qumulo.ErrConcurrentModification)
+	ErrRotationInProgress     = errors.New("credential rotation already in progress")
+	ErrAccessKeyNotFound      = errors.New("S3 access key not found")
+	ErrGrantRevoking          = errors.New("grant revocation is in progress")
+	ErrGrantCleanupPending    = errors.New("grant key cleanup is pending")
+	ErrGrantUnauthorized      = errors.New("grant rotation reconciliation is not authorized")
+	ErrGrantRotationStateLost = fmt.Errorf("%w: rotation state is missing while owner credentials still exist", ErrGrantRecordIntegrity)
+	ErrBindingMismatch        = fmt.Errorf("%w: grant binding does not match", ErrGrantRecordIntegrity)
 )
 
 // Common aliases for store/backend callers.
@@ -2647,6 +2648,23 @@ func (m *RotationManager) persistMintIntent(ctx context.Context, grantID string,
 	return intent, rev, nil
 }
 
+// rejectMissingStateWithOwnedKeys distinguishes a genuinely new grant (no
+// record and no Core keys) from lost durable rotation state. Unknown keys can
+// already have been delivered to a workload, so initialization must fail
+// closed without minting or revoking anything instead of treating them as
+// orphans. A persisted mint intent follows the normal reconciliation path and
+// therefore does not take this branch.
+func (m *RotationManager) rejectMissingStateWithOwnedKeys(ctx context.Context, req EnsureInitialKeyRequest) error {
+	keys, err := m.listOwnerKeys(ctx, req.Owner)
+	if err != nil {
+		return fmt.Errorf("verify absent rotation state: %w", err)
+	}
+	if len(keys) != 0 {
+		return fmt.Errorf("%w: preserving all existing keys; restore the durable grant record before issuing credentials", ErrGrantRotationStateLost)
+	}
+	return nil
+}
+
 // VerifyInitialKey persists a key/record only after confirming the request
 // binding on every lookup and CAS retry. A CAS loser never receives another
 // owner's credentials.
@@ -2672,6 +2690,9 @@ func (m *RotationManager) EnsureInitialKey(ctx context.Context, req EnsureInitia
 	for attempt := 0; attempt < 16; attempt++ {
 		data, storeRevision, err := m.Store.LoadGrantRecord(ctx, req.GrantID)
 		if errors.Is(err, ErrGrantRecordNotFound) {
+			if err := m.rejectMissingStateWithOwnedKeys(ctx, req); err != nil {
+				return nil, err
+			}
 			rec, err := m.createInitialKey(ctx, req, nil, 0, now, grace)
 			if err == nil {
 				return rec, nil
