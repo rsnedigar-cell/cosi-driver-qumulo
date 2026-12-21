@@ -38,10 +38,12 @@ func TestLeaderElector_AcquiresLeaseAndRunsCallback(t *testing.T) {
 	var starts atomic.Int32
 	var stops atomic.Int32
 
+	callbackEntered := make(chan struct{})
 	elector, err := NewLeaderElector(client, cfg, discardLogger(),
 		func(ctx context.Context) {
 			starts.Add(1)
 			startedCtx.Store(ctx)
+			close(callbackEntered)
 			<-ctx.Done()
 		},
 		func() { stops.Add(1) })
@@ -63,6 +65,11 @@ func TestLeaderElector_AcquiresLeaseAndRunsCallback(t *testing.T) {
 	case <-elector.Started():
 	case <-time.After(5 * time.Second):
 		t.Fatal("leader callback never started")
+	}
+	select {
+	case <-callbackEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("started callback goroutine did not enter")
 	}
 	if !elector.IsLeader() {
 		t.Fatal("IsLeader must be true after acquisition")

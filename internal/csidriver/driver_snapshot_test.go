@@ -166,7 +166,7 @@ func TestSnapshotsDisabledGatesCreateListRestoreButNotDelete(t *testing.T) {
 	}
 }
 
-func TestDeleteVolumeDoesNotCallSnapshotAPIsWhenDisabled(t *testing.T) {
+func TestDeleteVolumeProtectsSnapshotsEvenWhenDisabled(t *testing.T) {
 	denied := &qumulo.APIError{StatusCode: 403, ErrorClass: qumulo.ErrClassAuthNotAuthorized}
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
@@ -175,15 +175,10 @@ func TestDeleteVolumeDoesNotCallSnapshotAPIsWhenDisabled(t *testing.T) {
 			volID := createTestVolume(t, d)
 			backend.snapshotListErr = denied
 			_, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: volID})
-			if enabled {
-				// A failed listing is not proof that no snapshots exist.
-				if status.Code(err) != codes.PermissionDenied || backend.treeDelete != "" {
-					t.Fatalf("code=%s tree=%q err=%v", status.Code(err), backend.treeDelete, err)
-				}
-				return
-			}
-			if err != nil || backend.treeDelete != "file-1" {
-				t.Fatalf("ordinary deletion depended on snapshot privileges: tree=%q err=%v", backend.treeDelete, err)
+			// A failed listing is never proof that no snapshots exist, even if
+			// SnapshotsEnabled was subsequently turned off.
+			if status.Code(err) != codes.PermissionDenied || backend.treeDelete != "" {
+				t.Fatalf("code=%s tree=%q err=%v", status.Code(err), backend.treeDelete, err)
 			}
 		})
 	}
