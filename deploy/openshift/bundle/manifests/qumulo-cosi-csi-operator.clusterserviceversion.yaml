@@ -1,0 +1,240 @@
+apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata:
+  name: qumulo-cosi-csi-operator.v1.0.0
+  namespace: placeholder
+  labels:
+    app.kubernetes.io/name: qumulo-cosi-csi-operator
+    app.kubernetes.io/version: "1.0.0"
+    operators.coreos.com/qumulo-cosi-csi-operator.qumulo-cosi: ""
+  annotations:
+    capabilities: Seamless Upgrades
+    categories: Storage
+    containerImage: ghcr.io/rsnedigar-cell/qumulo-cosi-csi-operator:1.0.0
+    createdAt: "2026-12-20T00:00:00Z"
+    description: >-
+      Operator for the Qumulo COSI S3 and CSI NFS/SMB drivers with OpenShift
+      4.22 and 5.0 SCC auto-detection and SELinux context= mount support.
+    repository: https://github.com/rsnedigar-cell/cosi-driver-qumulo
+    support: https://github.com/rsnedigar-cell/cosi-driver-qumulo/issues
+    com.redhat.openshift.versions: v4.22-v5.0
+    alm-examples: |-
+      [
+        {
+          "apiVersion": "storage.qumulo.com/v1alpha1",
+          "kind": "QumuloDriver",
+          "metadata": {
+            "name": "default"
+          },
+          "spec": {
+            "endpoint": "qumulo-rest.example.com",
+            "tls": {
+              "insecureSkipTLSVerify": false
+            },
+            "cosi": {
+              "enabled": true
+            },
+            "csi": {
+              "enabled": true
+            },
+            "openshift": {
+              "sccMode": "auto"
+            }
+          }
+        }
+      ]
+spec:
+  displayName: Qumulo COSI/CSI Operator
+  description: >-
+    Deploys and manages the Qumulo COSI (s3.qumulo.com) and CSI
+    (file.qumulo.com) drivers. On OpenShift 4.22 and 5.0 it detects the
+    cluster version, assigns restricted-v2 to non-root controllers, creates a
+    least-privilege qumulo-csi-node SCC for the CSI node DaemonSet, respects
+    namespace SCC UID/GID ranges, and supports SELinux context= mount options
+    for NFS and SMB volumes.
+  version: 1.0.0
+  maturity: alpha
+  minKubeVersion: 1.29.0
+  provider:
+    name: Qumulo
+    url: https://www.qumulo.com
+  maintainers:
+    - name: Qumulo Storage Engineering
+      email: storage-engineering@example.com
+  keywords:
+    - qumulo
+    - storage
+    - cosi
+    - csi
+    - openshift
+    - nfs
+    - smb
+  links:
+    - name: Documentation
+      url: https://github.com/rsnedigar-cell/cosi-driver-qumulo/blob/main/deploy/openshift/README.md
+    - name: Source
+      url: https://github.com/rsnedigar-cell/cosi-driver-qumulo
+  icon:
+    - base64data: ""
+      mediatype: ""
+  installModes:
+    - type: OwnNamespace
+      supported: true
+    - type: SingleNamespace
+      supported: true
+    - type: MultiNamespace
+      supported: false
+    - type: AllNamespaces
+      supported: false
+  customresourcedefinitions:
+    owned:
+      - name: qumulodrivers.storage.qumulo.com
+        version: v1alpha1
+        kind: QumuloDriver
+        displayName: Qumulo Driver
+        description: Configures the Qumulo COSI and CSI drivers and OpenShift SCC/SELinux posture.
+        resources:
+          - kind: Deployment
+            version: v1
+          - kind: DaemonSet
+            version: v1
+          - kind: SecurityContextConstraints
+            version: v1
+        statusDescriptors:
+          - path: phase
+            displayName: Phase
+            description: Current reconciliation phase.
+          - path: supportTier
+            displayName: Support Tier
+            description: Detected OpenShift support tier.
+          - path: conditions
+            displayName: Conditions
+            description: Detailed reconciliation conditions.
+  install:
+    strategy: deployment
+    spec:
+      clusterPermissions:
+        - serviceAccountName: qumulo-cosi-csi-operator
+          rules:
+            - apiGroups:
+                - security.openshift.io
+              resources:
+                - securitycontextconstraints
+              verbs:
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
+            - apiGroups:
+                - config.openshift.io
+              resources:
+                - clusterversions
+              verbs:
+                - get
+                - list
+                - watch
+            - apiGroups:
+                - storage.qumulo.com
+              resources:
+                - qumulodrivers
+              verbs:
+                - get
+                - list
+                - watch
+            - apiGroups:
+                - storage.qumulo.com
+              resources:
+                - qumulodrivers/status
+              verbs:
+                - get
+                - patch
+                - update
+      permissions:
+        - serviceAccountName: qumulo-cosi-csi-operator
+          rules:
+            - apiGroups:
+                - ""
+              resources:
+                - configmaps
+                - secrets
+                - serviceaccounts
+                - services
+              verbs:
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
+            - apiGroups:
+                - apps
+              resources:
+                - deployments
+                - daemonsets
+              verbs:
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
+            - apiGroups:
+                - coordination.k8s.io
+              resources:
+                - leases
+              verbs:
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
+      deployments:
+        - name: qumulo-cosi-csi-operator
+          label:
+            app.kubernetes.io/name: qumulo-cosi-csi-operator
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: qumulo-cosi-csi-operator
+            strategy:
+              type: Recreate
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: qumulo-cosi-csi-operator
+              spec:
+                serviceAccountName: qumulo-cosi-csi-operator
+                automountServiceAccountToken: true
+                securityContext:
+                  runAsNonRoot: true
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: manager
+                    image: ghcr.io/rsnedigar-cell/qumulo-cosi-csi-operator:1.0.0
+                    imagePullPolicy: IfNotPresent
+                    args:
+                      - --leader-elect
+                    resources:
+                      requests:
+                        cpu: 10m
+                        memory: 64Mi
+                      limits:
+                        memory: 256Mi
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop:
+                          - ALL
+                      readOnlyRootFilesystem: true
+                      runAsNonRoot: true
+                      seccompProfile:
+                        type: RuntimeDefault

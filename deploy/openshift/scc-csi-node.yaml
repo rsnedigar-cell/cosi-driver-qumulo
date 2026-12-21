@@ -1,0 +1,63 @@
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: qumulo-csi-node
+  labels:
+    app.kubernetes.io/name: qumulo-csi
+    app.kubernetes.io/component: scc
+    app.kubernetes.io/managed-by: qumulo-cosi-csi-operator
+  annotations:
+    kubernetes.io/description: >-
+      Dedicated least-privilege SCC for the Qumulo CSI node DaemonSet. Grants
+      only hostPath access for kubelet plugin and pod mount propagation,
+      bidirectional mount propagation, and CAP_SYS_ADMIN required to mount
+      NFS and SMB volumes. Controllers and COSI workloads must use
+      restricted-v2 and never this SCC.
+allowPrivilegedContainer: false
+allowPrivilegeEscalation: false
+allowHostDirVolumePlugin: true
+allowHostNetwork: true
+allowHostPorts: false
+allowHostPID: false
+allowHostIPC: false
+allowedCapabilities:
+  - SYS_ADMIN
+defaultAddCapabilities: []
+requiredDropCapabilities:
+  - ALL
+allowedFlexVolumes: []
+allowedUnsafeSysctls: []
+forbiddenSysctls:
+  - "*"
+readOnlyRootFilesystem: true
+runAsUser:
+  type: RunAsAny
+seLinuxContext:
+  type: MustRunAs
+  seLinuxOptions:
+    user: system_u
+    role: object_r
+    type: container_file_t
+    level: s0
+fsGroup:
+  type: RunAsAny
+supplementalGroups:
+  type: RunAsAny
+allowedHostPaths:
+  - pathPrefix: /var/lib/kubelet/plugins
+    readOnly: false
+  - pathPrefix: /var/lib/kubelet/plugins_registry
+    readOnly: false
+  - pathPrefix: /var/lib/kubelet/pods
+    readOnly: false
+volumes:
+  - configMap
+  - downwardAPI
+  - emptyDir
+  - hostPath
+  - projected
+  - secret
+priority: 10
+users:
+  - system:serviceaccount:qumulo-cosi:qumulo-csi-node
+groups: []
