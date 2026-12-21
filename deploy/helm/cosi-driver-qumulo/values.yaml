@@ -67,6 +67,15 @@ leaderElection:
   # because the sidecar always elects its Lease in the pod namespace and the
   # driver must share that same Lease.
   namespace: ""
+  # Optional holder-identity override. Empty uses POD_NAME, which is also the
+  # sidecar's identity and is the safe default for this single-replica design.
+  identity: ""
+  # Optional Go durations. Empty uses the driver's 15s/10s/2s defaults and
+  # preserves the default render. Keep leaseDuration > renewDeadline > 1.2 *
+  # retryPeriod when overriding these values.
+  leaseDuration: ""
+  renewDeadline: ""
+  retryPeriod: ""
 
 image:
   repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
@@ -261,6 +270,10 @@ csi:
   # for dual-key rotation (QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE/_ID).
   previousHandleKeySecret: ""
   previousHandleKeyId: ""
+  # Additional existing Secrets, each containing a verify-only previous key in
+  # `key`. Mounted only on the controller and rendered as the comma-separated
+  # QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES list. Never mount these on nodes.
+  handleVerificationKeySecrets: []
   # Optional next key used for overlapping controller-side handle rotation.
   nextHandleKeySecret: ""
   nextHandleKeyId: ""

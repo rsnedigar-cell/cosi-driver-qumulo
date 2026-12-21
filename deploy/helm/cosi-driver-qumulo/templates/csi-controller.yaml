@@ -289,6 +289,10 @@ spec:
               value: {{ .Values.csi.nextHandleKeyId | quote }}
             {{- end }}
             {{- end }}
+            {{- with .Values.csi.handleVerificationKeySecrets }}
+            - name: QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES
+              value: {{ include "cosi-driver-qumulo.handleVerificationKeyFiles" $ | quote }}
+            {{- end }}
             {{- if .Values.csi.tracing.enabled }}
             - name: QUMULO_CSI_ENABLE_TRACING
               value: "true"
@@ -362,6 +366,11 @@ spec:
               mountPath: /etc/qumulo/handle-key-next
               readOnly: true
             {{- end }}
+            {{- range $index, $secret := .Values.csi.handleVerificationKeySecrets }}
+            - name: verification-key-{{ $index }}
+              mountPath: /etc/qumulo/handle-verification-keys/{{ $index }}
+              readOnly: true
+            {{- end }}
             {{- if .Values.csi.previousHandleKeySecret }}
             - name: previous-handle-key
               mountPath: /etc/qumulo/handle-key-previous
@@ -398,6 +407,15 @@ spec:
           secret:
             secretName: {{ .Values.csi.nextHandleKeySecret }}
             defaultMode: 0440
+        {{- end }}
+        {{- range $index, $secret := .Values.csi.handleVerificationKeySecrets }}
+        - name: verification-key-{{ $index }}
+          secret:
+            secretName: {{ $secret | quote }}
+            defaultMode: 0440
+            items:
+              - key: key
+                path: key
         {{- end }}
         {{- if .Values.csi.previousHandleKeySecret }}
         - name: previous-handle-key

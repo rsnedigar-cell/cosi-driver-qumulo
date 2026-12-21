@@ -169,7 +169,11 @@ jobs:
           trap 'rm -rf "${out}"' EXIT
           for target in qumulo-cosi-driver qumulo-csi-driver qumulo-doctor; do
             go build -ldflags "-X main.version=${VERSION}" -o "${out}/${target}" "./cmd/${target}"
-            actual="$("${out}/${target}" --version)"
+            if ! actual="$("${out}/${target}" --version 2>&1)"; then
+              echo "::error::${target} --version failed; every release binary must support --version and report '${VERSION}'" >&2
+              echo "${actual}" >&2
+              exit 1
+            fi
             if [[ "${actual}" != "${VERSION}" ]]; then
               echo "::error::${target} --version reported '${actual}', want '${VERSION}'" >&2
               exit 1

@@ -85,6 +85,17 @@ Restores verify private copies before granting access. Budget for full
 REST read-back of both versions and check the
 [metadata and staging requirements](docs/csi.md#restore-fidelity-and-failure-limits).
 
+Enterprise journal/dataset, grant rotation/off-filesystem grants,
+guardrails/audit, REST resilience, OTLP tracing, multi-array/DR, floating-IP,
+and topology-capacity integrations are **opt-in preview**, not live-qualified
+production features. They are disabled by default where a switch exists, and a
+Helm value does not add runtime support to an older image. Local state has
+mandatory PVC/single-writer rules; multi-replica CSI requires qualified remote
+journal only. See [feature availability](docs/status.md#feature-availability-in-v1.0)
+and [persistence/HA requirements](docs/known-issues.md#enterprise-preview-persistence-and-ha).
+Zero-copy snapshots, durable per-file checkpoints, namespace identity, shared
+exports, mount profiles, and showback remain library-only.
+
 ## Use
 
 ```yaml
@@ -180,8 +191,9 @@ v1.0 includes S3 COSI plus Linux NFS/SMB CSI. Both drivers were validated
 end-to-end against live Qumulo Core 7.9.2.2: the full COSI lifecycle with
 application S3 PUT/GET, and CSI pods doing real IO through NFS 4.1, NFS 3,
 and encrypted SMB 3.1.1 mounts, including online expansion and full teardown.
-Remaining gaps, including library-only Wave B–F modules not linked into the
-shipped v1.0 binaries, are listed plainly in [docs/status.md](docs/status.md).
+Remaining gaps, the opt-in enterprise preview boundary, and library-only
+modules are listed plainly in [docs/status.md](docs/status.md). Do not extend
+the live core validation above to snapshots or enterprise preview features.
 
 ## License
 

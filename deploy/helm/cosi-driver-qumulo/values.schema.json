@@ -430,6 +430,7 @@
         "handleKeyId",
         "previousHandleKeySecret",
         "previousHandleKeyId",
+        "handleVerificationKeySecrets",
         "handleVerifyPubKeySecret",
         "openshift",
         "storageCapacity",
@@ -640,7 +641,6 @@
                   "items": {
                     "enum": [
                       "ReadWriteOnce",
-                      "ReadOnlyMany",
                       "ReadWriteMany",
                       "ReadWriteOncePod"
                     ]
@@ -922,6 +922,14 @@
         "previousHandleKeyId": {
           "type": "string"
         },
+        "handleVerificationKeySecrets": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "caConfigMapName": {
           "type": "string"
         },
@@ -1173,7 +1181,6 @@
               "items": {
                 "enum": [
                   "ReadWriteOnce",
-                  "ReadOnlyMany",
                   "ReadWriteMany",
                   "ReadWriteOncePod"
                 ]
@@ -1219,7 +1226,11 @@
       "required": [
         "enabled",
         "leaseName",
-        "namespace"
+        "namespace",
+        "identity",
+        "leaseDuration",
+        "renewDeadline",
+        "retryPeriod"
       ],
       "properties": {
         "enabled": {
@@ -1231,6 +1242,21 @@
         },
         "namespace": {
           "type": "string"
+        },
+        "identity": {
+          "type": "string"
+        },
+        "leaseDuration": {
+          "type": "string",
+          "pattern": "^$|^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
+        },
+        "renewDeadline": {
+          "type": "string",
+          "pattern": "^$|^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
+        },
+        "retryPeriod": {
+          "type": "string",
+          "pattern": "^$|^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*([1-9][0-9]*(\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)(ns|us|µs|μs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))*$"
         }
       },
       "additionalProperties": false

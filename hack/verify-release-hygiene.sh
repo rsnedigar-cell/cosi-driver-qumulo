@@ -46,19 +46,32 @@ def fail(message):
     sys.exit(1)
 
 
-def read_text(rel):
+def read_bytes(rel):
     path = os.path.join(root, rel)
     try:
         with open(path, "rb") as fh:
-            data = fh.read()
+            return fh.read()
     except OSError as exc:
         fail(f"cannot read {rel}: {exc}")
+
+
+def read_text(rel):
+    data = read_bytes(rel)
     if b"\x00" in data:
         return None
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return data.decode("utf-8", "ignore")
+
+
+def read_binary_strings(rel):
+    # A NUL byte is not permission to bypass the gate. Extract printable runs
+    # from generated objects, vendored archives, and other binary-looking files
+    # so embedded provider tokens, private keys, and lab addresses are scanned.
+    data = read_bytes(rel)
+    runs = re.findall(rb"[\t\n\r -~]{4,}", data)
+    return "\n".join(run.decode("ascii", "ignore") for run in runs)
 
 
 # ---------------------------------------------------------------------------
@@ -350,17 +363,43 @@ files = list_files()
 
 # ---------------------------------------------------------------------------
 # Internal address scan using an IP parser (RFC1918 and IPv6 ULA).
-# Pre-existing fixtures outside the release-hygiene lane are explicitly
-# enumerated below; any new or modified file is scanned.
+# Pre-existing fixtures are explicitly enumerated by path AND exact token;
+# there is no suffix, test-directory, generated, or vendored-code exemption.
+# Adding a different address to one of these files still fails the gate.
 # ---------------------------------------------------------------------------
 LEGACY_IP_TOKENS = {
     ".github/workflows/ci.yaml": {"10.0.0.0/8"},
+    "cmd/qumulo-doctor/main_test.go": {"10.99.88.77"},
     "deploy/csi/base/configmap.yaml": {"10.0.0.0/8"},
     "deploy/csi/base/storageclasses.yaml": {"10.0.0.0/8"},
     "deploy/helm/cosi-driver-qumulo/README.md": {"10.0.0.0/8"},
     "docs/csi.md": {"10.0.0.0/8", "10.20.0.0/16"},
     "hack/kind-e2e.sh": {"10.0.0.0/8"},
+    "internal/csidriver/backend_test.go": {"10.0.0.0/8"},
+    "internal/csidriver/config_test.go": {"10.0.0.0/8", "192.168.1.0/24"},
+    "internal/csidriver/driver_snapshot_test.go": {"10.0.0.0/8"},
+    "internal/csidriver/driver_test.go": {"10.0.0.0/8", "10.1.0.0/16"},
+    "internal/csidriver/handle_rotation_test.go": {"10.0.0.0/8"},
+    "internal/csidriver/namespace_identity_test.go": {"0.0.0.0/0"},
+    "internal/csidriver/restore_fake_test.go": {"10.0.0.0/8"},
+    "internal/csidriver/restore_owner_test.go": {"10.0.0.0/8"},
+    "internal/csidriver/restore_wire_test.go": {"10.0.0.0/8"},
+    "internal/csidriver/shared_export_test.go": {"10.0.0.0/16", "192.168.0.0/24"},
+    "internal/doctor/doctor_test.go": {"10.0.0.5", "10.1.2.3", "10.11.12.13", "10.20.30.40", "172.16.5.6", "192.168.1.50", "192.168.99.10"},
+    "internal/driver/teardown_ownership_test.go": {"10.0.0.0/8"},
+    "internal/naming/naming_test.go": {"192.168.0.1"},
+    "internal/observability/tracing_test.go": {"10.1.2.3", "10.10.10.10", "10.20.30.40", "192.168.5.6"},
+    "internal/qumulo/nfs_test.go": {"10.0.0.0/24", "10.0.1.0/24", "192.168.0.0/16"},
+    "internal/qumulo/policy_test.go": {"10.0.0.0/8"},
+    "internal/qumulo/smb_test.go": {"10.0.0.0/24"},
+    "test/fake_qumulo/csi_restore_test.go": {"10.0.0.0/8"},
+    "test/fake_qumulo/server_test.go": {"10.0.0.0/8"},
+    "test/release_hygiene_test.go": {"10.0.0.0/8", "10.11.12.13", "10.99.4.3", "172.16.5.0/24", "192.168.4.20", "fc00::/7", "fd12:3456:789a::1"},
 }
+
+# Synthetic key blocks in this one test are redaction fixtures. Every other
+# path, including other _test.go files, is checked for private-key material.
+LEGACY_PRIVATE_KEY_FILES = {"internal/doctor/doctor_test.go"}
 rfc1918_nets = [
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -401,7 +440,9 @@ def flag_common_address(candidate):
 
 
 def skip_ip_scan(rel):
-    return rel.endswith("_test.go") or rel.startswith("test/")
+    # Kept as a named policy hook for readability at the call site. No path is
+    # categorically exempt; only LEGACY_IP_TOKENS can allow an exact fixture.
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -604,6 +645,17 @@ def scan_secret_line(rel, lineno, line):
     check_secret_assignment(rel, lineno, m.group(1), m.group(2).strip())
 
 
+def generated_or_vendored(rel):
+    normalized = "/" + rel.replace("\\", "/").lower()
+    base = normalized.rsplit("/", 1)[-1]
+    return (
+        "/vendor/" in normalized
+        or "/generated/" in normalized
+        or base.endswith((".pb.go", ".pb.gw.go", ".gen.go", ".generated.go", "_generated.go", ".sqlc.go"))
+        or base.startswith("zz_generated")
+    )
+
+
 def scan_secret_lines(rel, text):
     lines = text.splitlines()
     idx = 0
@@ -680,7 +732,7 @@ for rel in files:
         fail(f"tracked file is not readable: {rel}")
     text = read_text(rel)
     if text is None:
-        continue
+        text = read_binary_strings(rel)
     scanned += 1
 
     if not skip_ip_scan(rel):
@@ -705,12 +757,12 @@ for rel in files:
         if regex.search(text):
             fail(f"potential {label} found in {rel}")
 
-    if not rel.endswith("_test.go") and private_key_re.search(text):
+    if rel not in LEGACY_PRIVATE_KEY_FILES and private_key_re.search(text):
         fail(f"private key block found in {rel}")
 
     scan_k8s_secret(rel, text)
 
-    if not (rel.endswith("_test.go") or rel.endswith(".go") or rel.endswith(".sh")):
+    if generated_or_vendored(rel) or not (rel.endswith("_test.go") or rel.endswith(".go") or rel.endswith(".sh")):
         scan_secret_lines(rel, text)
 
 if scanned == 0:

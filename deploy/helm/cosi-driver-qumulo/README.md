@@ -115,6 +115,70 @@ at `/readyz`. Change them together with `--set metrics.port=9090`, or disable
 the metrics Service and HTTP probes with `--set metrics.enabled=false`. For immutable deployments,
 set `image.digest=sha256:...`; a digest takes precedence over `image.tag`.
 
+## Opt-in enterprise preview and durable state
+
+Enterprise integrations are **preview, disabled by default, and not
+live-qualified**. A chart value is not a promise that an older image consumes
+the corresponding variable. Use a release image with the documented runtime
+wiring and qualify the exact Core/Kubernetes deployment before production use.
+The principal values are:
+
+| Helm value | Environment rendered when enabled | Notes |
+|---|---|---|
+| `cosi.requireGrantKey` | `QUMULO_COSI_REQUIRE_GRANT_KEY` | Require a dedicated `grant.key`; keep the key stable. |
+| `cosi.grpcReflection` | `QUMULO_COSI_ENABLE_GRPC_REFLECTION` | Debugging only; default off. |
+| `cosi.legacyBucketBindings` | `QUMULO_LEGACY_BUCKET_BINDINGS` | Migration-only JSON binding configuration. |
+| `cosi.grantRotation.enabled` | `QUMULO_COSI_ENABLE_GRANT_ROTATION`, `QUMULO_COSI_GRANT_ROTATION_STATE_DIR` | Preview; requires `cosi.persistence.enabled=true`. |
+| `cosi.grantSecretStore.enabled` | `QUMULO_COSI_GRANT_SECRET_FILE_DIR` | File-backed grants on the COSI PVC, not `emptyDir`. |
+| `cosi.guardrails.enabled`, `.profile` | `QUMULO_COSI_ENABLE_GUARDRAILS`, `QUMULO_COSI_GUARDRAIL_PROFILE` | Preview policy checks; does not replace live policy qualification. |
+| `cosi.audit.enabled`, `.signingKeySecret` | `QUMULO_COSI_ENABLE_AUDIT`, `QUMULO_COSI_AUDIT_FILE`, `QUMULO_COSI_AUDIT_SIGNING_KEY_FILE` | Requires the COSI PVC and an existing Secret containing `key`. |
+| `cosi.tracing.enabled`, `csi.tracing.enabled` | `QUMULO_COSI_ENABLE_TRACING`, `QUMULO_CSI_ENABLE_TRACING`, respective `*_TRACE_EXPORTER` | `otlp` requires an endpoint; `memory` is local debugging only. |
+| `telemetry.otlpEndpoint`, `.otlpTracesEndpoint`, `.otlpHeaders`, `.otlpTimeout`, `.serviceName` | Standard `OTEL_EXPORTER_OTLP_*` and `OTEL_SERVICE_NAME` | Timeout is milliseconds. Protect any credentials in headers and never commit them. |
+| `qumulo.rest.cache.enabled`, `.breaker.enabled`, `.admission.enabled` | `QUMULO_REST_ENABLE_CACHE`, `QUMULO_REST_ENABLE_BREAKER`, `QUMULO_REST_ENABLE_ADMISSION`, optional `QUMULO_REST_CACHE_TTL` | Shared COSI/CSI resilience preview. Strict-consistency reads are not cached. |
+| `qumulo.secretNamespaces` | `QUMULO_SECRET_NAMESPACES` | Additional COSI Secret-read namespaces; review the existing Secret RBAC before broadening it. |
+| `csi.enterprise.journal.enabled`, `.remoteDir` | `QUMULO_CSI_ENABLE_JOURNAL`, `QUMULO_CSI_JOURNAL_REMOTE_DIR` | Local state needs one PVC-backed replica; remote-only HA needs qualified conditional writes. |
+| `csi.enterprise.dataset.enabled` | `QUMULO_CSI_ENABLE_DATASET` | Local durable writer; exactly one PVC-backed replica. |
+| `csi.enterprise.multiArray.enabled` | `QUMULO_CSI_ENABLE_MULTI_ARRAY` | Preview only; cannot be combined with unverified node handles. |
+| `csi.floatingIPs` | `QUMULO_CSI_FLOATING_IPS` on nodes | Literal IP list; empty preserves static endpoint/data-server mounts. |
+| `csi.handleVerificationKeySecrets` | `QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES` | Existing `key` Secrets mounted only on the controller for overlapping verification. |
+| `csi.nextHandleKeySecret`, `.nextHandleKeyId` | `QUMULO_CSI_HANDLE_NEXT_KEY_FILE`, `QUMULO_CSI_HANDLE_NEXT_KEY_ID` | Controller-only next-key preload; it does not rotate node public keys automatically. |
+
+The optional COSI leader timings `leaderElection.leaseDuration`,
+`renewDeadline`, and `retryPeriod` map to their corresponding
+`QUMULO_LEADER_ELECTION_*` variables. Empty defaults preserve the driver's
+15s/10s/2s settings. The COSI Deployment remains exactly one `Recreate`
+replica; these timings do not make independent multi-replica writers safe.
+
+### State and HA requirements
+
+- COSI grant rotation, file-backed grants, and audit each require
+  `cosi.persistence.enabled=true`. The chart creates a PVC unless
+  `cosi.persistence.existingClaim` is set, mounts it at `/var/lib/qumulo-cosi`,
+  and fails rendering if any of those features is enabled without it. COSI is
+  already one `Recreate` replica. Back up the PVC and audit signing key.
+- Local CSI journal/dataset state requires
+  `csi.controller.persistence.enabled=true` and
+  `csi.controller.replicaCount=1`. The chart creates a PVC unless
+  `existingClaim` is set, mounts it at `/var/lib/qumulo-csi`, uses `Recreate`,
+  and rejects multi-replica local state.
+- More than one CSI replica is allowed only with journal remote mode:
+  `csi.enterprise.journal.remoteDir=/absolute/array/path`, dataset and local
+  persistence disabled, and `qumulo.policyIfMatchVerified=true` after testing
+  stale `If-Match` rejection on the exact Core build. This is not a substitute
+  for end-to-end failover qualification.
+- PVC access modes must be writable. `ReadOnlyMany` is rejected. Do not run
+  multiple local writers on a shared claim. Without enterprise local state,
+  the controller's bounded `emptyDir` at `/var/lib/qumulo-csi` is scratch only.
+- The chart does not back up claims, migrate existing scratch state, encrypt a
+  StorageClass, or provision the audit signing Secret. Those are explicit
+  operational prerequisites.
+
+`csi.storageCapacity=true` (the default for the enterprise-wired image) keeps
+`CSIDriver.spec.storageCapacity`, provisioner `--enable-capacity=true`, and
+`csistoragecapacities` RBAC aligned. Set it to `false` for an older/custom
+image without topology/quota-aware `GET_CAPACITY`; the chart alone cannot
+supply that RPC.
+
 ## NFS and SMB CSI
 
 The same image also contains the `file.qumulo.com` CSI driver and the NFS/CIFS
@@ -200,11 +264,17 @@ When `metrics.enabled=true` the CSI node container also listens on
 declares the `metrics` containerPort used by the node metrics Service and
 ServiceMonitor.
 
-On OpenShift, set `podSecurity.omitFixedIDs=true` (or the CSI-scoped alias
-`csi.openshift.omitFixedIDs=true`) to omit the pinned
-`runAsUser`/`runAsGroup`/`fsGroup` `65532` fields from the COSI and CSI
-controller pods so `restricted-v2` can inject the namespace SCC identity.
-See [deploy/openshift/README.md](../../openshift/README.md).
+On OpenShift, `openshift.autoDetect=true` uses Helm's ordinary API discovery
+for `security.openshift.io/v1` and omits the pinned
+`runAsUser`/`runAsGroup`/`fsGroup` `65532` fields from COSI and CSI controller
+pods so `restricted-v2` can inject the namespace SCC identity. It does not read
+SCC objects or require cluster-admin. For offline rendering, pass
+`--api-versions security.openshift.io/v1` or set `openshift.force=true`; the
+manual overrides `podSecurity.omitFixedIDs=true` and
+`csi.openshift.omitFixedIDs=true` remain available. Leave
+`csi.node.seLinuxOptions` empty for SCC-assigned labeling unless site policy
+requires an explicit accepted context. See
+[deploy/openshift/README.md](../../openshift/README.md).
 
 The quota alerts and Grafana namespace-quota panel use
 `qumulo_namespace_*` showback series that the shipped binary does not emit.

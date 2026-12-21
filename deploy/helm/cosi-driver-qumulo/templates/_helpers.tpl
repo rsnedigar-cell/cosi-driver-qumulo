@@ -146,6 +146,16 @@ the namespace-assigned identity. */ -}}
 {{- printf "%s-csi-state" $prefix -}}
 {{- end -}}
 
+{{- /* Controller-only verify-only key files, in the same stable order as the
+Secret list used for their mounts. */ -}}
+{{- define "cosi-driver-qumulo.handleVerificationKeyFiles" -}}
+{{- $paths := list -}}
+{{- range $index, $secret := .Values.csi.handleVerificationKeySecrets -}}
+{{- $paths = append $paths (printf "/etc/qumulo/handle-verification-keys/%d/key" $index) -}}
+{{- end -}}
+{{- join "," $paths -}}
+{{- end -}}
+
 {{- /* Rendered only when a component tracing opt-in is enabled. */ -}}
 {{- define "cosi-driver-qumulo.telemetryEnv" -}}
 {{- with .Values.telemetry.otlpEndpoint }}

@@ -109,12 +109,14 @@ destructive cleanup is reserved for roots the driver provably created.
    the record to the bucket, username and auth ID. The wrapping key uses
    HKDF-SHA256 with the required `grant.key`. Core never needs to return an
    existing secret.
-6. v1.0 issues one S3 access key per account without automatic rotation.
-   A retried Grant replays the saved encrypted record and returns the same
-   credential pair. A lost Core key response can leave an unrecorded extra
+6. By default v1.0 issues one S3 access key per account without automatic
+   rotation. A retried Grant replays the saved encrypted record and returns the
+   same credential pair. A lost Core key response can leave an unrecorded extra
    active key; it requires operator recovery. The v0.2.2 sidecar can keep its
-   create-only Secret. The two-key rotation and off-filesystem grant store
-   modules are library-only and not linked in v1.0.
+   create-only Secret. Two-key rotation and the off-filesystem grant store are
+   opt-in preview integrations, not this default flow and not live-qualified;
+   their local state requires the single-replica COSI PVC documented in
+   [known-issues.md](known-issues.md#enterprise-preview-persistence-and-ha).
 
 Revoke uses the account's immutable identity: delete keys → remove policy Sid
 → drop the ACE → delete the original `cosi-*` user and its replay record. A missing original

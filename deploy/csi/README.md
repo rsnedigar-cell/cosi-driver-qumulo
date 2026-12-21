@@ -133,7 +133,18 @@ handle signing key — only the `qumulo-csi-handle-verify-pubkey` Secret. The
 controller mounts the REST Secret and signing key directly. Automatic token mounts are disabled there too: only the
 provisioner and resizer receive an explicitly projected, short-lived API token;
 the Qumulo driver and liveness container do not. API permissions are limited to
-provisioning, expansion, events, and a namespace-scoped leader-election Lease.
+provisioning, expansion, events, CSIStorageCapacity publication, and a
+namespace-scoped leader-election Lease. `CSIDriver.spec.storageCapacity=true`,
+the provisioner's `--enable-capacity=true`, and `csistoragecapacities` RBAC
+are aligned; use them only with an image containing topology/quota-aware
+`GET_CAPACITY` wiring, not a whole-cluster-free-space fallback.
+
+The controller's read-only root filesystem has a bounded writable
+`/var/lib/qumulo-csi` `emptyDir`. In this two-replica base it is scratch only.
+Do not enable local journal/dataset state here. Helm enforces a durable
+single-replica `Recreate` PVC design for local enterprise state, or a
+multi-replica remote-journal-only design with qualified conditional writes;
+see [enterprise persistence and HA](../../docs/known-issues.md#enterprise-preview-persistence-and-ha).
 
 SMB mount credentials are written only to a size-limited in-memory volume for
 the duration of the mount call and are never stored in the host filesystem.

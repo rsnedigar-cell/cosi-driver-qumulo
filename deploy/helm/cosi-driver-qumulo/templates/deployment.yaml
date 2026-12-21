@@ -8,6 +8,9 @@
 {{- if and $cosiState (not .Values.cosi.persistence.enabled) }}
 {{- fail "COSI grant rotation, grant secret storage, and audit require durable state: set cosi.persistence.enabled=true (a PVC); emptyDir is not permitted" }}
 {{- end }}
+{{- if and .Values.cosi.audit.enabled (not .Values.cosi.audit.signingKeySecret) }}
+{{- fail "cosi.audit.enabled=true requires cosi.audit.signingKeySecret naming an existing Secret with a `key` entry" }}
+{{- end }}
 {{- if and .Values.cosi.tracing.enabled (eq .Values.cosi.tracing.exporter "otlp") (not (or .Values.telemetry.otlpEndpoint .Values.telemetry.otlpTracesEndpoint)) }}
 {{- fail "cosi.tracing.exporter=otlp requires telemetry.otlpEndpoint or telemetry.otlpTracesEndpoint" }}
 {{- end }}
@@ -130,6 +133,22 @@ spec:
               value: {{ .Values.leaderElection.leaseName | quote }}
             - name: QUMULO_LEADER_ELECTION_NAMESPACE
               value: {{ default .Release.Namespace .Values.leaderElection.namespace | quote }}
+            {{- with .Values.leaderElection.identity }}
+            - name: QUMULO_LEADER_ELECTION_IDENTITY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.leaderElection.leaseDuration }}
+            - name: QUMULO_LEADER_ELECTION_LEASE_DURATION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.leaderElection.renewDeadline }}
+            - name: QUMULO_LEADER_ELECTION_RENEW_DEADLINE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.leaderElection.retryPeriod }}
+            - name: QUMULO_LEADER_ELECTION_RETRY_PERIOD
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.qumulo.credentialsSecretName }}
             - name: QUMULO_CREDENTIALS_SECRET_NAME
               value: {{ .Values.qumulo.credentialsSecretName | quote }}

@@ -226,9 +226,13 @@ credential pair instead of minting a new key. Existing workload keys remain
 active. Revocation using the immutable account ID can still clean up without
 the encryption key. Rotate workload credentials by creating a separate
 BucketAccess, switching consumers and revoking the old access. The
-off-filesystem grant store and two-key rotation modules are present as
-library code but are not linked into the shipped v1.0 binaries; see
-[Feature availability in v1.0](status.md#feature-availability-in-v1.0).
+off-filesystem grant store and two-key rotation are **opt-in preview**, not the
+default path and not live-qualified. They require
+`cosi.persistence.enabled=true` (a writable PVC) and the single-replica COSI
+Deployment; the chart refuses `emptyDir` state. Back up that PVC and verify
+credential replay/recovery on the exact image before enabling either preview.
+See [Feature availability in v1.0](status.md#feature-availability-in-v1.0) and
+[enterprise persistence and HA](known-issues.md#enterprise-preview-persistence-and-ha).
 
 ### Qualify policy writes
 
@@ -306,6 +310,16 @@ helm install qumulo-cosi deploy/helm/cosi-driver-qumulo \
 ```
 
 Helm does not create the credentials Secret. Complete step 6 first.
+
+Enterprise grant rotation/off-filesystem grants, guardrails/audit, REST
+resilience, tracing, and CSI journal/dataset/multi-array/floating-IP settings
+are opt-in preview and default off. They are not covered by the live core
+qualification above. Before enabling them, read the
+[chart enterprise matrix](../deploy/helm/cosi-driver-qumulo/README.md#opt-in-enterprise-preview-and-durable-state)
+and [persistence/HA requirements](known-issues.md#enterprise-preview-persistence-and-ha).
+In particular, COSI grant/audit state requires a PVC, local CSI journal/dataset
+state requires one `Recreate` PVC-backed replica, and multi-replica CSI is
+restricted to qualified remote-journal-only operation.
 
 ### Add NFS and SMB CSI
 

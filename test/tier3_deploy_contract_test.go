@@ -474,6 +474,276 @@ func TestReleaseWorkflowHardeningContract(t *testing.T) {
 	}
 }
 
+func TestEnterpriseHelmStateAndEnvironmentContract(t *testing.T) {
+	root := repoRoot(t)
+	chartRel := "deploy/helm/cosi-driver-qumulo"
+	values := readYAMLMap(t, filepath.Join(root, chartRel, "values.yaml"))
+	cosi := mapField(t, values, "cosi")
+	for _, key := range []string{"requireGrantKey", "grpcReflection"} {
+		if cosi[key] != false {
+			t.Errorf("cosi.%s default = %v, want false", key, cosi[key])
+		}
+	}
+	for _, key := range []string{"grantRotation", "grantSecretStore", "guardrails", "audit", "tracing"} {
+		if enabled := mapField(t, cosi, key)["enabled"]; enabled != false {
+			t.Errorf("cosi.%s.enabled default = %v, want false", key, enabled)
+		}
+	}
+	if mapField(t, cosi, "persistence")["enabled"] != false {
+		t.Error("cosi.persistence must be opt-in")
+	}
+	csi := mapField(t, values, "csi")
+	enterprise := mapField(t, csi, "enterprise")
+	for _, key := range []string{"journal", "dataset", "multiArray"} {
+		if enabled := mapField(t, enterprise, key)["enabled"]; enabled != false {
+			t.Errorf("csi.enterprise.%s.enabled default = %v, want false", key, enabled)
+		}
+	}
+	if csi["storageCapacity"] != true {
+		t.Errorf("csi.storageCapacity default = %v, want true with topology-aware capacity wiring", csi["storageCapacity"])
+	}
+	if got := sliceField(t, csi, "floatingIPs"); len(got) != 0 {
+		t.Errorf("csi.floatingIPs default = %v, want empty", got)
+	}
+	if got := sliceField(t, csi, "handleVerificationKeySecrets"); len(got) != 0 {
+		t.Errorf("csi.handleVerificationKeySecrets default = %v, want empty", got)
+	}
+
+	schemaBytes, err := os.ReadFile(filepath.Join(root, chartRel, "values.schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(schemaBytes, &schema); err != nil {
+		t.Fatalf("values.schema.json invalid: %v", err)
+	}
+	properties := mapField(t, schema, "properties")
+	csiSchema := mapField(t, properties, "csi")
+	csiProperties := mapField(t, csiSchema, "properties")
+	for _, key := range []string{"floatingIPs", "enterprise", "tracing", "handleVerificationKeySecrets", "nextHandleKeySecret", "nextHandleKeyId"} {
+		if _, ok := csiProperties[key]; !ok {
+			t.Errorf("schema missing csi.%s", key)
+		}
+	}
+	cosiProperties := mapField(t, mapField(t, properties, "cosi"), "properties")
+	for _, key := range []string{"requireGrantKey", "grantRotation", "grantSecretStore", "guardrails", "audit", "tracing", "persistence"} {
+		if _, ok := cosiProperties[key]; !ok {
+			t.Errorf("schema missing cosi.%s", key)
+		}
+	}
+	telemetryProperties := mapField(t, mapField(t, properties, "telemetry"), "properties")
+	for _, key := range []string{"otlpEndpoint", "otlpTracesEndpoint", "otlpHeaders", "otlpTimeout", "serviceName"} {
+		if _, ok := telemetryProperties[key]; !ok {
+			t.Errorf("schema missing telemetry.%s", key)
+		}
+	}
+	if strings.Contains(string(schemaBytes), "ReadOnlyMany") {
+		t.Error("writable enterprise state PVCs must reject ReadOnlyMany")
+	}
+
+	controller := readRepoFile(t, root, chartRel+"/templates/csi-controller.yaml")
+	for _, want := range []string{
+		"QUMULO_CSI_JOURNAL_REMOTE_DIR",
+		"QUMULO_CSI_ENABLE_JOURNAL",
+		"QUMULO_CSI_ENABLE_DATASET",
+		"QUMULO_CSI_ENABLE_MULTI_ARRAY",
+		"QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES",
+		"mountPath: /var/lib/qumulo-csi",
+		"persistentVolumeClaim:",
+		"type: Recreate",
+		"requires csi.controller.replicaCount=1",
+		"qumulo.policyIfMatchVerified=true",
+	} {
+		if !strings.Contains(controller, want) {
+			t.Errorf("CSI controller template missing %q", want)
+		}
+	}
+	node := readRepoFile(t, root, chartRel+"/templates/csi-node.yaml")
+	for _, want := range []string{"QUMULO_CSI_FLOATING_IPS", "QUMULO_CSI_ENABLE_MULTI_ARRAY", "seLinuxOptions:"} {
+		if !strings.Contains(node, want) {
+			t.Errorf("CSI node template missing %q", want)
+		}
+	}
+	deployment := readRepoFile(t, root, chartRel+"/templates/deployment.yaml")
+	for _, want := range []string{
+		"QUMULO_COSI_REQUIRE_GRANT_KEY",
+		"QUMULO_COSI_GRANT_ROTATION_STATE_DIR",
+		"QUMULO_COSI_GRANT_SECRET_FILE_DIR",
+		"QUMULO_COSI_AUDIT_FILE",
+		"QUMULO_COSI_ENABLE_GUARDRAILS",
+		"cosi.persistence.enabled=true (a PVC); emptyDir is not permitted",
+	} {
+		if !strings.Contains(deployment, want) {
+			t.Errorf("COSI Deployment template missing %q", want)
+		}
+	}
+	helpers := readRepoFile(t, root, chartRel+"/templates/_helpers.tpl")
+	for _, want := range []string{"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", `.Capabilities.APIVersions.Has "security.openshift.io/v1"`, ".Values.openshift.force"} {
+		if !strings.Contains(helpers, want) {
+			t.Errorf("Helm helpers missing %q", want)
+		}
+	}
+	if driver := readRepoFile(t, root, chartRel+"/templates/csi-driver.yaml"); !strings.Contains(driver, "storageCapacity: {{ .Values.csi.storageCapacity }}") {
+		t.Error("Helm CSIDriver storageCapacity is not configurable")
+	}
+	if rbac := readRepoFile(t, root, chartRel+"/templates/csi-rbac.yaml"); !strings.Contains(rbac, "csistoragecapacities") {
+		t.Error("storageCapacity RBAC is missing csistoragecapacities")
+	}
+	if !strings.Contains(controller, "--enable-capacity") {
+		t.Error("storageCapacity provisioner flag is missing")
+	}
+	baseDriver := readYAMLMap(t, filepath.Join(root, "deploy/csi/base/csidriver.yaml"))
+	if mapField(t, baseDriver, "spec")["storageCapacity"] != true {
+		t.Error("Kustomize CSIDriver storageCapacity must be true with topology-aware capacity wiring")
+	}
+	baseController := readRepoFile(t, root, "deploy/csi/base/controller.yaml")
+	for _, want := range []string{"--enable-capacity=true", "mountPath: /var/lib/qumulo-csi"} {
+		if !strings.Contains(baseController, want) {
+			t.Errorf("Kustomize CSI controller missing %q", want)
+		}
+	}
+
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Log("helm unavailable; static chart/schema contracts checked, render checks skipped")
+		return
+	}
+	chart := filepath.Join(root, chartRel)
+	render := func(extra ...string) (string, error) {
+		t.Helper()
+		args := []string{
+			"template", "enterprise", chart, "--namespace", "qumulo-cosi",
+			"--set", "qumulo.endpoint=qumulo.example.com",
+			"--set", "csi.enabled=true",
+			"--set-string", "csi.allowedNetworks[0]=192.0.2.0/24",
+			"--set", "csi.storageClasses.smb.credentialsSecret=qumulo-smb-credentials",
+		}
+		args = append(args, extra...)
+		cmd := exec.Command(helm, args...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	mustRender := func(extra ...string) string {
+		t.Helper()
+		out, err := render(extra...)
+		if err != nil {
+			t.Fatalf("helm template failed: %v\n%s", err, out)
+		}
+		return out
+	}
+
+	defaultRender := mustRender()
+	for _, unwanted := range []string{
+		"QUMULO_COSI_ENABLE_GRANT_ROTATION",
+		"QUMULO_COSI_ENABLE_AUDIT",
+		"QUMULO_COSI_REQUIRE_GRANT_KEY",
+		"QUMULO_CSI_ENABLE_JOURNAL",
+		"QUMULO_CSI_ENABLE_DATASET",
+		"QUMULO_CSI_ENABLE_MULTI_ARRAY",
+		"QUMULO_CSI_FLOATING_IPS",
+		"QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES",
+		"OTEL_EXPORTER_OTLP_ENDPOINT",
+		"QUMULO_LEADER_ELECTION_LEASE_DURATION",
+		"kind: PersistentVolumeClaim",
+	} {
+		if strings.Contains(defaultRender, unwanted) {
+			t.Errorf("default render unexpectedly contains %s", unwanted)
+		}
+	}
+	for _, want := range []string{"storageCapacity: true", "--enable-capacity=true", "mountPath: /var/lib/qumulo-csi"} {
+		if !strings.Contains(defaultRender, want) {
+			t.Errorf("default render missing %s", want)
+		}
+	}
+
+	localState := mustRender(
+		"--set", "cosi.requireGrantKey=true",
+		"--set", "cosi.grantRotation.enabled=true",
+		"--set", "cosi.grantSecretStore.enabled=true",
+		"--set", "cosi.guardrails.enabled=true",
+		"--set", "cosi.audit.enabled=true",
+		"--set", "cosi.persistence.enabled=true",
+		"--set", "cosi.tracing.enabled=true",
+		"--set", "cosi.tracing.exporter=otlp",
+		"--set", "csi.enterprise.journal.enabled=true",
+		"--set", "csi.enterprise.dataset.enabled=true",
+		"--set", "csi.controller.persistence.enabled=true",
+		"--set", "csi.controller.replicaCount=1",
+		"--set-string", "csi.floatingIPs[0]=192.0.2.10",
+		"--set", "csi.handleVerificationKeySecrets[0]=qumulo-old-handle-key",
+		"--set", "csi.tracing.enabled=true",
+		"--set", "csi.tracing.exporter=otlp",
+		"--set", "telemetry.otlpEndpoint=http://otel.example.com:4318",
+		"--set", "qumulo.rest.cache.enabled=true",
+		"--set", "qumulo.rest.breaker.enabled=true",
+		"--set", "qumulo.rest.admission.enabled=true",
+	)
+	for _, want := range []string{
+		"QUMULO_COSI_REQUIRE_GRANT_KEY",
+		"QUMULO_COSI_GRANT_ROTATION_STATE_DIR",
+		"QUMULO_COSI_GRANT_SECRET_FILE_DIR",
+		"QUMULO_COSI_AUDIT_FILE",
+		"QUMULO_COSI_ENABLE_GUARDRAILS",
+		"QUMULO_CSI_ENABLE_JOURNAL",
+		"QUMULO_CSI_ENABLE_DATASET",
+		"QUMULO_CSI_FLOATING_IPS",
+		"QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES",
+		"/etc/qumulo/handle-verification-keys/0/key",
+		"OTEL_EXPORTER_OTLP_ENDPOINT",
+		"QUMULO_REST_ENABLE_CACHE",
+		"QUMULO_REST_ENABLE_BREAKER",
+		"QUMULO_REST_ENABLE_ADMISSION",
+		"persistentVolumeClaim:",
+		"type: Recreate",
+	} {
+		if !strings.Contains(localState, want) {
+			t.Errorf("enterprise local-state render missing %s", want)
+		}
+	}
+	if got := strings.Count(localState, "kind: PersistentVolumeClaim"); got != 2 {
+		t.Errorf("enterprise local-state render PVC count = %d, want COSI plus CSI", got)
+	}
+
+	remoteHA := mustRender(
+		"--set", "csi.enterprise.journal.enabled=true",
+		"--set", "csi.enterprise.journal.remoteDir=/k8s-volumes/.qumulo-csi-journal",
+		"--set", "qumulo.policyIfMatchVerified=true",
+	)
+	if !strings.Contains(remoteHA, "QUMULO_CSI_JOURNAL_REMOTE_DIR") || strings.Contains(remoteHA, "kind: PersistentVolumeClaim") {
+		t.Error("remote-journal-only HA must not require a local state PVC")
+	}
+
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"local journal ephemeral":        {[]string{"--set", "csi.enterprise.journal.enabled=true"}, "durable state"},
+		"local dataset ephemeral":        {[]string{"--set", "csi.enterprise.dataset.enabled=true"}, "durable state"},
+		"local PVC multi replica":        {[]string{"--set", "csi.controller.persistence.enabled=true"}, "replicaCount=1"},
+		"dataset multi replica":          {[]string{"--set", "csi.enterprise.dataset.enabled=true", "--set", "csi.controller.persistence.enabled=true"}, "replicaCount=1"},
+		"remote journal unverified":      {[]string{"--set", "csi.enterprise.journal.enabled=true", "--set", "csi.enterprise.journal.remoteDir=/k8s-volumes/.journal"}, "policyIfMatchVerified=true"},
+		"multi array unverified handles": {[]string{"--set", "csi.enterprise.multiArray.enabled=true", "--set", "csi.allowUnverifiedNodeHandles=true"}, "cannot be combined"},
+		"COSI grant ephemeral":           {[]string{"--set", "cosi.grantRotation.enabled=true"}, "durable state"},
+		"COSI audit ephemeral":           {[]string{"--set", "cosi.audit.enabled=true"}, "durable state"},
+		"OTLP missing endpoint":          {[]string{"--set", "cosi.tracing.enabled=true", "--set", "cosi.tracing.exporter=otlp"}, "otlpEndpoint"},
+		"read only state":                {[]string{"--set", "csi.controller.persistence.enabled=true", "--set", "csi.controller.replicaCount=1", "--set", "csi.controller.persistence.accessModes[0]=ReadOnlyMany"}, ""},
+	} {
+		out, err := render(tc.args...)
+		if err == nil || (tc.want != "" && !strings.Contains(out, tc.want)) {
+			t.Errorf("%s render did not fail with %q (err=%v):\n%s", name, tc.want, err, out)
+		}
+	}
+
+	openShift := mustRender("--api-versions", "security.openshift.io/v1")
+	if strings.Contains(openShift, "runAsUser: 65532") || strings.Contains(openShift, "runAsGroup: 65532") || strings.Contains(openShift, "fsGroup: 65532") {
+		t.Error("OpenShift API detection must omit fixed controller IDs for restricted-v2")
+	}
+	forcedOpenShift := mustRender("--set", "openshift.force=true")
+	if strings.Contains(forcedOpenShift, "runAsUser: 65532") {
+		t.Error("openshift.force=true must support offline restricted-v2 renders")
+	}
+}
+
 func TestObservabilityChartContract(t *testing.T) {
 	root := repoRoot(t)
 	nodeTemplate := readRepoFile(t, root, "deploy/helm/cosi-driver-qumulo/templates/csi-node.yaml")

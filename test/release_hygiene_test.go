@@ -650,6 +650,134 @@ func TestReleaseWorkflow(t *testing.T) {
 	}
 }
 
+func TestReleaseVersionGateBuildsAndChecksAllBinaries(t *testing.T) {
+	_, doc := parseReleaseWorkflow(t)
+	steps := jobSteps(t, jobMap(t, doc, "validate-tag"), "validate-tag")
+	doctorSource := stepRunByName(t, steps, "Verify doctor source version alignment")
+	builtVersions := stepRunByName(t, steps, "Verify built binary version output")
+
+	for _, target := range []string{"qumulo-cosi-driver", "qumulo-csi-driver", "qumulo-doctor"} {
+		if !strings.Contains(builtVersions, target) {
+			t.Errorf("built binary version gate does not loop over %s", target)
+		}
+	}
+	for _, want := range []string{"go build -ldflags", "-X main.version=${VERSION}", "--version", `if [[ "${actual}" != "${VERSION}" ]]`} {
+		if !strings.Contains(builtVersions, want) {
+			t.Errorf("built binary version gate missing %q", want)
+		}
+	}
+
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not available")
+	}
+	newFixture := func() string {
+		t.Helper()
+		dir := t.TempDir()
+		writeFixtureFile(t, dir, "go.mod", "module versionfixture\n\ngo 1.23\n")
+		program := `package main
+import (
+    "fmt"
+    "os"
+)
+var version = "0.2.0"
+func main() {
+    if len(os.Args) == 2 && os.Args[1] == "--version" {
+        fmt.Println(version)
+        return
+    }
+    os.Exit(2)
+}
+`
+		for _, target := range []string{"qumulo-cosi-driver", "qumulo-csi-driver", "qumulo-doctor"} {
+			writeFixtureFile(t, dir, "cmd/"+target+"/main.go", program)
+		}
+		return dir
+	}
+	run := func(dir, script string) (string, error) {
+		t.Helper()
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "VERSION=1.0.0")
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	dir := newFixture()
+	if out, err := run(dir, builtVersions); err != nil {
+		t.Fatalf("aligned ldflags version fixture was rejected: %v\n%s", err, out)
+	}
+	// A binary that ignores main.version must fail even though go build -X
+	// succeeds. Doctor is included explicitly rather than trusted by source text.
+	badDoctor := `package main
+import (
+    "fmt"
+    "os"
+)
+var version = "0.2.0"
+var reported = "0.2.0"
+func main() {
+    if len(os.Args) == 2 && os.Args[1] == "--version" {
+        fmt.Println(reported)
+        return
+    }
+    os.Exit(2)
+}
+`
+	writeFixtureFile(t, dir, "cmd/qumulo-doctor/main.go", badDoctor)
+	if out, err := run(dir, builtVersions); err == nil || !strings.Contains(out, "qumulo-doctor") {
+		t.Fatalf("doctor binary version drift was not rejected (err=%v):\n%s", err, out)
+	}
+
+	writeFixtureFile(t, dir, "cmd/qumulo-doctor/main.go", "package main\nvar version = \"1.0.0\"\n")
+	if out, err := run(dir, doctorSource); err != nil {
+		t.Fatalf("aligned doctor source fixture was rejected: %v\n%s", err, out)
+	}
+	writeFixtureFile(t, dir, "cmd/qumulo-doctor/main.go", "package main\nvar version = \"0.2.0\"\n")
+	if out, err := run(dir, doctorSource); err == nil || !strings.Contains(out, "cmd/qumulo-doctor/main.go") {
+		t.Fatalf("doctor source version drift was not rejected (err=%v):\n%s", err, out)
+	}
+}
+
+func TestReleaseSBOMRetentionAndReleaseAssets(t *testing.T) {
+	raw, doc := parseReleaseWorkflow(t)
+	if strings.Contains(raw, "retention-days: 30") {
+		t.Error("P2-D: SBOM/image artifact retention must not remain 30 days")
+	}
+	if !strings.Contains(raw, "retention-days: 90") {
+		t.Error("P2-D: SBOM/image artifact retention must be 90 days")
+	}
+	job := jobMap(t, doc, "release-assets")
+	for _, need := range []string{"validate-tag", "build-and-scan", "promote-image", "helm-oci"} {
+		if !containsNeeds(t, job["needs"], need) {
+			t.Errorf("release-assets must depend on %s", need)
+		}
+	}
+	perms := asMap(t, job["permissions"], "jobs.release-assets.permissions")
+	if len(perms) != 1 || fmt.Sprint(perms["contents"]) != "write" {
+		t.Errorf("release-assets permissions = %v, want only contents: write", perms)
+	}
+	steps := jobSteps(t, job, "release-assets")
+	if len(steps) != 2 {
+		t.Fatalf("release-assets steps = %d, want download plus release upload", len(steps))
+	}
+	release := asMap(t, steps[1]["with"], "release-assets upload inputs")
+	files := fmt.Sprint(release["files"])
+	for _, target := range []string{"cosi", "csi", "doctor"} {
+		for _, arch := range []string{"amd64", "arm64"} {
+			name := fmt.Sprintf("incoming/%s-%s.spdx.json", target, arch)
+			if !strings.Contains(files, name) {
+				t.Errorf("release assets missing %s", name)
+			}
+		}
+	}
+	if release["fail_on_unmatched_files"] != true {
+		t.Error("release asset upload must fail when any SBOM is missing")
+	}
+	if fmt.Sprint(release["tag_name"]) != "${{ needs.validate-tag.outputs.tag }}" {
+		t.Errorf("release asset tag_name = %v", release["tag_name"])
+	}
+}
+
 func containsNeeds(t *testing.T, value any, want string) bool {
 	t.Helper()
 	switch v := value.(type) {
@@ -1244,6 +1372,47 @@ func TestHygieneScriptBlocksDockerfileAndSecretAndIPRegressions(t *testing.T) {
 	writeFixtureFile(t, dir, "rfc5737.yaml", "allowed:\n  - 192.0.2.0/24\n  - 198.51.100.0/24\n  - 203.0.113.0/24\n")
 	if out, err := runHygieneScript(t, dir); err != nil {
 		t.Fatalf("RFC 5737 fixture was rejected: %v\n%s", err, out)
+	}
+
+	// P2-C: generated, vendored, and binary-looking paths are not exemptions.
+	// Split fixture tokens in this test's own source so the repository scan sees
+	// them only when the isolated fixture materializes them.
+	for name, tc := range map[string]struct {
+		path string
+		body string
+		want string
+	}{
+		"generated address": {
+			path: "generated/manifest.yaml",
+			body: "endpoint: 10." + "240.17.3\n",
+			want: "disallowed internal IPv4",
+		},
+		"vendored address": {
+			path: "vendor/example.net/generated/config.txt",
+			body: "endpoint=172." + "31.44.9\n",
+			want: "disallowed internal IPv4",
+		},
+		"vendored Go test secret": {
+			path: "vendor/example.net/generated/leak_test.go",
+			body: "password = \"correcthorsebatterystaple123\"\n",
+			want: "plaintext secret assignment",
+		},
+		"binary address": {
+			path: "dist/controller.o",
+			body: "\x00\x01binary\x00endpoint=192." + "168.240.17\x00",
+			want: "disallowed internal IPv4",
+		},
+		"binary provider credential": {
+			path: "dist/generated-secret.o",
+			body: "\x00credential=" + "AK" + "IA" + "ABCDEFGHIJKLMNOP" + "\x00",
+			want: "potential AWS access key",
+		},
+	} {
+		dir = setupHygieneFixture(t, baseDockerfile)
+		writeFixtureFile(t, dir, tc.path, tc.body)
+		if out, err := runHygieneScript(t, dir); err == nil || !strings.Contains(out, tc.want) {
+			t.Errorf("%s bypassed the hygiene gate (err=%v), want %q:\n%s", name, err, tc.want, out)
+		}
 	}
 
 	// A filename containing a newline must still be enumerated via NUL paths.

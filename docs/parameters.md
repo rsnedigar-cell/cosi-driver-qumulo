@@ -85,14 +85,48 @@ rejects the combination. Rotate atomically with exactly one
 authentication method per Secret, and keep the COSI and CSI Secrets
 separate (`qumulo-cosi-creds` vs `qumulo-csi-creds`).
 
-## Driver-level switches (process env, not class parameters)
+#### Driver-level switches (process env, not class parameters)
+
+Core process settings:
 
 | Env var | Helm value | Default | Effect |
 |---|---|---|---|
-| `QUMULO_POLICY_IF_MATCH_VERIFIED` | `qumulo.policyIfMatchVerified` | `false` | Enable conditional policy writes after [qualification](install.md#qualify-policy-writes). One qualified or exclusive writer mode is required. |
+| `QUMULO_POLICY_IF_MATCH_VERIFIED` | `qumulo.policyIfMatchVerified` | `false` | Enable conditional policy writes after [qualification](install.md#qualify-policy-writes). One qualified or exclusive writer mode is required. Also required for remote CSI journal conditional writes. |
 | `QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES` | `qumulo.allowUnconditionalPolicyWrites` | `false` | Allow bucket-policy writes when Core returns no usable ETag. Single coordinated writer only — Helm refuses to render it with `replicaCount != 1`. |
 | `QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP` | `qumulo.allowTokenPasswordOverlap` | `false` | Transition only: tolerate a token+password credential source and use the token. |
 | `QUMULO_CREDENTIALS_SECRET_NAME` / `QUMULO_CREDENTIALS_SECRET_NAMESPACE` | `qumulo.credentialsSecretName` / `qumulo.credentialsSecretNamespace` | unset | Driver-level credentials Secret used by every RPC including revoke/delete. Requires a custom deployment with a ServiceAccount token mounted into the driver container. |
+| `QUMULO_SECRET_NAMESPACES` | `qumulo.secretNamespaces` | empty | Comma-separated additional COSI Secret-read namespaces. Review RBAC before broadening access. |
+| `QUMULO_COSI_ENABLE_GRPC_REFLECTION` | `cosi.grpcReflection` | `false` | Expose COSI gRPC reflection for debugging only. |
+| `QUMULO_COSI_REQUIRE_GRANT_KEY` | `cosi.requireGrantKey` | `false` | Require dedicated `grant.key` rather than deriving wrapping material from REST credentials. Keep the key stable. |
+| `QUMULO_LEGACY_BUCKET_BINDINGS` | `cosi.legacyBucketBindings` | empty | Migration-only legacy binding JSON. |
+
+Enterprise settings below are **opt-in preview**, not production-readiness
+claims. Local grant/audit state requires the COSI PVC; see
+[persistence and HA](known-issues.md#enterprise-preview-persistence-and-ha).
+
+| Env var | Helm value | Default | Effect |
+|---|---|---|---|
+| `QUMULO_COSI_ENABLE_GRANT_ROTATION` | `cosi.grantRotation.enabled` | `false` | Enable two-key grant rotation preview. Helm also sets `QUMULO_COSI_GRANT_ROTATION_STATE_DIR=/var/lib/qumulo-cosi/grant-rotation` on the required PVC. |
+| `QUMULO_COSI_GRANT_SECRET_FILE_DIR` | `cosi.grantSecretStore.enabled` | unset | Enable file-backed grants at `/var/lib/qumulo-cosi/grants` on the required PVC. |
+| `QUMULO_COSI_ENABLE_GUARDRAILS`, `QUMULO_COSI_GUARDRAIL_PROFILE` | `cosi.guardrails.enabled`, `.profile` | `false`, `standard` | Enable built-in guardrail preview. |
+| `QUMULO_COSI_ENABLE_AUDIT` | `cosi.audit.enabled` | `false` | Enable signed audit preview. Helm sets `QUMULO_COSI_AUDIT_FILE=/var/lib/qumulo-cosi/audit` and `QUMULO_COSI_AUDIT_SIGNING_KEY_FILE=/etc/qumulo/audit-signing-key/key`; configure the existing Secret with `cosi.audit.signingKeySecret`. |
+| `QUMULO_COSI_ENABLE_TRACING`, `QUMULO_COSI_TRACE_EXPORTER` | `cosi.tracing.enabled`, `.exporter` | `false`, `none` | Enable COSI tracing. CSI uses the matching `QUMULO_CSI_ENABLE_TRACING` / `QUMULO_CSI_TRACE_EXPORTER` values from `csi.tracing`. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `telemetry.otlpEndpoint`, `.otlpTracesEndpoint` | empty | OTLP HTTP endpoint; one is required with exporter `otlp`. |
+| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_SERVICE_NAME` | `telemetry.otlpHeaders`, `.otlpTimeout`, `.serviceName` | empty | Optional OTLP headers, timeout in milliseconds, and service name. Protect header credentials. |
+| `QUMULO_REST_ENABLE_CACHE`, `QUMULO_REST_CACHE_TTL` | `qumulo.rest.cache.enabled`, `.ttl` | `false`, `5s` | Opt-in REST read cache; strict-consistency policy/session/version/raw-file reads are excluded. |
+| `QUMULO_REST_ENABLE_BREAKER`, `QUMULO_REST_ENABLE_ADMISSION` | `qumulo.rest.breaker.enabled`, `.admission.enabled` | `false` | Opt-in REST circuit breaker and admission control. |
+| `QUMULO_LEADER_ELECTION_IDENTITY` | `leaderElection.identity` | empty (`POD_NAME`) | Optional holder override; do not use it to create an independent COSI election. |
+| `QUMULO_LEADER_ELECTION_LEASE_DURATION`, `_RENEW_DEADLINE`, `_RETRY_PERIOD` | `leaderElection.leaseDuration`, `.renewDeadline`, `.retryPeriod` | empty (15s/10s/2s) | Optional Go-duration overrides; preserve lease > renew > 1.2×retry. |
+
+CSI enterprise variables are documented with their persistence constraints in
+[csi.md](csi.md#opt-in-enterprise-preview-state-and-capacity):
+`QUMULO_CSI_ENABLE_JOURNAL`, `QUMULO_CSI_JOURNAL_REMOTE_DIR`,
+`QUMULO_CSI_ENABLE_DATASET`, `QUMULO_CSI_ENABLE_MULTI_ARRAY`, and
+`QUMULO_CSI_FLOATING_IPS`. `QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES` is the
+controller-only ordered list rendered by `csi.handleVerificationKeySecrets`;
+`QUMULO_CSI_HANDLE_NEXT_KEY_FILE` / `_ID` come from
+`csi.nextHandleKeySecret` / `nextHandleKeyId`. Raw signing-key environment
+values are deliberately not exposed as chart values; use Secret files.
 
 ## Credential Secret keys (what apps see)
 
