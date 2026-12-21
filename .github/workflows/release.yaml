@@ -22,7 +22,6 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
-  IMAGE_CSI: ghcr.io/rsnedigar-cell/cosi-driver-qumulo-csi
   IMAGE_DOCTOR: ghcr.io/rsnedigar-cell/cosi-driver-qumulo-doctor
   GOVULNCHECK_VERSION: v1.11.0
   KUBECONFORM_VERSION: v0.8.0
@@ -113,6 +112,41 @@ jobs:
             echo "commit=${resolved}"
           } >> "${GITHUB_OUTPUT}"
           echo "Validated exact protected release tag ${tag} at commit ${resolved} (image/chart version ${version})"
+      - name: Verify release version alignment
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION}"
+          chart_version=$(awk '$1 == "version:" { print $2; exit }' deploy/helm/cosi-driver-qumulo/Chart.yaml)
+          app_version=$(awk '$1 == "appVersion:" { gsub(/"/, "", $2); print $2; exit }' deploy/helm/cosi-driver-qumulo/Chart.yaml)
+          values_tag=$(awk '$1 == "tag:" { gsub(/"/, "", $2); print $2; exit }' deploy/helm/cosi-driver-qumulo/values.yaml)
+          kustomize_tag=$(awk '$1 == "newTag:" { gsub(/"/, "", $2); print $2; exit }' deploy/kustomize/kustomization.yaml)
+          csi_kustomize_tag=$(awk '$1 == "newTag:" { gsub(/"/, "", $2); print $2; exit }' deploy/csi/base/kustomization.yaml)
+          make_tag=$(awk '/^TAG \?=/ { print $3; exit }' Makefile)
+          cosi_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-cosi-driver/main.go)
+          csi_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-csi-driver/main.go)
+          failed=0
+          check() {
+            local name="$1" got="$2" want="$3"
+            if [[ "${got}" != "${want}" ]]; then
+              echo "::error::version alignment: ${name} is '${got}', want '${want}'" >&2
+              failed=1
+            fi
+          }
+          check "Chart.yaml version" "${chart_version}" "${version}"
+          check "Chart.yaml appVersion" "${app_version}" "${version}"
+          check "values.yaml image.tag" "${values_tag}" "${version}"
+          check "deploy/kustomize newTag" "${kustomize_tag}" "${version}"
+          check "deploy/csi/base newTag" "${csi_kustomize_tag}" "${version}-csi"
+          check "Makefile TAG" "${make_tag}" "${version}"
+          check "cmd/qumulo-cosi-driver version" "${cosi_source_version}" "${version}"
+          check "cmd/qumulo-csi-driver version" "${csi_source_version}" "${version}"
+          if [[ "${failed}" -ne 0 ]]; then
+            exit 1
+          fi
+          echo "Release version ${version} is aligned across Chart.yaml, values.yaml, Kustomize (${version}-csi), Makefile, and both driver version variables"
       - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
           version: ${{ env.TRIVY_VERSION }}
@@ -121,8 +155,51 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION} ./...
 
-  build-and-scan:
+  test:
     needs: validate-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.validate-tag.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked-out tag commit
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.validate-tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse --verify HEAD^{commit})"
+          if [[ "${head}" != "${EXPECTED_COMMIT}" ]]; then
+            echo "::error::test checkout ${head} does not match validated tag commit ${EXPECTED_COMMIT}" >&2
+            exit 1
+          fi
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27.5"
+          check-latest: false
+          cache: true
+      - name: Go vet
+        run: go vet ./...
+      - name: Race tests including csi-sanity harness and workflow tests
+        run: |
+          go test -race -count=1 ./...
+          go test -race -count=1 ./test/simulator/... ./test/
+      - uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4
+        with:
+          version: "v1.36.3"
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: "v3.18.6"
+      - name: Verify deployed topology contract
+        run: ./hack/verify-deploy-topology.sh
+
+  build-and-scan:
+    needs: [validate-tag, test]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -133,12 +210,15 @@ jobs:
         include:
           - target: cosi
             repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
+            tag_suffix: ""
             expected_entrypoint: '["/qumulo-cosi-driver"]'
           - target: csi
-            repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo-csi
+            repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
+            tag_suffix: "-csi"
             expected_entrypoint: '["/sbin/tini", "--", "/qumulo-csi-driver"]'
           - target: doctor
             repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo-doctor
+            tag_suffix: ""
             expected_entrypoint: '["/qumulo-doctor"]'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -180,7 +260,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: false
           outputs: type=oci,dest=dist/${{ matrix.target }}-oci.tar
-          tags: ${{ matrix.repository }}:${{ needs.validate-tag.outputs.version }}
+          tags: ${{ matrix.repository }}:${{ needs.validate-tag.outputs.version }}${{ matrix.tag_suffix }}
           labels: |
             org.opencontainers.image.version=${{ needs.validate-tag.outputs.version }}
             org.opencontainers.image.revision=${{ needs.validate-tag.outputs.commit }}
@@ -344,7 +424,7 @@ jobs:
           retention-days: 30
 
   promote-image:
-    needs: [validate-tag, build-and-scan]
+    needs: [validate-tag, test, build-and-scan]
     if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -395,9 +475,9 @@ jobs:
           export PATH="$(go env GOPATH)/bin:${PATH}"
           for target in cosi csi doctor; do
             case "${target}" in
-              cosi) repo="${IMAGE}" ;;
-              csi) repo="${IMAGE_CSI}" ;;
-              doctor) repo="${IMAGE_DOCTOR}" ;;
+              cosi) repo="${IMAGE}"; tag="${VERSION}" ;;
+              csi) repo="${IMAGE}"; tag="${VERSION}-csi" ;;
+              doctor) repo="${IMAGE_DOCTOR}"; tag="${VERSION}" ;;
             esac
             metadata="incoming/${target}-metadata.json"
             test -s "${metadata}" || { echo "::error::missing ${metadata}" >&2; exit 1; }
@@ -422,12 +502,12 @@ jobs:
               exit 1
             fi
             errfile="$(mktemp)"
-            if existing="$(crane digest "${repo}:${VERSION}" 2>"${errfile}")"; then
+            if existing="$(crane digest "${repo}:${tag}" 2>"${errfile}")"; then
               if [[ "${existing}" != "${expected}" ]]; then
-                echo "::error::existing tag ${repo}:${VERSION} resolves to ${existing}, not scanned digest ${expected}" >&2
+                echo "::error::existing tag ${repo}:${tag} resolves to ${existing}, not scanned digest ${expected}" >&2
                 exit 1
               fi
-              echo "${target} tag ${repo}:${VERSION} already resolves to ${expected}"
+              echo "${target} tag ${repo}:${tag} already resolves to ${expected}"
             else
               if ! grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|404|not found' "${errfile}"; then
                 cat "${errfile}" >&2
@@ -447,19 +527,19 @@ jobs:
               exit 1
             fi
             cosign sign --yes "${repo}@${expected}"
-            if ! crane digest "${repo}:${VERSION}" >/dev/null 2>&1; then
-              crane tag "${repo}@${expected}" "${VERSION}"
+            if ! crane digest "${repo}:${tag}" >/dev/null 2>&1; then
+              crane tag "${repo}@${expected}" "${tag}"
             fi
-            final_digest="$(crane digest "${repo}:${VERSION}")"
+            final_digest="$(crane digest "${repo}:${tag}")"
             if [[ "${final_digest}" != "${expected}" ]]; then
-              echo "::error::promoted tag ${repo}:${VERSION} resolves to ${final_digest}, expected ${expected}" >&2
+              echo "::error::promoted tag ${repo}:${tag} resolves to ${final_digest}, expected ${expected}" >&2
               exit 1
             fi
             echo "${target}_digest=${expected}" >> "${GITHUB_OUTPUT}"
           done
 
   helm-oci:
-    needs: [validate-tag, promote-image]
+    needs: [validate-tag, test, promote-image]
     if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -513,7 +593,7 @@ jobs:
           helm lint --strict "${CHART_DIR}" \
             --set image.digest="${COSI_DIGEST}" \
             --set csi.enabled=true \
-            --set csi.image="${IMAGE_CSI}" \
+            --set csi.image="${IMAGE}" \
             --set csi.imageDigest="${CSI_DIGEST}" \
             --set csi.snapshots.enabled=true \
             --set qumulo.endpoint=qumulo.example.com \
@@ -526,7 +606,7 @@ jobs:
           COSI_DIGEST: ${{ needs.promote-image.outputs.cosi_digest }}
           CSI_DIGEST: ${{ needs.promote-image.outputs.csi_digest }}
           COSI_REPOSITORY: ${{ env.IMAGE }}
-          CSI_REPOSITORY: ${{ env.IMAGE_CSI }}
+          CSI_REPOSITORY: ${{ env.IMAGE }}
         run: |
           set -euo pipefail
           version="${VERSION}"

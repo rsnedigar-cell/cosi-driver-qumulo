@@ -122,6 +122,14 @@ does not apply to digest references). */ -}}
 {{- end -}}
 {{- end -}}
 
+{{- /* OpenShift restricted-v2 compatibility: when podSecurity.omitFixedIDs
+or the CSI-scoped alias csi.openshift.omitFixedIDs is true, omit the
+hard-pinned UID/GID/fsGroup 65532 from COSI and CSI controller pods so SCC
+admission can inject the namespace-assigned identity. */ -}}
+{{- define "cosi-driver-qumulo.omitFixedIDs" -}}
+{{- if or .Values.podSecurity.omitFixedIDs .Values.podSecurity.omitRunAs .Values.csi.openshift.omitFixedIDs -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
 {{- /* v0.2.2 objectstorage-sidecar elects a Lease named
 sanitize(driverName + "/cosi") in the pod namespace. Mirror that sanitize()
 so the driver can share the same single Lease. */ -}}

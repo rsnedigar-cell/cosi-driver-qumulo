@@ -79,17 +79,32 @@ kubectl apply -f deploy/namespace.yaml
    identity may be used instead when the StorageClass trustee and Secret are
    updated together. Do not grant the controller REST role to this SMB-only
    user.
-4. Create the dedicated volume-handle authentication key. It must remain
-   stable and be shared by every controller and node replica:
+4. Create the dedicated volume-handle signing key on the CSI controller and
+   the derived node verification public-key Secret mounted on CSI nodes. The
+   signing key must remain stable and be shared by every controller replica;
+   node pods receive only the Ed25519 public key derived from it.
 
    ```bash
-   openssl rand -base64 32 | kubectl create secret generic qumulo-csi-handle-key \
-     -n qumulo-cosi \
-     --from-file=key=/dev/stdin
+   openssl rand -base64 48 > ./handle.key
+   kubectl create -n qumulo-cosi secret generic qumulo-csi-handle-key \
+     --from-file=key=./handle.key
+
+   # Print the base64 32-byte Ed25519 public key (SHA-256 of the handle key
+   # is the Ed25519 seed), then create the non-optional node Secret:
+   ./bin/qumulo-csi-driver --print-handle-verify-pubkey \
+     --handle-key-file=./handle.key > ./pubkey
+   kubectl create secret generic qumulo-csi-handle-verify-pubkey \
+     -n qumulo-cosi --from-file=pubkey=./pubkey
    ```
 
-   Back this Secret up. Replacing it without migrating existing PV handles
-   makes those handles unverifiable.
+   Back up the signing Secret. Replacing it without re-deriving and updating
+   the public-key Secret, or without migrating existing PV handles, makes
+   those handles unverifiable. Node pods never mount the signing key. An
+   empty Helm `csi.handleVerifyPubKeySecret` disables node verification and
+   makes node publishes fail closed unless the explicit legacy opt-out
+   `QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES` is set (leave it unset).
+   `make handle-verify-pubkey HANDLE_KEY_FILE=./handle.key` runs the same
+   derivation using the self-contained helper script.
 5. Confirm `/var/lib/kubelet` is the kubelet root on every Linux worker. Change
    the host paths and registrar path together when a distribution uses a
    different root.
@@ -100,7 +115,7 @@ kubectl apply -f deploy/namespace.yaml
    ```bash
    cd deploy/csi/base
    kustomize edit set image \
-     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0-csi"
+     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:1.0.0-csi"
    cd ../../..
    ```
 
@@ -112,9 +127,10 @@ kubectl apply -k deploy/csi
 ```
 
 The node DaemonSet is intentionally privileged: CSI mount operations must run
-in the host's shared kubelet mount tree. Its API token is disabled and it does
-not receive the Qumulo REST administration Secret. The controller mounts that
-Secret directly. Automatic token mounts are disabled there too: only the
+in the host's shared kubelet mount tree. Its API token is disabled, it does
+not receive the Qumulo REST administration Secret, and it never mounts the
+handle signing key — only the `qumulo-csi-handle-verify-pubkey` Secret. The
+controller mounts the REST Secret and signing key directly. Automatic token mounts are disabled there too: only the
 provisioner and resizer receive an explicitly projected, short-lived API token;
 the Qumulo driver and liveness container do not. API permissions are limited to
 provisioning, expansion, events, and a namespace-scoped leader-election Lease.

@@ -6,6 +6,56 @@ This document records the v1.0 operational boundary for `cosi-driver-qumulo`
 Nothing here grants permission to bypass a safety guard; where a guard fails
 closed, stop and reconcile the underlying state first.
 
+## Feature availability in v1.0
+
+v1.0 ships `/qumulo-cosi-driver`, `/qumulo-csi-driver`, and `/qumulo-doctor`.
+Several Wave B–F modules are present in the source tree as library modules only:
+they have unit tests but are **not linked into the shipped binaries and have
+no config surface**. They are the intent journal/orphan reconciler
+(`internal/journal`),
+inventory cache/circuit breaker/admission control, shared-subdir provisioning,
+`qv2:` DR handles, multi-array credentials, zero-copy snapshot volumes,
+checkpointed restore, the snapshot fence manager, dataset binding, two-key
+grant rotation and the off-filesystem grant store, per-namespace
+identity/Kerberos/AD, the compliance guardrail engine/Object Lock policy
+engine/signed audit, floating-IP spread and mount profiles including the
+escalating unmount ladder, capacity/stats/showback (`GET_CAPACITY` is not
+advertised and `qumulo_namespace_*` series are not emitted), OpenShift
+detection/SCC reconciliation and SELinux node option merging, and
+OpenTelemetry tracing. Feature documentation for those modules is retained for
+reference but does not describe active v1.0 runtime behaviour. See
+[status.md](status.md#feature-availability-in-v1.0) for the full active list.
+
+Active v1.0 behaviour is the COSI bucket/grant lifecycle (with policy-write
+qualification, create receipts, and encrypted grant replay records stored on
+the Qumulo filesystem), the CSI NFS/SMB volume lifecycle with signed `qv1`
+handles (controller signing key; node verification public key only), CSI
+snapshots when enabled (create/delete/ListSnapshots/restore, unit-tested
+against the simulator/fake server but not live-qualified), HTTP metrics on the
+COSI/CSI controller and CSI node (`QUMULO_CSI_METRICS_ADDRESS`), and the
+doctor CLI. v1.0 packages via Helm/Kustomize plus the manual OpenShift node
+SCC and hostPath policy; there is no OLM operator or `QumuloDriver` CRD.
+
+## Shipped tenancy and secret posture
+
+- `CSIDriver.spec.fsGroupPolicy` is `None`; the bundled StorageClasses default
+  `directoryMode` to `"0777"` so arbitrary pod UIDs can write the new root.
+- NFS mounts always use `sec=sys` (no Kerberos/AD per-namespace identity is
+  active in the shipped binary).
+- COSI issues one S3 access key per account without automatic rotation. A
+  retried Grant replays the saved encrypted record and returns the same
+  credential pair; it does not rotate keys.
+- Grant replay records live **on the Qumulo filesystem** under
+  `$QUMULO_BASE_PATH/.qumulo-cosi-grants/`, wrapped with `grant.key`
+  (required in v1.0). The off-filesystem grant store and two-key rotation are
+  library-only.
+- The CSI handle signing key (`qumulo-csi-handle-key`) is mounted only on the
+  CSI controller. CSI nodes receive only the derived Ed25519 public key in
+  `qumulo-csi-handle-verify-pubkey` (key `pubkey`, mode `0440`, non-optional);
+  an empty Helm `csi.handleVerifyPubKeySecret` disables node verification and
+  publishes fail closed unless the explicit opt-out
+  `QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES` is set (leave it unset).
+
 ## Qumulo Core version matrix
 
 The driver's declared version floor is Qumulo Core **7.2.0** (S3 feature floor
@@ -94,21 +144,22 @@ addresses by default (`--redact-ips`); review a bundle before sharing it.
   `context=system_u:object_r:tmp_t:s0` that could override controlled
   security settings. Both protocols mount with `nodev,nosuid`; read-only
   access is enforced from the request and re-checked on existing mounts.
-- **Hung NFS mounts use an escalating unmount ladder.** `NodeUnpublishVolume`
-  runs normal unmount, then force unmount, then a bounded lazy unmount when
-  permitted, verifying `/proc/self/mountinfo` identity and detach at each
-  stage. A hung helper is supervised; while it is unresolved the target
-  returns `ErrUnmountInProgress` instead of starting a second unsynchronized
-  unmount. The CSI `-csi` image runs `/sbin/tini` as PID 1 so zombie
-  `mount`/`umount` helper children are reaped.
+- **The escalating unmount ladder is library-only in v1.0.** The shipped
+  `NodeUnpublishVolume` validates the target path, checks `/proc/self/mountinfo`
+  identity, and runs a single plain `umount` — it does not run the
+  normal/force/lazy escalation, supervised timeout, or
+  `ErrUnmountInProgress` state machine in the unlinked `datapath.go` module.
+  If a plain `umount` hangs on an unreachable NFS server, cordon and drain the
+  node, resolve the network/Qumulo outage, and reboot the node if kernel state
+  cannot be released. Do not delete a PV finalizer or force-remove state to
+  bypass an unresolved unmount.
 - **Lazy unmount is not a repair for a hung server.** `umount -l` detaches the
   mount from the namespace, but processes holding open files or in-flight NFS
   I/O can keep kernel references alive, and tasks may remain in uninterruptible
-  I/O until the server/network recovers. If a lazy detach still reports the
-  target mounted or a helper remains stuck, cordon and drain the node, resolve
-  the network/Qumulo outage, and reboot the node if kernel state cannot be
-  released. Do not delete a PV finalizer or force-remove state to bypass an
-  unresolved unmount.
+  I/O until the server/network recovers. The shipped binary does not perform a
+  lazy unmount; if you detach manually, still resolve the outage and reboot
+  the node when kernel state cannot be released. The CSI `-csi` image runs
+  `/sbin/tini` as PID 1 so zombie `mount`/`umount` helper children are reaped.
 - **NFSv4 state and network loss:** firewall rules must permit the node's real
   data-plane path to the Qumulo data server (NFS 4.1 TCP 2049 or the site's
   NFS 3 service ports; SMB TCP 445). A node that cannot reach the data server
@@ -117,78 +168,87 @@ addresses by default (`--redact-ips`); review a bundle before sharing it.
 
 ## OpenShift 4.22 and 5.0 SCC and SELinux notes
 
-OpenShift 4.22 and 5.0 enforce Security Context Constraints
-(`security.openshift.io/v1`) and SELinux on the node.
+v1.0 installs on OpenShift with the Helm chart or Kustomize overlays plus the
+node SCC and hostPath admission policy in `deploy/openshift/`. There is no OLM operator,
+no ClusterServiceVersion bundle, and no `QumuloDriver` CRD; no code
+reads a `spec.selinuxContext` field. OpenShift detection and SELinux node
+merge exist only as library code (`internal/csidriver/openshift.go`) and are
+not linked into the shipped binaries.
 
-- **COSI and CSI controller workloads** fit the default `restricted-v2` SCC:
-  they run non-root as UID/GID `65532`, drop all capabilities, disable
-  privilege escalation, use the runtime-default seccomp profile, and use a
-  read-only root filesystem. Do not grant them `privileged`.
-- **The CSI node DaemonSet requires the `privileged` SCC.** It intentionally
-  runs privileged with host networking, mounts the kubelet root with
-  bidirectional mount propagation, and executes `mount.nfs`/`mount.cifs` in
-  the host mount namespace. Bind the SCC only to the node ServiceAccount, not
-  cluster-wide. For the standalone Kustomize manifests the default account is
-  `qumulo-csi-node` in `qumulo-cosi`:
+- **Controllers must run under `restricted-v2` with namespace-assigned IDs.**
+  The stock portable manifests pin `runAsUser: 65532`, `runAsGroup: 65532`,
+  and `fsGroup: 65532`; those IDs may fall outside the namespace range from
+  `openshift.io/sa.scc.uid-range` and
+  `openshift.io/sa.scc.supplemental-groups`, and `restricted-v2` then rejects
+  the pods. Remove the fixed IDs while keeping `runAsNonRoot: true`, dropped
+  capabilities, no privilege escalation, read-only root filesystems, and
+  seccomp `RuntimeDefault`: set Helm `podSecurity.omitFixedIDs=true` (or
+  `csi.openshift.omitFixedIDs=true`), or apply the documented Kustomize
+  overlays in `deploy/openshift/kustomize/{csi,csi-snapshots,cosi}`. Do not
+  grant controllers `privileged` or `anyuid`.
+- **The CSI node DaemonSet uses the dedicated `qumulo-csi-node` SCC.** It
+  intentionally runs privileged with host networking, mounts the kubelet root
+  with bidirectional mount propagation, uses seccomp `RuntimeDefault` (the SCC
+  now declares `seccompProfiles: [runtime/default]`), and executes
+  `mount.nfs`/`mount.cifs` in the host mount namespace. Install
+  `deploy/openshift/scc-csi-node.yaml` and bind its `use` permission only to
+  the rendered node ServiceAccount, not cluster-wide. For the standalone
+  Kustomize manifests the default account is `qumulo-csi-node` in
+  `qumulo-cosi`; for Helm it is
+  `<release>-cosi-driver-qumulo-csi-node` by default (or
+  `csi.serviceAccount.nodeName`):
 
   ```bash
-  oc adm policy add-scc-to-user privileged -z qumulo-csi-node -n qumulo-cosi
+  oc adm policy add-scc-to-user qumulo-csi-node -z qumulo-csi-node -n qumulo-cosi
   ```
 
-  For Helm, substitute the rendered node ServiceAccount name
-  (`<release>-cosi-driver-qumulo-csi-node` by default) and namespace. Confirm
-  `oc get scc` and the pod's `openshift.io/scc` annotation show the intended
-  SCC on both OpenShift 4.22 and 5.0 before enabling CSI.
+  Confirm `oc get scc` and the pod's `openshift.io/scc` annotation show
+  `qumulo-csi-node` only for the node DaemonSet and `restricted-v2` for
+  controllers on both OpenShift 4.22 and 5.0 before enabling CSI.
 - **SELinux `context=` mount options are rejected by design.** Do not add
-  `context=...` to a StorageClass `mountOptions` list or to a custom PV. The
-  driver allowlist rejects it, and container-runtime SELinux labeling of
-  host-mounted kubelet paths plus the privileged SCC is the supported path.
-  Keep SELinux enforcing; do not disable it cluster-wide to make a mount work.
-  If a site policy requires an explicit `seLinuxOptions` context on a pod,
-  apply it through OpenShift policy and verify NFS/SMB access and mount
-  propagation rather than overriding mount labels.
+  `context=`, `fscontext=`, `defcontext=`, or `rootcontext=` to a
+  StorageClass `mountOptions` list or to a custom PV; there is no supported
+  `spec.selinuxContext` CRD field in v1.0. The driver allowlist rejects those
+  request options, and container-runtime SELinux labeling of host-mounted
+  kubelet paths plus the node SCC is the supported path. Keep SELinux
+  enforcing; do not disable it cluster-wide to make a mount work. If a site
+  policy requires an explicit `seLinuxOptions` context on a pod, apply it
+  through OpenShift policy and verify NFS/SMB access and mount propagation
+  rather than overriding mount labels.
 - **SCC and SELinux failures are fail-closed.** A node pod denied by SCC
   admission, or a mount denied because a requested option is outside the
   allowlist, must be corrected in the manifest/SCC binding rather than by
   relaxing the driver's mount validation.
 
-## Snapshots: zero-copy read-only enforcement and writable restore checkpoints
+## Snapshots: shipped copy restore versus library-only zero-copy and checkpoints
 
-- **Zero-copy snapshot volumes are strictly read-only.** Provisioning accepts
-  only `SINGLE_NODE_READER_ONLY` or `MULTI_NODE_READER_ONLY` mount
-  capabilities; writable modes (including RWO and RWX writer modes), block
-  volumes, and writable mount options are rejected. The manager creates a
-  dedicated read-only NFS export over the canonical `.snapshot` path and
-  verifies the export remains read-only. No file data is copied for this path.
-- **Zero-copy pins protect the source snapshot.** A durable per-snapshot pin
-  record is compare-and-swap updated before the volume is exposed; snapshot
-  deletion is refused while a pin exists (tombstoned deletion state also
-  fails closed). Snapshot deletion therefore requires deleting the zero-copy
-  volume/pin first. A backend without server-side tree cloning returns
-  `ErrTreeCloneUnsupported`; callers use the checkpointed writable restore
-  path instead.
-- **Writable restores are checkpointed at file granularity.** The restore
-  checkpoint stores the restore identity, snapshot/source/destination IDs,
-  verify mode, generation/revision, counters, and a binding for each completed
-  file (file ID, parent, name, type, size, mode, owner, group, change version,
-  and optional SHA-256 when checksum verification is selected). Checkpoints
-  are persisted every `DefaultCheckpointEveryN` (16) completed files and via
-  optimistic CAS; a stale generation/revision fails with
-  `ErrCheckpointConflict` rather than overwriting newer progress.
-- **Resume requires the same request and verification mode.** A restart with a
-  mismatched restore identity or verify mode fails closed. Resumed files are
-  re-read and re-verified against their stored parent/name/metadata/version
-  binding (and digest in checksum/full modes) before being skipped; a moved,
-  resized, changed, or missing destination blocks resume. A crash mid-file
-  restarts that file because temporary files are never published before
-  verification. `VerifyModeSampled` is the default; `VerifyModeChecksum` and
-  `VerifyModeFull` are stricter operator choices. `QUMULO_CSI_RESTORE_TIMEOUT`
-  (default `2h`) bounds the detached restore job; the provisioner `--timeout`
-  only bounds one `CreateVolume` RPC wait.
+v1.0 ships snapshot create/delete/**ListSnapshots**/restore into new volumes
+when `csi.snapshots.enabled=true` (Helm) or `deploy/csi/snapshots` (Kustomize)
+is enabled. Restores use Qumulo server-side copy plus controller REST
+read-back, are unit-tested against the simulator/fake server, and are **not
+live-verified**. `ListSnapshots` is implemented and advertised
+(`LIST_SNAPSHOTS`) while snapshots are enabled; with snapshots disabled it
+returns `Unimplemented`.
+
+- **Zero-copy snapshot volumes are library-only in v1.0.** The zero-copy
+  read-only export path, `.snapshot` read-only enforcement, and per-snapshot
+  pins live in the unlinked `zerocopy_snapshot.go` / `snapshot_fence.go`
+  modules. The shipped binary does not provision zero-copy read-only snapshot
+  volumes, does not enforce snapshot-fence pins, and does not return an active
+  `ErrTreeCloneUnsupported` path.
+- **Checkpointed restore is library-only in v1.0.** The file-granularity
+  restore checkpoint store, optimistic CAS conflict handling
+  (`ErrCheckpointConflict`), and resume-by-binding logic live in the unlinked
+  `restore_checkpoint.go` module and are not invoked by the shipped restore
+  path. **There are no durable per-file checkpoints in v1.0**: a controller
+  restart during copying starts a fresh attempt (a committed selection can
+  still finish installation without recopying). If a checkpointed-resume
+  build is not wired, do not claim file-level resume is active.
 - **Snapshot retention still gates deletion.** Keep the source directory and
   snapshot until restores complete. Delete `VolumeSnapshot` objects and wait
   for Core snapshot deletion to drain before deleting the source PV; never
-  remove a PV finalizer to bypass the retained-snapshot guard.
+  remove a PV finalizer to bypass the retained-snapshot guard, and delete
+  snapshots before disabling snapshots.
 
 ## Upgrade and unreleased-format compatibility cleanup policy
 
@@ -234,14 +294,19 @@ versions are rejected by the release tooling.
 
 Release publication is restricted to exact protected semver tag refs
 (`refs/tags/vMAJOR.MINOR.PATCH`) at the commit recorded by the release event;
-`workflow_dispatch` must target that same tag ref. Publishing and keyless
-signing run behind the tag-restricted GitHub `release` environment. COSI, CSI,
-and doctor images are built once into an OCI layout, each `linux/amd64` and
-`linux/arm64` manifest digest is scanned with Trivy and exported as an SPDX
-SBOM before promotion, and the exact scanned index digest is signed before its
-immutable release tag is created. The three images use distinct repositories so
-a prerelease suffix can never collide with another target's tag. The packaged
-Helm chart is produced only after image promotion and embeds the verified COSI
-and CSI digests; mutable development tags such as `latest` or `dev` are not
-valid release inputs. Existing tags that resolve to a different digest are
-rejected rather than overwritten.
+`workflow_dispatch` must target that same tag ref. CI (`ci.yaml`) never
+publishes on tag refs; tags are built, scanned, signed, and promoted only by
+`release.yaml`. Publishing and keyless signing run behind the tag-restricted
+GitHub `release` environment, and the release tests (`go vet`, `go test -race`,
+csi-sanity harness/workflow tests, and the deploy-topology gate) must pass for
+the tag commit before promotion. COSI, CSI, and doctor images are built once
+into an OCI layout, each `linux/amd64` and `linux/arm64` manifest digest is
+scanned with Trivy and exported as an SPDX SBOM before promotion, and the
+exact scanned index digest is signed before its immutable release tag is
+created. The CSI runtime image is published in the same repository as the
+COSI image under the `-csi` tag suffix (`<IMAGE>:<version>-csi`), matching
+Helm, Kustomize, and Makefile contracts; doctor remains in
+`<IMAGE>-doctor`. The packaged Helm chart is produced only after image
+promotion and embeds the verified COSI and CSI digests; mutable development
+tags such as `latest` or `dev` are not valid release inputs. Existing tags
+that resolve to a different digest are rejected rather than overwritten.

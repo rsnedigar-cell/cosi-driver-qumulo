@@ -11,4 +11,4 @@ resources:
   # and the template in secret.yaml.
 images:
   - name: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
-    newTag: "1.0.0-dev"
+    newTag: "1.0.0"

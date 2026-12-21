@@ -65,7 +65,7 @@ environment fallback. The same key aliases are accepted everywhere:
 | `username` | with `password` | Fallback session login. Alias: `user`. |
 | `user` | with `password` | Alias for `username`. |
 | `password` | with `username` | Fallback session login. |
-| `grant.key` | recommended | Stable random text, at least 32 bytes, in the COSI Secret. Keep it through REST credential rotation. |
+| `grant.key` | required | Stable random text, at least 32 bytes, in the COSI Secret. Keep it through REST credential rotation. The shipped v1.0 binary keeps grant records on the Qumulo filesystem (one S3 access key per account, no automatic rotation); retried Grants replay the saved encrypted record instead of rotating keys. |
 | `ca.crt` | no | PEM bundle for REST TLS. Alias: `ca.pem`. A mounted `ca.crt` is auto-detected — no `QUMULO_CA_FILE` needed. |
 
 If aliases for the same value are present with different values, the

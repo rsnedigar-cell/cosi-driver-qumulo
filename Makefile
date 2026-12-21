@@ -1,5 +1,5 @@
 IMAGE ?= ghcr.io/rsnedigar-cell/cosi-driver-qumulo
-TAG ?= 0.2.0
+TAG ?= 1.0.0
 VERSION ?= $(TAG)
 GO ?= go
 BIN_DIR ?= bin
@@ -8,7 +8,7 @@ CHART_DIST ?= dist
 OCI_REGISTRY ?=
 IMAGE_METADATA_DIR ?= $(BIN_DIR)/image-metadata
 
-.PHONY: all build build-cosi build-csi build-doctor test race vet lint image integration kind-e2e kind-e2e-cluster tidy vulncheck helm-package-oci cve-scan release-verify
+.PHONY: all build build-cosi build-csi build-doctor test race vet lint image integration kind-e2e kind-e2e-cluster tidy vulncheck helm-package-oci cve-scan release-verify handle-verify-pubkey
 
 all: vet test build
 
@@ -29,6 +29,18 @@ build-csi: | $(BIN_DIR)
 build-doctor: | $(BIN_DIR)
 	$(GO) build -trimpath -ldflags="-X main.version=$(VERSION)" -o $(BIN_DIR)/qumulo-doctor ./cmd/qumulo-doctor
 
+# Print the base64 (std) Ed25519 public key derived from the CSI handle signing
+# key file (SHA-256 of the key bytes is the Ed25519 seed). Create the node
+# verification Secret from the output:
+#   make handle-verify-pubkey HANDLE_KEY_FILE=./handle.key > pubkey
+#   kubectl -n <namespace> create secret generic qumulo-csi-handle-verify-pubkey --from-file=pubkey=pubkey
+# This self-contained derivation matches:
+#   qumulo-csi-driver --print-handle-verify-pubkey --handle-key-file=<path>
+HANDLE_KEY_FILE ?=
+handle-verify-pubkey:
+	@test -n "$(HANDLE_KEY_FILE)" || { echo "handle-verify-pubkey: set HANDLE_KEY_FILE=<handle signing key file>" >&2; exit 1; }
+	@./hack/derive-handle-verify-pubkey.sh "$(HANDLE_KEY_FILE)"
+
 vet:
 	$(GO) vet ./...
 
@@ -48,7 +60,7 @@ image:
 	mkdir -p $(IMAGE_METADATA_DIR)
 	docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=$(VERSION) --metadata-file $(IMAGE_METADATA_DIR)/cosi.json -t $(IMAGE):$(TAG) .
 	docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=$(VERSION) --metadata-file $(IMAGE_METADATA_DIR)/csi.json -t $(IMAGE):$(TAG)-csi .
-	docker buildx build --load --platform linux/amd64 --target doctor --build-arg VERSION=$(VERSION) --metadata-file $(IMAGE_METADATA_DIR)/doctor.json -t $(IMAGE):$(TAG)-doctor .
+	docker buildx build --load --platform linux/amd64 --target doctor --build-arg VERSION=$(VERSION) --metadata-file $(IMAGE_METADATA_DIR)/doctor.json -t $(IMAGE)-doctor:$(TAG) .
 
 # Package the Helm chart for an immutable semver release. Mutable labels
 # (latest/dev/main or an empty value) are rejected before linting/packaging.
@@ -83,7 +95,7 @@ helm-package-oci:
 # buildx metadata (COSI, CSI, and doctor), never a mutable tag.
 cve-scan: image
 	@set -eu; \
-	for spec in "cosi:$(IMAGE)" "csi:$(IMAGE)-csi" "doctor:$(IMAGE)-doctor"; do \
+	for spec in "cosi:$(IMAGE)" "csi:$(IMAGE)" "doctor:$(IMAGE)-doctor"; do \
 	  target="$${spec%%:*}"; \
 	  repo="$${spec#*:}"; \
 	  meta="$(IMAGE_METADATA_DIR)/$$target.json"; \

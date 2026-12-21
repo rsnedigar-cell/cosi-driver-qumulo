@@ -80,7 +80,7 @@ spec:
             - name: socket
               mountPath: /csi
         - name: qumulo-csi-node
-          image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-dev-csi
+          image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-csi
           imagePullPolicy: IfNotPresent
           args:
             - --mode=node
@@ -98,6 +98,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # Node pods verify controller-signed handles with the public key
+            # mounted from the dedicated qumulo-csi-handle-verify-pubkey Secret;
+            # they never receive the handle signing key.
+            - name: QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE
+              value: /etc/qumulo/handle-verify-pubkey/pubkey
           envFrom:
             - configMapRef:
                 name: qumulo-csi-config
@@ -137,6 +142,9 @@ spec:
               mountPropagation: Bidirectional
             - name: state
               mountPath: /var/lib/qumulo-csi
+            - name: handle-verify-pubkey
+              mountPath: /etc/qumulo/handle-verify-pubkey
+              readOnly: true
       volumes:
         - name: socket
           hostPath:
@@ -154,4 +162,11 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
+        - name: handle-verify-pubkey
+          secret:
+            secretName: qumulo-csi-handle-verify-pubkey
+            defaultMode: 0440
+            items:
+              - key: pubkey
+                path: pubkey
       terminationGracePeriodSeconds: 30

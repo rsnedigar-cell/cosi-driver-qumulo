@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# OpenShift restricted-v2 overlay for the CSI controller only: renders the
+# default deploy/csi base with the hard-pinned UID/GID/fsGroup 65532 fields
+# removed so OpenShift's namespace SCC ranges are injected at admission.
+# The CSI node DaemonSet keeps its privileged qumulo-csi-node SCC posture.
+resources:
+  - ../../../csi
+patches:
+  - path: patch-omit-fixed-ids.json
+    target:
+      kind: Deployment
+      name: qumulo-csi-controller

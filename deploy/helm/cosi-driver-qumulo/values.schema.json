@@ -8,6 +8,7 @@
     "image",
     "sidecar",
     "driverName",
+    "podSecurity",
     "metrics",
     "qumulo",
     "serviceAccount",
@@ -15,6 +16,21 @@
     "csi"
   ],
   "properties": {
+    "podSecurity": {
+      "type": "object",
+      "required": [
+        "omitFixedIDs"
+      ],
+      "properties": {
+        "omitFixedIDs": {
+          "type": "boolean"
+        },
+        "omitRunAs": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "replicaCount": {
       "type": "integer",
       "minimum": 1
@@ -79,9 +95,22 @@
         "service",
         "serviceMonitor",
         "prometheusRule",
-        "grafanaDashboard"
+        "grafanaDashboard",
+        "showback"
       ],
       "properties": {
+        "showback": {
+          "type": "object",
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "enabled": {
           "type": "boolean"
         },
@@ -335,9 +364,23 @@
         "caSecretName",
         "handleKeyId",
         "previousHandleKeySecret",
-        "previousHandleKeyId"
+        "previousHandleKeyId",
+        "handleVerifyPubKeySecret",
+        "openshift"
       ],
       "properties": {
+        "openshift": {
+          "type": "object",
+          "required": [
+            "omitFixedIDs"
+          ],
+          "properties": {
+            "omitFixedIDs": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "enabled": {
           "type": "boolean"
         },

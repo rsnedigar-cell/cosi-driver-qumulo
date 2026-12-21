@@ -19,7 +19,7 @@ resources:
   - storageclasses.yaml
 images:
   - name: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
-    newTag: "1.0.0-dev-csi"
+    newTag: "1.0.0-csi"
 replacements:
   - source:
       kind: ConfigMap

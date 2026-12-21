@@ -2,7 +2,6 @@ name: ci
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -229,7 +228,9 @@ jobs:
           cache-from: type=gha
 
   image:
-    if: github.event_name != 'pull_request'
+    # CI never publishes on tag refs: tags are built, scanned, signed and
+    # promoted by release.yaml. Pull requests build cache-only images.
+    if: github.event_name != 'pull_request' && github.ref_type != 'tag' && !startsWith(github.ref, 'refs/tags/')
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -253,23 +254,6 @@ jobs:
             version="${base_version}-dev.${GITHUB_SHA::12}"
           fi
           echo "value=${version}" >> "${GITHUB_OUTPUT}"
-      - name: Verify release version alignment
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          chart_version=$(awk '$1 == "version:" { print $2; exit }' deploy/helm/cosi-driver-qumulo/Chart.yaml)
-          app_version=$(awk '$1 == "appVersion:" { gsub(/\"/, "", $2); print $2; exit }' deploy/helm/cosi-driver-qumulo/Chart.yaml)
-          values_tag=$(awk '$1 == "tag:" { gsub(/\"/, "", $2); print $2; exit }' deploy/helm/cosi-driver-qumulo/values.yaml)
-          kustomize_tag=$(awk '$1 == "newTag:" { gsub(/\"/, "", $2); print $2; exit }' deploy/kustomize/kustomization.yaml)
-          csi_kustomize_tag=$(awk '$1 == "newTag:" { gsub(/\"/, "", $2); print $2; exit }' deploy/csi/base/kustomization.yaml)
-          make_tag=$(awk '/^TAG \?=/ { print $3; exit }' Makefile)
-          cosi_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-cosi-driver/main.go)
-          csi_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-csi-driver/main.go)
-          if [[ "${version}" != "${chart_version}" || "${version}" != "${app_version}" || "${version}" != "${values_tag}" || "${version}" != "${kustomize_tag}" || "${version}-csi" != "${csi_kustomize_tag}" || "${version}" != "${make_tag}" || "${version}" != "${cosi_source_version}" || "${version}" != "${csi_source_version}" ]]; then
-            echo "tag ${version}, chart ${chart_version}/${app_version}, values ${values_tag}, COSI Kustomize ${kustomize_tag}, CSI Kustomize ${csi_kustomize_tag} (want ${version}-csi), Makefile ${make_tag}, and sources ${cosi_source_version}/${csi_source_version} must match" >&2
-            exit 1
-          fi
       - name: Image metadata
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5

@@ -718,3 +718,12 @@ if scanned == 0:
 
 print(f"release hygiene: OK ({SECRET_SCANNER_NAME} {SECRET_SCANNER_VERSION}, {scanned} files)")
 PY
+
+# Rendering gates are run when the chart/manifests and tools are present;
+# the standalone hygiene fixture tests only copy metadata files.
+if [ -x "${ROOT}/hack/verify-deploy-topology.sh" ] \
+  && [ -f "${ROOT}/deploy/helm/cosi-driver-qumulo/templates/csi-node.yaml" ] \
+  && command -v helm >/dev/null 2>&1 \
+  && command -v kubectl >/dev/null 2>&1; then
+  "${ROOT}/hack/verify-deploy-topology.sh"
+fi

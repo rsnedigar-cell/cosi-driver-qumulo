@@ -1,0 +1,14 @@
+[
+  {"op": "remove", "path": "/spec/template/spec/securityContext/fsGroup"},
+  {"op": "remove", "path": "/spec/template/spec/securityContext/fsGroupChangePolicy"},
+  {"op": "remove", "path": "/spec/template/spec/containers/0/securityContext/runAsUser"},
+  {"op": "remove", "path": "/spec/template/spec/containers/0/securityContext/runAsGroup"},
+  {"op": "remove", "path": "/spec/template/spec/containers/1/securityContext/runAsUser"},
+  {"op": "remove", "path": "/spec/template/spec/containers/1/securityContext/runAsGroup"},
+  {"op": "remove", "path": "/spec/template/spec/containers/2/securityContext/runAsUser"},
+  {"op": "remove", "path": "/spec/template/spec/containers/2/securityContext/runAsGroup"},
+  {"op": "remove", "path": "/spec/template/spec/containers/3/securityContext/runAsUser"},
+  {"op": "remove", "path": "/spec/template/spec/containers/3/securityContext/runAsGroup"},
+  {"op": "remove", "path": "/spec/template/spec/containers/4/securityContext/runAsUser"},
+  {"op": "remove", "path": "/spec/template/spec/containers/4/securityContext/runAsGroup"}
+]

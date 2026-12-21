@@ -28,7 +28,8 @@ COSI is disabled (cosi.enabled=false); no COSI Deployment or Service was created
 {{- end }}
 {{ if .Values.csi.enabled }}
 CSI driver: {{ .Values.csi.driverName }}
-Handle signing Secret: {{ .Values.csi.handleKeySecret }}
+Handle signing Secret (controller only): {{ .Values.csi.handleKeySecret }}
+Handle verification public-key Secret (node only): {{ default "(disabled)" .Values.csi.handleVerifyPubKeySecret }}
 CSI credentials Secret: {{ include "cosi-driver-qumulo.csiCredentialsSecret" . }}
 CSI image: {{ include "cosi-driver-qumulo.csiImage" . }}
 NFS StorageClass: {{ ternary .Values.csi.storageClasses.nfs.name "disabled" .Values.csi.storageClasses.nfs.create }}

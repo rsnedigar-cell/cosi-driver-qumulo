@@ -24,7 +24,7 @@ follow [csi.md](csi.md) for that stack.
 
 Workstation tools for the AWS path: [AWS CLI v2](https://docs.aws.amazon.com/cli/), Docker, and `kubectl`. Helm 3 is optional.
 
-CI publishes the 0.2.0 multi-architecture image (**`linux/amd64` and
+CI publishes the 1.0.0 multi-architecture image (**`linux/amd64` and
 `linux/arm64`**). The
 arm64 build is cross-compiled and has not yet been exercised on ARM
 hardware; treat Graviton as untested rather than unsupported.
@@ -121,8 +121,8 @@ the driver-level value instead and keep the class value matching or unset.
 The published images are the default:
 
 ```bash
-docker pull ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0        # COSI (distroless)
-docker pull ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0-csi    # CSI (Alpine + mount helpers)
+docker pull ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0        # COSI (distroless)
+docker pull ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-csi    # CSI (Alpine + mount helpers)
 ```
 
 For air-gapped clusters, private registries, or source-verified builds,
@@ -139,10 +139,10 @@ aws ecr describe-repositories --repository-names cosi-driver-qumulo --region "$A
 aws ecr get-login-password --region "$AWS_REGION" \
   | docker login --username AWS --password-stdin "${ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
-docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=0.2.0 -t "${REPO}:0.2.0" .
-docker push "${REPO}:0.2.0"
-docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=0.2.0 -t "${REPO}:0.2.0-csi" .
-docker push "${REPO}:0.2.0-csi"
+docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=1.0.0 -t "${REPO}:1.0.0" .
+docker push "${REPO}:1.0.0"
+docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=1.0.0 -t "${REPO}:1.0.0-csi" .
+docker push "${REPO}:1.0.0-csi"
 ```
 
 Same-account EKS node roles can pull this image with the usual
@@ -207,26 +207,28 @@ warn-and-prefer-token — rotate it to one method, or set Helm
 
 ### Protect grant replay records
 
-For new deployments, include a stable random `grant.key` in the COSI
-credentials Secret before the first grant. Generate at least 32 random bytes
-with a secret manager, store them as base64 text and add
+v1.0 requires a stable random `grant.key` in the COSI credentials Secret
+before the first grant. Generate at least 32 random bytes with a secret
+manager, store them as base64 text and add
 `--from-file=grant.key=/secure/path/grant.key` to the Secret creation
 command. Back it up and keep it unchanged across pods and REST credential
 rotations. The driver stores each one-time S3 credential in an authenticated,
-encrypted file under `$QUMULO_BASE_PATH/.qumulo-cosi-grants/`. Only the
-driver and trusted administrators should have access to the parent and
-its contents. Grant the driver directory creation, file read/write and
-unlink rights there. Keep all lifecycle directories outside user exports,
-shares and buckets, including imported buckets.
+encrypted file **on the Qumulo filesystem** under
+`$QUMULO_BASE_PATH/.qumulo-cosi-grants/`, wrapped with key material derived
+from `grant.key`. Only the driver and trusted administrators should have
+access to the parent and its contents. Grant the driver directory creation,
+file read/write and unlink rights there. Keep all lifecycle directories
+outside user exports, shares and buckets, including imported buckets.
 
-Without `grant.key`, the configured token or password supplies the key
-material. Changing that credential or introducing a different wrapping key
-then prevents replay of earlier records. Restore the original material to
-finish an interrupted grant. Existing workload keys remain active. Revocation
-using the immutable account ID can still clean up without the encryption key.
-Rotate workload credentials by creating a separate BucketAccess, switching
-consumers and revoking the old access. Avoid mixing COSI versions during
-rollout or rollback because older versions can rotate delivered keys.
+v1.0 issues one S3 access key per local account without automatic rotation.
+A retried Grant replays the saved encrypted record and returns the same
+credential pair instead of minting a new key. Existing workload keys remain
+active. Revocation using the immutable account ID can still clean up without
+the encryption key. Rotate workload credentials by creating a separate
+BucketAccess, switching consumers and revoking the old access. The
+off-filesystem grant store and two-key rotation modules are present as
+library code but are not linked into the shipped v1.0 binaries; see
+[Feature availability in v1.0](status.md#feature-availability-in-v1.0).
 
 ### Qualify policy writes
 
@@ -279,7 +281,7 @@ pod, configure the qualified policy writer described above, then apply:
 # requires the kustomize CLI (or edit deploy/kustomize/deployment.yaml by hand)
 cd deploy/kustomize
 kustomize edit set image \
-  ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0"
+  ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:1.0.0"
 cd ../..
 
 kubectl apply -f deploy/namespace.yaml   # shared bootstrap; neither overlay owns it
@@ -298,7 +300,7 @@ helm install qumulo-cosi deploy/helm/cosi-driver-qumulo \
   --namespace qumulo-cosi \
   --create-namespace \
   --set image.repository="${ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com/cosi-driver-qumulo" \
-  --set image.tag=0.2.0 \
+  --set image.tag=1.0.0 \
   --set qumulo.endpoint="qumulo.apps.internal" \
   --set qumulo.policyIfMatchVerified=true
 ```
@@ -309,10 +311,40 @@ Helm does not create the credentials Secret. Complete step 6 first.
 
 The release image also contains `/qumulo-csi-driver` and the NFS/CIFS mount
 helpers. The Helm chart keeps CSI disabled until the endpoint, client
-networks, handle-signing key, SMB trustee, and SMB node credentials are
-configured. Enable it with `csi.enabled=true`, or install the standalone
-[`deploy/csi`](../deploy/csi) manifests. Complete instructions and parameter
-tables: [csi.md](csi.md).
+networks, handle-signing key, node verification public key, SMB trustee, and
+SMB node credentials are configured. Enable it with `csi.enabled=true`, or
+install the standalone [`deploy/csi`](../deploy/csi) manifests. Complete
+instructions and parameter tables: [csi.md](csi.md).
+
+Both install paths require the handle-signing Secret on the CSI controller and
+the derived verification public-key Secret on the CSI node DaemonSet:
+
+```bash
+kubectl create namespace qumulo-cosi
+openssl rand -base64 48 > ./handle.key
+kubectl create secret generic qumulo-csi-handle-key \
+  -n qumulo-cosi --from-file=key=./handle.key
+
+# Derive the base64 32-byte Ed25519 public key (SHA-256 of the handle key is
+# the Ed25519 seed) with the shipped CLI:
+./bin/qumulo-csi-driver --print-handle-verify-pubkey \
+  --handle-key-file=./handle.key > ./pubkey
+# or: make handle-verify-pubkey HANDLE_KEY_FILE=./handle.key > ./pubkey
+
+kubectl create secret generic qumulo-csi-handle-verify-pubkey \
+  -n qumulo-cosi --from-file=pubkey=./pubkey
+```
+
+Node pods never mount `qumulo-csi-handle-key`. The Helm default
+`csi.handleVerifyPubKeySecret=qumulo-csi-handle-verify-pubkey` and the
+Kustomize base mount that public-key Secret non-optionally. Setting the Helm
+value to empty disables node verification, and every node publish then fails
+closed unless the explicit legacy opt-out
+`QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES=true` is set (never recommended;
+the stock manifests keep it unset). The shipped tenancy posture is
+`fsGroupPolicy: None`, default `directoryMode: "0777"`, NFS `sec=sys`, and
+no per-namespace Kerberos/AD identity mapping; see [csi.md](csi.md) and
+[status.md](status.md#feature-availability-in-v1.0).
 
 ## 8. Create the classes
 
@@ -525,9 +557,9 @@ of pushing to ECR, and set `parameters.endpoint` to an address the **kind
 node** can reach (not `localhost` on the host):
 
 ```bash
-docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=0.2.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0 .
-docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=0.2.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0-csi .
-kind load docker-image ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0 --name cosi
-kind load docker-image ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0-csi --name cosi
+docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=1.0.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0 .
+docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=1.0.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-csi .
+kind load docker-image ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0 --name cosi
+kind load docker-image ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-csi --name cosi
 # then steps 5–10
 ```

@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# OpenShift restricted-v2 overlay for the COSI Deployment only.
+resources:
+  - ../../../kustomize
+patches:
+  - path: patch-omit-fixed-ids.json
+    target:
+      kind: Deployment
+      name: qumulo-cosi-driver

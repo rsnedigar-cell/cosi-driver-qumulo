@@ -1,27 +1,28 @@
 # OpenShift 4.22 and 5.0 deployment
 
-This directory contains the OpenShift-specific SCC and hostPath admission
-policy, the `QumuloDriver` CRD, the OpenShift controller/node overlay guidance,
-and the OLM bundle scaffold for the Qumulo COSI/CSI drivers.
+v1.0 installs on OpenShift with the same Helm chart or Kustomize overlays as
+vanilla Kubernetes, plus the dedicated node Security Context Constraint
+(SCC) and hostPath admission policy in this directory. There is no OLM operator,
+no ClusterServiceVersion bundle, and no `QumuloDriver` CRD in the v1.0 release.
+Nothing reads a `QumuloDriver` resource or a
+`spec.selinuxContext` field; do not install an operator bundle for v1.0.
+
+The published support matrix is OpenShift 4.22.x and 5.0.x. OpenShift
+detection and version classification exist only as library code
+(`internal/csidriver/openshift.go`) and are not linked into the shipped
+binaries; installation is explicit and manual.
 
 ## SCC posture
 
-OpenShift detection probes `security.openshift.io/v1` and
-`config.openshift.io/v1`, reads `ClusterVersion`, and classifies the cluster
-as `supported-4.22`, `supported-5.0`, `legacy-4.x`, `unsupported`, or
-`non-openshift`. The published support matrix is OpenShift 4.22.x and 5.0.x;
-future minor/major releases and pre-release builds are reported as
-`unsupported` rather than inheriting a supported tier automatically.
-
 | Workload | SCC | Posture |
 |---|---|---|
-| COSI controller | `restricted-v2` | Non-root, drop `ALL` capabilities, seccomp `RuntimeDefault`. Never `privileged` or `anyuid`. |
-| CSI controller | `restricted-v2` | Same restricted posture as COSI. Uses the namespace-assigned UID and supplemental GID rather than a fixed `65532` identity. |
-| CSI node DaemonSet | `qumulo-csi-node` | Dedicated mount-capable SCC for the shipped privileged node DaemonSet: `hostNetwork`, `hostPath`, bidirectional mount propagation, privileged execution, and `CAP_SYS_ADMIN` needed to mount NFS/SMB. Bound only to the rendered node ServiceAccount. |
+| COSI controller | `restricted-v2` | Non-root, drop `ALL` capabilities, no privilege escalation, seccomp `RuntimeDefault`, read-only root filesystem. Never `privileged` or `anyuid`. |
+| CSI controller | `restricted-v2` | Same restricted posture as COSI. On OpenShift, omit the stock pinned `runAsUser`/`runAsGroup`/`fsGroup` `65532` fields so SCC admission injects the namespace-assigned UID and supplemental groups (see below). |
+| CSI node DaemonSet | `qumulo-csi-node` | Dedicated mount-capable SCC for the shipped privileged node DaemonSet: `hostNetwork`, `hostPath`, bidirectional mount propagation, privileged execution, `seccompProfiles: [runtime/default]`, and `CAP_SYS_ADMIN` needed to mount NFS/SMB. Bound only to the rendered node ServiceAccount. |
 
-The `qumulo-csi-node` SCC is installed by a cluster administrator. The OLM
-operator has only `get` on the named `qumulo-csi-node` SCC and cannot create,
-patch, update, or delete SCCs or other cluster security policy.
+The `qumulo-csi-node` SCC is installed by a cluster administrator. It grants
+`use` only to the ServiceAccount you bind; it does not grant controllers or
+COSI workloads access.
 
 Install the SCC, hostPath admission policy, and binding (all in
 `deploy/openshift/scc-csi-node.yaml`), then bind the SCC's `use` permission to
@@ -49,38 +50,51 @@ Confirm the pod annotation `openshift.io/scc` is `qumulo-csi-node` only for
 the node DaemonSet; controllers must show `restricted-v2`. Do not grant
 `qumulo-csi-node` to controller or COSI ServiceAccounts.
 
-## OpenShift controller/node overlay
+The SCC sets `seccompProfiles: [runtime/default]` to match the node
+DaemonSet's `seccompProfile: RuntimeDefault`; without it OpenShift admission
+can reject the node pods.
 
-The stock chart and Kustomize manifests are portable defaults. On OpenShift,
-apply an overlay (Kustomize patch or Helm post-renderer) before scheduling:
+## Controllers under restricted-v2
 
-- **Controllers** must not pin `runAsUser: 65532`, `runAsGroup: 65532`, or
-  `fsGroup: 65532`; those IDs usually fall outside the namespace allocation
-  from `openshift.io/sa.scc.uid-range` and
-  `openshift.io/sa.scc.supplemental-groups`. Remove the pinned UID/GID and
-  `fsGroup` fields, keep `runAsNonRoot: true` and
-  `allowPrivilegeEscalation: false`, and let `restricted-v2` inject the
-  namespace-assigned UID and groups. Verify the assigned identity with
-  `oc get pod -l app.kubernetes.io/component=csi-controller -o jsonpath='{..securityContext}'`.
-  The CSI controller socket and writable volume permissions follow that
-  namespace UID/group (for example group-readable socket access); do not
-  weaken permissions or grant `anyuid`.
-- **CSI node** keeps its privileged, hostNetwork, bidirectional mount
-  propagation workload and uses only the `qumulo-csi-node` SCC bound to its
-  rendered ServiceAccount.
-This OpenShift overlay guidance supersedes the older OpenShift note in
-`docs/known-issues.md` that pinned controllers to UID/GID `65532` and bound
-the node workload to the generic `privileged` SCC: controllers must use the
-namespace-assigned UID and groups under `restricted-v2`, and the node
-DaemonSet must bind the dedicated `qumulo-csi-node` SCC to its rendered node
-ServiceAccount.
+The stock chart and Kustomize manifests pin `runAsUser: 65532`,
+`runAsGroup: 65532`, and `fsGroup: 65532` for portable defaults on vanilla
+Kubernetes. Those fixed IDs do not necessarily fall inside the namespace
+allocation from `openshift.io/sa.scc.uid-range` and
+`openshift.io/sa.scc.supplemental-groups`, so OpenShift's `restricted-v2` SCC
+rejects them unless you remove them and let admission assign the namespace
+identity.
 
-- The namespace parser accepts both OpenShift annotation formats:
-  `<start>/<length>` and inclusive `<start>-<end>` for UID and supplemental
-  group ranges. When `openshift.io/sa.scc.supplemental-groups` is absent, it
-  falls back to the namespace UID allocation, matching OpenShift SCC
-  admission. Root (`0`), zero-length ranges, reversed ranges, and uint32
-  overflow are rejected.
+Remove the fixed IDs while keeping `runAsNonRoot: true`,
+`allowPrivilegeEscalation: false`, dropped capabilities, read-only root
+filesystems, and seccomp `RuntimeDefault`:
+
+- **Helm:** set `--set podSecurity.omitFixedIDs=true` (or the CSI-scoped alias
+  `--set csi.openshift.omitFixedIDs=true`). This omits the pinned
+  `runAsUser`/`runAsGroup` and `fsGroup`/`fsGroupChangePolicy` fields from the
+  COSI Deployment and CSI controller Deployment while leaving the privileged
+  CSI node DaemonSet intact. Default is `false`.
+- **Kustomize:** use the documented OpenShift overlays in this directory:
+  - `deploy/openshift/kustomize/csi` patches `deploy/csi` (CSI controller);
+  - `deploy/openshift/kustomize/csi-snapshots` patches `deploy/csi/snapshots`;
+  - `deploy/openshift/kustomize/cosi` patches `deploy/kustomize` (COSI).
+
+  ```bash
+  kubectl apply -f deploy/namespace.yaml
+  kubectl apply -k deploy/openshift/kustomize/csi
+  kubectl apply -k deploy/openshift/kustomize/cosi
+  ```
+
+  Each overlay carries a JSON patch (`patch-omit-fixed-ids.json`) that removes
+  the fixed `runAsUser`, `runAsGroup`, `fsGroup`, and `fsGroupChangePolicy`
+  fields. The CSI controller socket and writable volume permissions then
+  follow the namespace UID/group assigned by OpenShift; do not weaken
+  permissions or grant `anyuid`.
+
+Verify the assigned identity with
+`oc get pod -l app.kubernetes.io/component=csi-controller -o jsonpath='{..securityContext}'`.
+The CSI node keeps its privileged, hostNetwork, bidirectional mount
+propagation workload and uses only the `qumulo-csi-node` SCC bound to its
+rendered ServiceAccount.
 
 ## HostPath admission policy
 
@@ -93,74 +107,32 @@ DaemonSet) and the kubelet `plugins`, `plugins_registry`, and `pods` paths,
 and rejects traversal or any other path. Apply the file with the SCC so the
 policy is fail-closed before the node DaemonSet is scheduled.
 
-## SELinux `context=` mount options
+## SELinux
 
-Administrator SELinux policy is explicit node configuration, never a
-StorageClass/PV `mountOptions` entry. A StorageClass or PV must not be able to
-inject `context=`, `fscontext=`, `defcontext=`, or `rootcontext=` through CSI
-mount flags; the driver rejects SELinux options in request mount flags and
-only merges the validated node-level policy. Set `spec.selinuxContext` (or
-`spec.openshift.selinuxContext`) to a validated `user:role:type:level` label
-such as:
+SELinux `context=` mount options are rejected by design in the shipped node
+plugin's mount-option allowlist, and there is no supported CRD or operator
+field (`spec.selinuxContext`) that configures them in v1.0. Do not add
+`context=`, `fscontext=`, `defcontext=`, or `rootcontext=` to a StorageClass
+`mountOptions` list or to a custom PV. Container-runtime SELinux labeling of
+host-mounted kubelet paths plus the node SCC is the supported path.
 
-```
-system_u:object_r:container_file_t:s0:c123,c456
-```
+The SELinux option parser and node policy merge helpers in
+`internal/csidriver/openshift.go` are library code, not linked into the
+shipped binary; do not rely on them as an active feature. Keep SELinux
+enforcing; do not disable it cluster-wide to make a mount work. If a site
+policy requires an explicit `seLinuxOptions` context on a pod, apply it
+through OpenShift policy and verify NFS/SMB access and mount propagation
+rather than overriding mount labels.
 
-The value is validated strictly (no whitespace, control characters, quotes,
-path separators, or shell metacharacters) and emitted as a single quoted mount
-option:
+## Fail-closed behavior
 
-```
-context="system_u:object_r:container_file_t:s0:c123,c456"
-```
-
-`fscontext`, `defcontext`, and `rootcontext` are also supported through the
-node configuration. Mount-option parsing is quote-aware, so commas inside an
-MCS label (`s0:c123,c456`) are never split into separate `mount(8)` options.
-Conflicting duplicate SELinux option values are rejected rather than
-overwritten, and repeated staging with the same node policy is idempotent.
-SELinux remains enforcing. This explicit administrator-controlled node path
-supersedes the older `docs/known-issues.md` note that treated all `context=`
-options as rejected; request-supplied mount flags remain rejected by design.
-
-## CRD and OLM bundle
-
-The CRD schema keeps OpenAPI typed fields without `additionalProperties:
-false`, because Kubernetes rejects that combination on objects with declared
-`properties`. `spec.csi.nodeSelector` retains its typed string map
-(`additionalProperties: {type: string}`). Install the CRD:
-
-```bash
-kubectl apply -f deploy/openshift/crd-qumulodriver.yaml
-```
-
-CI must also exercise server-side schema validation against a cluster:
-
-```bash
-kubectl apply --dry-run=server -f deploy/openshift/crd-qumulodriver.yaml
-```
-
-The bundle under `deploy/openshift/bundle` carries the corrected CRD with the
-bundle manifests, pins the manager image by digest (never a mutable or
-locally-unbuilt tag), targets OpenShift 4.22 through 5.0 with
-`com.redhat.openshift.versions: v4.22-v5.0`, and grants the operator only
-read access to the named SCC plus read-only access to known Secret names.
-Before any catalog publication, regenerate/validate the bundle and run an
-InstallPlan smoke test:
-
-```bash
-operator-sdk bundle validate ./deploy/openshift/bundle \
-  --select-optional suite=operatorframework
-
-# Install into a disposable namespace/catalog, then require the InstallPlan
-# to resolve and the CSV to reach Succeeded before publishing:
-oc get installplan -n <namespace> -o yaml
-oc get csv -n <namespace> -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{"\n"}{end}'
-```
+A node pod denied by SCC admission, or a mount denied because a requested
+option is outside the allowlist, must be corrected in the manifest/SCC binding
+rather than by relaxing the driver's mount validation.
 
 ## Verification
 
 ```bash
-go test -race ./internal/csidriver -run 'OpenShift|SCC|SELinux|YAML|CSV|CRD|HostPath|MountOptions|Namespace'
+./hack/verify-deploy-topology.sh
+go test -race ./test/...
 ```
