@@ -110,13 +110,70 @@ jobs:
             --csi.mountdir="${WORK}/mount" \
             --csi.stagingdir="${WORK}/staging" \
             --csi.testvolumeparameters="${WORK}/volparams.yaml" \
-            --ginkgo.focus='Identity Service|Controller Service|CreateSnapshot|DeleteSnapshot|ListSnapshots' \
-            --ginkgo.skip='should fail when no volume capabilities are provided|should succeed when an invalid volume id is used|should create volume from an existing source snapshot|should fail when the volume source snapshot is not found|should succeed when an invalid snapshot id is used|should fail when the requested volume does not exist' \
+            --ginkgo.focus='\[Controller Server\]|Identity Service' \
+            --ginkgo.skip='should succeed when an invalid volume id is used|should fail when the volume source snapshot is not found|should succeed when an invalid snapshot id is used|should fail when the requested volume does not exist' \
             --ginkgo.junit-report="${WORK}/csi-sanity-junit.xml" \
             --ginkgo.no-color >"${WORK}/csi-sanity.log" 2>&1
           rc=$?
           cat "${WORK}/csi-sanity.log"
           echo "csi-sanity exit code: ${rc}"
+          if ! python3 - "${WORK}/csi-sanity-junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          path = sys.argv[1]
+          try:
+              root = ET.parse(path).getroot()
+          except Exception as err:
+              print(f"JUnit report unreadable: {err}", file=sys.stderr)
+              sys.exit(1)
+
+          cases = []
+          for case in root.iter("testcase"):
+              name = case.get("name", "")
+              status = case.get("status", "")
+              skipped = case.find("skipped") is not None
+              failed = case.find("failure") is not None or case.find("error") is not None
+              cases.append((name, status == "passed" and not skipped and not failed))
+
+          required_suites = [
+              "Identity Service",
+              "Controller Service [Controller Server]",
+              "CreateSnapshot [Controller Server]",
+              "DeleteSnapshot [Controller Server]",
+              "ListSnapshots [Controller Server]",
+              "ExpandVolume [Controller Server]",
+          ]
+          required_specs = [
+              "Controller Service [Controller Server] CreateVolume should fail when no volume capabilities are provided",
+              "Controller Service [Controller Server] ValidateVolumeCapabilities should fail when no volume capabilities are provided",
+              "Controller Service [Controller Server] CreateVolume should create volume from an existing source snapshot",
+              "ExpandVolume [Controller Server] should work",
+          ]
+          errors = []
+          for suite in required_suites:
+              matches = [passed for name, passed in cases if suite in name]
+              if not matches:
+                  errors.append(f"required suite did not run: {suite}")
+              elif not any(matches):
+                  errors.append(f"required suite had no passing specs: {suite}")
+          for spec in required_specs:
+              matches = [passed for name, passed in cases if spec in name]
+              if not matches:
+                  errors.append(f"required spec did not run: {spec}")
+              elif not any(matches):
+                  errors.append(f"required spec did not pass: {spec}")
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+          print(f"verified {len(required_suites)} required suites and {len(required_specs)} required specs")
+          PY
+          then
+            if [ "${rc}" -eq 0 ]; then
+              rc=1
+            fi
+          fi
           exit "${rc}"
       - name: Stop local simulator and driver
         if: always()

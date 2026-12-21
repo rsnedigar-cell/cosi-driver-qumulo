@@ -14,13 +14,16 @@ import (
 // behave. "enforced" validates If-Match and advances the ETag on every write;
 // "ignored" accepts stale If-Match values and leaves the ETag unchanged (the
 // Core behavior the driver must detect and refuse); "weak" emits W/"..." ETags
-// that cannot be used as strong If-Match validators.
+// that cannot be used as strong If-Match validators; "absent" emits no ETag at
+// all and accepts writes regardless of If-Match (recorded Core 7.11 bucket
+// policy behavior).
 type ETagIfMatchMode string
 
 const (
 	ETagIfMatchEnforced ETagIfMatchMode = "enforced"
 	ETagIfMatchIgnored  ETagIfMatchMode = "ignored"
 	ETagIfMatchWeak     ETagIfMatchMode = "weak"
+	ETagIfMatchAbsent   ETagIfMatchMode = "absent"
 )
 
 // Recorded fixture path keys. Templates use {name} and {ref} placeholders.
@@ -58,8 +61,16 @@ type CoreVersionProfile struct {
 	// AuthIDUserReference records Core 7.11's ?user=auth_id:<id> form; a bare
 	// auth_id is answered as not found.
 	AuthIDUserReference bool
-	ETagIfMatchMode     ETagIfMatchMode
-	Fixtures            map[string]json.RawMessage
+	// ETagIfMatchMode records the validator behavior for quota, NFS, SMB and
+	// ACL writes. Bucket policies are modeled separately below because Core
+	// 7.11 dropped their strong validator while other endpoints kept theirs.
+	ETagIfMatchMode ETagIfMatchMode
+	// PolicyETagIfMatchMode records the bucket-policy endpoint contract.
+	// Core 7.9.2.2/7.10.0 emit a strong ETag and enforce If-Match; Core 7.11.0
+	// build 393623.1.162 emits no policy ETag and accepts a stale If-Match
+	// with HTTP 200.
+	PolicyETagIfMatchMode ETagIfMatchMode
+	Fixtures              map[string]json.RawMessage
 }
 
 // Fixture returns the recorded fixture for an exact key or a path matching a
@@ -158,6 +169,10 @@ var recordedCoreVersions = map[string]CoreVersionProfile{
 }
 
 func newRecordedProfile(version, revision, build string, verifiedLive, accessKeyUserCannotCombine, authIDUserReference bool) CoreVersionProfile {
+	policyMode := ETagIfMatchEnforced
+	if version == "7.11.0" {
+		policyMode = ETagIfMatchAbsent
+	}
 	return CoreVersionProfile{
 		Version:                              version,
 		RevisionID:                           revision,
@@ -171,18 +186,17 @@ func newRecordedProfile(version, revision, build string, verifiedLive, accessKey
 		AccessKeyUserCannotCombineWithPaging: accessKeyUserCannotCombine,
 		AuthIDUserReference:                  authIDUserReference,
 		ETagIfMatchMode:                      ETagIfMatchEnforced,
+		PolicyETagIfMatchMode:                policyMode,
 		Fixtures:                             recordedFixtures(version),
 	}
 }
 
 func recordedFixtures(version string) map[string]json.RawMessage {
-	requireTLS := "false"
-	if version == "7.9.2.2" {
-		requireTLS = ""
-	}
 	nfsRestriction := `"host_restrictions":["192.0.2.0/24"],"require_privileged_port":false,"read_only":false,"required_authentication_mode":"AUTHENTICATION_MODE_NONE","user_mapping":"NFS_MAP_NONE"`
-	if requireTLS != "" {
-		nfsRestriction += `,"require_tls":` + requireTLS
+	// require_tls was added in Core 7.11.0; pre-7.11 captures must not contain
+	// the field.
+	if version == "7.11.0" {
+		nfsRestriction += `,"require_tls":false`
 	}
 	smbShare := `"id":"31","share_name":"recorded-share","fs_path":"/recorded/dir","description":"recorded fixture share","permissions":[{"type":"ALLOWED","trustee":{"domain":"WORLD","name":"Everyone"},"rights":["READ","WRITE"]}],"network_permissions":[{"type":"ALLOWED","address_ranges":["192.0.2.0/24"],"rights":["READ","WRITE"]}],"access_based_enumeration_enabled":true,"default_file_create_mode":"0644","default_directory_create_mode":"0755","bytes_per_sector":"512","require_encryption":true`
 	if version != "7.9.2.2" {

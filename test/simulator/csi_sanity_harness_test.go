@@ -64,8 +64,12 @@ func startCSIHarness(t *testing.T, profileVersion string) *csiHarness {
 	}
 	driver := csidriver.New(cfg, nil)
 	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- csidriver.ListenAndServe(ctx, driver) }()
+	serveDone := make(chan struct{})
+	var serveErr error
+	go func() {
+		serveErr = csidriver.ListenAndServe(ctx, driver)
+		close(serveDone)
+	}()
 
 	conn, err := grpc.NewClient("unix://"+socketPath, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -83,9 +87,9 @@ func startCSIHarness(t *testing.T, profileVersion string) *csiHarness {
 		_ = conn.Close()
 		cancel()
 		select {
-		case err := <-errCh:
-			if err != nil {
-				t.Errorf("CSI server exited with error: %v", err)
+		case <-serveDone:
+			if serveErr != nil {
+				t.Errorf("CSI server exited with error: %v", serveErr)
 			}
 		case <-time.After(5 * time.Second):
 			t.Errorf("CSI server did not stop after cancellation")
@@ -101,7 +105,7 @@ func startCSIHarness(t *testing.T, profileVersion string) *csiHarness {
 			break
 		}
 		select {
-		case serveErr := <-errCh:
+		case <-serveDone:
 			t.Fatalf("CSI server failed before becoming ready: %v", serveErr)
 		default:
 		}
@@ -353,6 +357,18 @@ func TestCSISanityDeleteVolumeAndValidateCapabilities(t *testing.T) {
 		if file.Path == exportPath {
 			t.Fatalf("DeleteVolume left volume directory %s", exportPath)
 		}
+	}
+	// A driver-issued ID for an already-deleted volume tests absence
+	// (NotFound) while malformed IDs above still test format validation.
+	if _, err := h.controller.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{
+		VolumeId:           vol.GetVolumeId(),
+		VolumeCapabilities: []*csi.VolumeCapability{testMountCapability()},
+		VolumeContext:      vol.GetVolumeContext(),
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("ValidateVolumeCapabilities on deleted driver-issued ID code=%s err=%v, want NotFound", status.Code(err), err)
+	}
+	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "not-a-volume-id"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("DeleteVolume malformed ID code=%s err=%v, want InvalidArgument", status.Code(err), err)
 	}
 	// Repeat delete is idempotent.
 	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: vol.GetVolumeId()}); err != nil {
@@ -679,5 +695,49 @@ func TestStandaloneArraySimulator(t *testing.T) {
 		t.Logf("standalone ArraySimulator stopping on %s", sig)
 	case <-time.After(30 * time.Minute):
 		t.Log("standalone ArraySimulator timed out")
+	}
+}
+
+func TestCSISanityWorkflowPinnedSuitesAndJUnitAssertions(t *testing.T) {
+	path := filepath.Join("..", "..", ".github", "workflows", "csi-sanity.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow := string(raw)
+	focus := `--ginkgo.focus='\[Controller Server\]|Identity Service'`
+	if !strings.Contains(workflow, focus) {
+		t.Fatalf("workflow focus does not select pinned controller/identity suites; want %s", focus)
+	}
+	const skipPrefix = "--ginkgo.skip='"
+	start := strings.Index(workflow, skipPrefix)
+	if start < 0 {
+		t.Fatal("workflow has no --ginkgo.skip expression")
+	}
+	rest := workflow[start+len(skipPrefix):]
+	end := strings.Index(rest, "'")
+	if end < 0 {
+		t.Fatal("workflow --ginkgo.skip expression is unterminated")
+	}
+	skipExpr := rest[:end]
+	for _, forbidden := range []string{
+		"should fail when no volume capabilities are provided",
+		"should create volume from an existing source snapshot",
+	} {
+		if strings.Contains(skipExpr, forbidden) {
+			t.Fatalf("workflow skip expression still suppresses %q: %s", forbidden, skipExpr)
+		}
+	}
+	for _, required := range []string{
+		`csi-sanity-junit.xml`,
+		`ExpandVolume [Controller Server]`,
+		`ValidateVolumeCapabilities should fail when no volume capabilities are provided`,
+		`CreateVolume should create volume from an existing source snapshot`,
+		`required suite did not run`,
+		`required spec did not pass`,
+	} {
+		if !strings.Contains(workflow, required) {
+			t.Fatalf("workflow missing required JUnit assertion content %q", required)
+		}
 	}
 }

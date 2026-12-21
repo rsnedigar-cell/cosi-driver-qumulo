@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -186,7 +188,9 @@ func TestSimulatorETagModesAndAccessKeyQueryLock(t *testing.T) {
 }
 
 func TestSimulatorStateCRUDAndFaultIsolation(t *testing.T) {
-	sim := NewPlainArraySimulator(MustRecordedProfile("7.11.0"))
+	// Use the live-qualified 7.9.2.2 profile for the strong policy validator
+	// path; 7.11's separate no-ETag policy contract is covered below.
+	sim := NewPlainArraySimulator(MustRecordedProfile("7.9.2.2"))
 	t.Cleanup(sim.Close)
 	conn := newTestClient(t, sim, func(cfg *qumulo.DialConfig) {
 		cfg.PolicyIfMatchVerified = true
@@ -504,7 +508,7 @@ func TestSimulatorTreeDeletePollingAndAbort(t *testing.T) {
 	childID := sim.SeedFile("/poll/remove/child", qumulo.FileTypeFile, []byte("data"))
 	_ = childID
 
-	sim.TreeDeletePolls = 1
+	sim.SetTreeDeletePolls(1)
 	resp, _, err := simHTTP(ctx, sim, http.MethodPost, "/v1/tree-delete/jobs/", []byte(`{"id":"`+dirID+`"}`), nil)
 	if err != nil || resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("POST tree-delete = %d, %v", resp.StatusCode, err)
@@ -521,7 +525,7 @@ func TestSimulatorTreeDeletePollingAndAbort(t *testing.T) {
 		t.Fatal("tree-delete target still exists")
 	}
 
-	sim.TreeDeleteError = "locked target"
+	sim.SetTreeDeleteError("locked target")
 	keepID := sim.SeedFile("/poll/keep", qumulo.FileTypeDirectory, nil)
 	resp, _, err = simHTTP(ctx, sim, http.MethodPost, "/v1/tree-delete/jobs/", []byte(`{"id":"`+keepID+`"}`), nil)
 	if err != nil || resp.StatusCode != http.StatusAccepted {
@@ -543,6 +547,671 @@ func TestSimulatorTreeDeletePollingAndAbort(t *testing.T) {
 	}
 	if len(state.TreeDeleteJobs) != 1 || state.TreeDeleteJobs[0].Status != "ABORTED" {
 		t.Fatalf("job state = %+v", state.TreeDeleteJobs)
+	}
+}
+
+func TestSimulatorPolicyValidatorsAreVersionSpecific(t *testing.T) {
+	ctx := context.Background()
+	policyBody := []byte(`{"Version":"2012-10-17","Id":"changed","Statement":[]}`)
+	cases := []struct {
+		version       string
+		wantETag      bool
+		wantPutStatus int
+	}{
+		{version: "7.9.2.2", wantETag: true, wantPutStatus: http.StatusPreconditionFailed},
+		{version: "7.10.0", wantETag: true, wantPutStatus: http.StatusPreconditionFailed},
+		{version: "7.11.0", wantETag: false, wantPutStatus: http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.version, func(t *testing.T) {
+			sim := NewPlainArraySimulator(MustRecordedProfile(tc.version))
+			t.Cleanup(sim.Close)
+			resp, _, err := simHTTP(ctx, sim, http.MethodPost, "/v1/s3/buckets/", []byte(`{"name":"policy-bucket"}`), nil)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("create bucket = %v, %v", resp, err)
+			}
+			resp, _, err = simHTTP(ctx, sim, http.MethodGet, "/v1/s3/buckets/policy-bucket/policy", nil, nil)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("get policy = %v, %v", resp, err)
+			}
+			etag := resp.Header.Get("ETag")
+			if tc.wantETag {
+				if etag == "" || strings.HasPrefix(etag, "W/") {
+					t.Fatalf("%s policy ETag = %q, want strong validator", tc.version, etag)
+				}
+			} else if etag != "" {
+				t.Fatalf("%s policy ETag = %q, want no ETag", tc.version, etag)
+			}
+			// A stale validator must follow the version-specific contract.
+			resp, _, err = simHTTP(ctx, sim, http.MethodPut, "/v1/s3/buckets/policy-bucket/policy", policyBody, map[string]string{"If-Match": `"999"`})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.wantPutStatus {
+				t.Fatalf("%s stale policy PUT status = %d, want %d", tc.version, resp.StatusCode, tc.wantPutStatus)
+			}
+			if tc.wantETag {
+				state := sim.SnapshotState()
+				if len(state.Buckets) != 1 {
+					t.Fatalf("%s bucket state = %+v", tc.version, state.Buckets)
+				}
+				if edited := state.Buckets[0].Policy != nil && state.Buckets[0].Policy.ID() == "changed"; edited {
+					t.Fatalf("%s stale policy PUT mutated the policy", tc.version)
+				}
+				if state.Buckets[0].ETag != etag {
+					t.Fatalf("%s stale policy PUT changed ETag from %q to %q", tc.version, etag, state.Buckets[0].ETag)
+				}
+				// The exact current validator succeeds and advances the ETag.
+				resp, _, err = simHTTP(ctx, sim, http.MethodPut, "/v1/s3/buckets/policy-bucket/policy", policyBody, map[string]string{"If-Match": etag})
+				if err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("%s conditional policy PUT = %v, %v; want 200", tc.version, resp, err)
+				}
+				nextETag := resp.Header.Get("ETag")
+				if nextETag == "" || nextETag == etag || strings.HasPrefix(nextETag, "W/") {
+					t.Fatalf("%s conditional policy PUT ETag = %q, previous %q; want advanced strong validator", tc.version, nextETag, etag)
+				}
+			} else {
+				if got := resp.Header.Get("ETag"); got != "" {
+					t.Fatalf("%s policy PUT ETag = %q, want no ETag", tc.version, got)
+				}
+			}
+			state := sim.SnapshotState()
+			if len(state.Buckets) != 1 {
+				t.Fatalf("%s bucket state = %+v", tc.version, state.Buckets)
+			}
+			policy := state.Buckets[0].Policy
+			if policy == nil || policy.ID() != "changed" {
+				t.Fatalf("%s policy was not updated as expected: %+v", tc.version, policy)
+			}
+			if tc.wantETag && state.Buckets[0].ETag != `"2"` {
+				t.Fatalf("%s state policy ETag = %q, want %q", tc.version, state.Buckets[0].ETag, `"2"`)
+			}
+			if !tc.wantETag && state.Buckets[0].ETag != "" {
+				t.Fatalf("%s state policy ETag = %q, want empty", tc.version, state.Buckets[0].ETag)
+			}
+		})
+	}
+}
+
+func TestSimulatorAccessKeyPagination(t *testing.T) {
+	sim := NewPlainArraySimulator(MustRecordedProfile("7.11.0"))
+	t.Cleanup(sim.Close)
+	ctx := context.Background()
+	conn := newTestClient(t, sim)
+	created := make([]string, 0, 3)
+	for i := 0; i < 3; i++ {
+		user, err := conn.CreateUser(ctx, fmt.Sprintf("page-user-%d", i), "unusable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := conn.CreateAccessKey(ctx, qumulo.Identity{AuthID: user.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		created = append(created, key.AccessKeyID)
+	}
+	type page struct {
+		Entries []qumulo.AccessKey `json:"entries"`
+		Paging  struct {
+			Next *string `json:"next"`
+		} `json:"paging"`
+	}
+	gotIDs := make([]string, 0, len(created))
+	requestPath := "/v1/s3/access-keys/?limit=1"
+	pages := 0
+	for requestPath != "" {
+		pages++
+		if pages > len(created)+1 {
+			t.Fatal("access-key pagination did not terminate")
+		}
+		resp, body, err := simHTTP(ctx, sim, http.MethodGet, requestPath, nil, nil)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %v, %v body=%s", requestPath, resp, err, body)
+		}
+		var p page
+		if err := json.Unmarshal(body, &p); err != nil {
+			t.Fatalf("decode page %s: %v", body, err)
+		}
+		if len(p.Entries) > 1 {
+			t.Fatalf("limit=1 returned %d entries", len(p.Entries))
+		}
+		for _, entry := range p.Entries {
+			gotIDs = append(gotIDs, entry.AccessKeyID)
+		}
+		if p.Paging.Next == nil {
+			requestPath = ""
+		} else {
+			next := *p.Paging.Next
+			if !strings.Contains(next, "after=") {
+				t.Fatalf("paging.next = %q missing after cursor", next)
+			}
+			requestPath = "/v1/s3/access-keys/" + next
+		}
+	}
+	if len(gotIDs) != len(created) {
+		t.Fatalf("paginated keys = %v, want %v", gotIDs, created)
+	}
+	seen := map[string]bool{}
+	for _, id := range gotIDs {
+		if seen[id] {
+			t.Fatalf("duplicate key %q across pages", id)
+		}
+		seen[id] = true
+	}
+	for _, id := range created {
+		if !seen[id] {
+			t.Fatalf("key %q missing from paginated listing %v", id, gotIDs)
+		}
+	}
+	// A direct after cursor returns the remaining keys, and malformed paging
+	// parameters are rejected rather than silently ignored.
+	resp, body, err := simHTTP(ctx, sim, http.MethodGet, "/v1/s3/access-keys/?after="+gotIDs[0], nil, nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("after cursor = %v, %v", resp, err)
+	}
+	var afterPage page
+	if err := json.Unmarshal(body, &afterPage); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterPage.Entries) != len(created)-1 || afterPage.Paging.Next != nil {
+		t.Fatalf("after page = %+v, want %d entries and no next", afterPage, len(created)-1)
+	}
+	for _, invalid := range []string{"?limit=0", "?limit=nope", "?after=missing-cursor"} {
+		resp, _, err := simHTTP(ctx, sim, http.MethodGet, "/v1/s3/access-keys/"+invalid, nil, nil)
+		if err != nil || resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GET %s = %v, %v; want 400", invalid, resp, err)
+		}
+	}
+}
+
+func TestSimulatorRenameNestedSubtreeAndLostResponse(t *testing.T) {
+	ctx := context.Background()
+	newTree := func(t *testing.T) (*ArraySimulator, string, map[string]string) {
+		t.Helper()
+		sim := NewPlainArraySimulator(MustRecordedProfile("7.11.0"))
+		t.Cleanup(sim.Close)
+		ids := map[string]string{
+			"root":  sim.SeedFile("/vol/src", qumulo.FileTypeDirectory, nil),
+			"sub":   sim.SeedFile("/vol/src/sub", qumulo.FileTypeDirectory, nil),
+			"deep":  sim.SeedFile("/vol/src/sub/deep", qumulo.FileTypeFile, []byte("deep")),
+			"other": sim.SeedFile("/vol/src/sub/other", qumulo.FileTypeFile, []byte("other")),
+			"top":   sim.SeedFile("/vol/src/top.txt", qumulo.FileTypeFile, []byte("top")),
+			"dest":  sim.SeedFile("/vol/dest", qumulo.FileTypeDirectory, nil),
+		}
+		return sim, ids["dest"], ids
+	}
+	assertMoved := func(t *testing.T, sim *ArraySimulator, root string, ids map[string]string) {
+		t.Helper()
+		state := sim.SnapshotState()
+		byPath := map[string]FileState{}
+		for _, file := range state.Files {
+			byPath[file.Path] = file
+		}
+		for _, old := range []string{"/vol/src", "/vol/src/sub", "/vol/src/sub/deep", "/vol/src/sub/other", "/vol/src/top.txt"} {
+			if _, ok := byPath[old]; ok {
+				t.Fatalf("old path %s still present after rename", old)
+			}
+		}
+		checks := []struct {
+			path string
+			id   string
+			body string
+		}{
+			{root, ids["root"], ""},
+			{root + "/sub", ids["sub"], ""},
+			{root + "/sub/deep", ids["deep"], "deep"},
+			{root + "/sub/other", ids["other"], "other"},
+			{root + "/top.txt", ids["top"], "top"},
+		}
+		for _, check := range checks {
+			file, ok := byPath[check.path]
+			if !ok {
+				t.Fatalf("missing renamed path %s; paths=%v", check.path, byPath)
+			}
+			if file.ID != check.id || string(file.Body) != check.body {
+				t.Fatalf("renamed %s = id %q body %q, want id %q body %q", check.path, file.ID, file.Body, check.id, check.body)
+			}
+		}
+	}
+	rename := func(t *testing.T, sim *ArraySimulator, destParent, oldPath, newName string) (*http.Response, []byte, error) {
+		t.Helper()
+		body := fmt.Sprintf(`{"name":%q,"action":"RENAME","old_path":%q,"clobber":false}`, newName, oldPath)
+		return simHTTP(ctx, sim, http.MethodPost, "/v1/files/"+destParent+"/entries/", []byte(body), nil)
+	}
+
+	t.Run("successful", func(t *testing.T) {
+		sim, dest, ids := newTree(t)
+		current := "/vol/src"
+		for i := 0; i < 8; i++ {
+			name := fmt.Sprintf("renamed-%d", i)
+			resp, body, err := rename(t, sim, dest, current, name)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("rename %d = %v, %v body=%s", i, resp, err, body)
+			}
+			current = "/vol/dest/" + name
+			assertMoved(t, sim, current, ids)
+		}
+	})
+
+	t.Run("lost-response", func(t *testing.T) {
+		sim, dest, ids := newTree(t)
+		sim.AddFault(FaultRule{
+			Name:           "rename-after-commit-drop",
+			Method:         http.MethodPost,
+			OperationName:  "file.entries.post",
+			FaultPoint:     FaultAfterCommit,
+			DropConnection: true,
+		})
+		if _, _, err := rename(t, sim, dest, "/vol/src", "renamed"); err == nil {
+			t.Fatal("dropped rename response unexpectedly returned a response")
+		}
+		// The lost response must still represent a coherent committed subtree,
+		// and its audit record must already be visible at EOF.
+		trace := sim.Trace()
+		if len(trace) == 0 {
+			t.Fatal("rename audit trace missing at EOF")
+		}
+		last := trace[len(trace)-1]
+		if !last.FaultApplied || !last.Committed || last.StatusCode != 0 {
+			t.Fatalf("lost rename trace = %+v", last)
+		}
+		assertMoved(t, sim, "/vol/dest/renamed", ids)
+	})
+}
+
+func TestSimulatorSnapshotWritesAndDeleteDraining(t *testing.T) {
+	ctx := context.Background()
+	sim := NewPlainArraySimulatorWithOptions(ArraySimulatorOptions{
+		Profile:             MustRecordedProfile("7.11.0"),
+		SnapshotDeletePolls: 2,
+	})
+	t.Cleanup(sim.Close)
+	dirID := sim.SeedFile("/vol/data", qumulo.FileTypeDirectory, nil)
+	fileID := sim.SeedFile("/vol/data/file.txt", qumulo.FileTypeFile, []byte("original"))
+	liveSourceID := sim.SeedFile("/vol/source.txt", qumulo.FileTypeFile, []byte("MUTATED!"))
+
+	createSnapshot := func(suffix string) qumulo.Snapshot {
+		t.Helper()
+		body := fmt.Sprintf(`{"name_suffix":%q,"source_file_id":%q,"expiration":""}`, suffix, dirID)
+		resp, raw, err := simHTTP(ctx, sim, http.MethodPost, "/v3/snapshots/", []byte(body), nil)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("create snapshot = %v, %v body=%s", resp, err, raw)
+		}
+		var snap qumulo.Snapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+	listSnapshots := func(filter string) []qumulo.Snapshot {
+		t.Helper()
+		resp, raw, err := simHTTP(ctx, sim, http.MethodGet, "/v3/snapshots/?filter="+filter, nil, nil)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("list snapshots %s = %v, %v body=%s", filter, resp, err, raw)
+		}
+		var page struct {
+			Entries []qumulo.Snapshot `json:"entries"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			t.Fatal(err)
+		}
+		return page.Entries
+	}
+
+	snap := createSnapshot("frozen")
+	// Copying into a snapshot destination is rejected before mutating the
+	// frozen tree.
+	copyBody := fmt.Sprintf(`{"source_id":%q,"source_offset":"0","target_offset":"0","length":"8"}`, liveSourceID)
+	resp, _, err := simHTTP(ctx, sim, http.MethodPost, fmt.Sprintf("/v1/files/%s/copy-chunk?snapshot=%d", fileID, snap.ID), []byte(copyBody), nil)
+	if err != nil || resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("snapshot destination copy-chunk = %v, %v; want 405", resp, err)
+	}
+	resp, raw, err := simHTTP(ctx, sim, http.MethodGet, fmt.Sprintf("/v1/files/%s/data?snapshot=%d", fileID, snap.ID), nil, map[string]string{"Accept": "application/octet-stream"})
+	if err != nil || resp.StatusCode != http.StatusOK || string(raw) != "original" {
+		t.Fatalf("frozen snapshot data = %d %q, %v; want original", resp.StatusCode, raw, err)
+	}
+	// Copying from the snapshot into a live destination still works.
+	liveDestID := sim.SeedFile("/vol/live-dest.txt", qumulo.FileTypeFile, []byte("XXXXXXXX"))
+	copyFromSnap := fmt.Sprintf(`{"source_id":%q,"source_snapshot":%d,"source_offset":"0","target_offset":"0","length":"8"}`, fileID, snap.ID)
+	resp, _, err = simHTTP(ctx, sim, http.MethodPost, fmt.Sprintf("/v1/files/%s/copy-chunk", liveDestID), []byte(copyFromSnap), nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("snapshot source copy-chunk = %v, %v; want 200", resp, err)
+	}
+	resp, raw, err = simHTTP(ctx, sim, http.MethodGet, fmt.Sprintf("/v1/files/%s/data", liveDestID), nil, map[string]string{"Accept": "application/octet-stream"})
+	if err != nil || resp.StatusCode != http.StatusOK || string(raw) != "original" {
+		t.Fatalf("live copy result = %d %q, %v; want original", resp.StatusCode, raw, err)
+	}
+
+	// DELETE keeps the snapshot visible with in_delete=true until the
+	// configured drain polls complete, and list filters reflect that state.
+	resp, raw, err = simHTTP(ctx, sim, http.MethodDelete, fmt.Sprintf("/v3/snapshots/%d", snap.ID), nil, nil)
+	if err != nil || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("delete snapshot = %v, %v body=%s", resp, err, raw)
+	}
+	var deleted qumulo.Snapshot
+	if err := json.Unmarshal(raw, &deleted); err != nil || !deleted.InDelete {
+		t.Fatalf("delete response = %+v, %v; want in_delete", deleted, err)
+	}
+	state := sim.SnapshotState()
+	if len(state.Snapshots) != 1 || !state.Snapshots[0].InDelete {
+		t.Fatalf("state immediately after delete = %+v; want deleting record", state.Snapshots)
+	}
+	if got := len(listSnapshots("exclude_in_delete")); got != 0 {
+		t.Fatalf("exclude_in_delete count = %d, want 0", got)
+	}
+	if got := len(listSnapshots("only_in_delete")); got != 1 {
+		t.Fatalf("only_in_delete count = %d, want 1", got)
+	}
+	if got := len(listSnapshots("all")); got != 1 {
+		t.Fatalf("all count during drain = %d, want 1", got)
+	}
+	for i := 0; i < 2; i++ {
+		resp, raw, err = simHTTP(ctx, sim, http.MethodGet, fmt.Sprintf("/v3/snapshots/%d", snap.ID), nil, nil)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("drain poll %d = %v, %v body=%s", i, resp, err, raw)
+		}
+		var polled qumulo.Snapshot
+		if err := json.Unmarshal(raw, &polled); err != nil || !polled.InDelete {
+			t.Fatalf("drain poll %d = %+v, %v; want in_delete", i, polled, err)
+		}
+	}
+	resp, _, err = simHTTP(ctx, sim, http.MethodGet, fmt.Sprintf("/v3/snapshots/%d", snap.ID), nil, nil)
+	if err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("completed drain poll = %v, %v; want 404", resp, err)
+	}
+	if got := len(sim.SnapshotState().Snapshots); got != 0 {
+		t.Fatalf("snapshot state after drain = %d, want 0", got)
+	}
+
+	// A lost DELETE response is still committed, stays draining, and a retry
+	// during the drain does not discard the deletion.
+	snap2 := createSnapshot("lost-delete")
+	sim.AddFault(FaultRule{
+		Name:           "snapshot-delete-after-commit-drop",
+		Method:         http.MethodDelete,
+		OperationName:  "snapshot.delete",
+		FaultPoint:     FaultAfterCommit,
+		DropConnection: true,
+	})
+	if _, _, err := simHTTP(ctx, sim, http.MethodDelete, fmt.Sprintf("/v3/snapshots/%d", snap2.ID), nil, nil); err == nil {
+		t.Fatal("dropped snapshot DELETE unexpectedly returned a response")
+	}
+	trace := sim.Trace()
+	last := trace[len(trace)-1]
+	if !last.FaultApplied || !last.Committed || last.StatusCode != 0 {
+		t.Fatalf("lost snapshot DELETE trace = %+v", last)
+	}
+	state = sim.SnapshotState()
+	if len(state.Snapshots) != 1 || !state.Snapshots[0].InDelete {
+		t.Fatalf("state after lost DELETE = %+v; want draining in_delete record", state.Snapshots)
+	}
+	if got := len(listSnapshots("only_in_delete")); got != 1 {
+		t.Fatalf("only_in_delete after lost DELETE = %d, want 1", got)
+	}
+	resp, _, err = simHTTP(ctx, sim, http.MethodDelete, fmt.Sprintf("/v3/snapshots/%d", snap2.ID), nil, nil)
+	if err != nil || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("retry DELETE during drain = %v, %v; want 202", resp, err)
+	}
+	for i := 0; i < 2; i++ {
+		resp, _, err = simHTTP(ctx, sim, http.MethodGet, fmt.Sprintf("/v3/snapshots/%d", snap2.ID), nil, nil)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("retry drain poll %d = %v, %v; want 200", i, resp, err)
+		}
+	}
+	resp, _, err = simHTTP(ctx, sim, http.MethodGet, fmt.Sprintf("/v3/snapshots/%d", snap2.ID), nil, nil)
+	if err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("final retry drain poll = %v, %v; want 404", resp, err)
+	}
+}
+
+func TestSimulatorDroppedResponseRecordsAuditBeforeEOF(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		point     FaultPoint
+		committed bool
+	}{
+		{name: "before-commit", point: FaultBeforeCommit, committed: false},
+		{name: "after-commit", point: FaultAfterCommit, committed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sim := NewPlainArraySimulator(MustRecordedProfile("7.11.0"))
+			t.Cleanup(sim.Close)
+			sim.AddFault(FaultRule{
+				Name:           tc.name,
+				Method:         http.MethodPost,
+				PathExact:      "/v1/s3/buckets/",
+				OperationName:  "bucket.create",
+				FaultPoint:     tc.point,
+				DropConnection: true,
+				Remaining:      -1,
+			})
+			for i := 0; i < 25; i++ {
+				name := fmt.Sprintf("%s-bucket-%d", tc.name, i)
+				_, _, err := simHTTP(ctx, sim, http.MethodPost, "/v1/s3/buckets/", []byte(fmt.Sprintf(`{"name":%q}`, name)), nil)
+				if err == nil {
+					t.Fatalf("iteration %d: dropped request unexpectedly returned a response", i)
+				}
+				// Read Trace immediately after EOF with no intervening locks.
+				trace := sim.Trace()
+				if len(trace) != i+1 {
+					t.Fatalf("iteration %d: trace length at EOF = %d, want %d", i, len(trace), i+1)
+				}
+				last := trace[len(trace)-1]
+				if !last.FaultApplied || last.Committed != tc.committed || last.StatusCode != 0 || last.Method != http.MethodPost {
+					t.Fatalf("iteration %d: EOF trace = %+v, want committed=%v faulted status 0", i, last, tc.committed)
+				}
+				buckets := len(sim.SnapshotState().Buckets)
+				if tc.committed && buckets != i+1 {
+					t.Fatalf("iteration %d: committed buckets = %d, want %d", i, buckets, i+1)
+				}
+				if !tc.committed && buckets != 0 {
+					t.Fatalf("iteration %d: before-commit fault mutated buckets = %d", i, buckets)
+				}
+			}
+		})
+	}
+}
+
+func TestSimulatorSnapshotStateDeepCopiesAndConcurrentAccess(t *testing.T) {
+	ctx := context.Background()
+	sim := NewPlainArraySimulatorWithOptions(ArraySimulatorOptions{
+		Profile:             MustRecordedProfile("7.11.0"),
+		DirectoryPageSize:   2,
+		SnapshotDeletePolls: 2,
+		TreeDeletePolls:     1,
+	})
+	t.Cleanup(sim.Close)
+	dirID := sim.SeedFile("/concurrent/dir", qumulo.FileTypeDirectory, nil)
+	fileID := sim.SeedFile("/concurrent/dir/file", qumulo.FileTypeFile, []byte("alpha"))
+
+	resp, raw, err := simHTTP(ctx, sim, http.MethodPost, "/v3/snapshots/", []byte(fmt.Sprintf(`{"name_suffix":"deep","source_file_id":%q,"expiration":""}`, dirID)), nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("create snapshot = %v, %v body=%s", resp, err, raw)
+	}
+	var snap qumulo.Snapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		t.Fatal(err)
+	}
+	// Install a non-nil PolicyID through the internal state so every pointer
+	// field is exercised, then verify SnapshotState clones them all.
+	policyID := int64(7)
+	sim.mu.Lock()
+	sim.snapshots[snap.ID].Snap.PolicyID = &policyID
+	sim.mu.Unlock()
+	state := sim.SnapshotState()
+	if len(state.Snapshots) != 1 || state.Snapshots[0].Expiration == nil || state.Snapshots[0].PolicyID == nil {
+		t.Fatalf("snapshot state = %+v", state.Snapshots)
+	}
+	*state.Snapshots[0].Expiration = "tampered"
+	*state.Snapshots[0].PolicyID = 99
+	fresh := sim.SnapshotState()
+	if got := *fresh.Snapshots[0].Expiration; got != "" {
+		t.Fatalf("mutating returned Expiration changed simulator state to %q", got)
+	}
+	if got := *fresh.Snapshots[0].PolicyID; got != 7 {
+		t.Fatalf("mutating returned PolicyID changed simulator state to %d", got)
+	}
+	resp, raw, err = simHTTP(ctx, sim, http.MethodGet, fmt.Sprintf("/v3/snapshots/%d", snap.ID), nil, nil)
+	if err != nil || resp.StatusCode != http.StatusOK || strings.Contains(string(raw), "tampered") {
+		t.Fatalf("HTTP snapshot after state mutation = %v, %v body=%s", resp, err, raw)
+	}
+
+	// Concurrent HTTP mutation/read, state inspection, deep-copy mutation and
+	// tuning setters must all be race-free.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	report := func(err error) {
+		if err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}
+	}
+	for worker := 0; worker < 2; worker++ {
+		worker := worker
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				name := fmt.Sprintf("w%d-f%d", worker, i)
+				resp, _, err := simHTTP(ctx, sim, http.MethodPost, "/v1/files/"+dirID+"/entries/", []byte(fmt.Sprintf(`{"name":%q,"action":"CREATE_FILE"}`, name)), nil)
+				if err != nil {
+					report(err)
+					return
+				}
+				if resp.StatusCode != http.StatusOK {
+					report(fmt.Errorf("create file status %d", resp.StatusCode))
+					return
+				}
+				resp, _, err = simHTTP(ctx, sim, http.MethodGet, "/v1/files/"+dirID+"/entries/", nil, nil)
+				if err != nil {
+					report(err)
+					return
+				}
+				if resp.StatusCode != http.StatusOK {
+					report(fmt.Errorf("list entries status %d", resp.StatusCode))
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			state := sim.SnapshotState()
+			for index := range state.Snapshots {
+				if state.Snapshots[index].Expiration != nil {
+					*state.Snapshots[index].Expiration = "race"
+				}
+				if state.Snapshots[index].PolicyID != nil {
+					*state.Snapshots[index].PolicyID = int64(i)
+				}
+			}
+			if _, _, err := simHTTP(ctx, sim, http.MethodGet, fmt.Sprintf("/v3/snapshots/%d", snap.ID), nil, nil); err != nil {
+				report(err)
+				return
+			}
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			sim.SetDirectoryPageSize(1 + i%3)
+			sim.SetSnapshotDeletePolls(i % 3)
+			sim.SetTreeDeletePolls(i % 2)
+			sim.SetTreeDeleteError("")
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			body := fmt.Sprintf(`{"name_suffix":%q,"source_file_id":%q,"expiration":""}`, fmt.Sprintf("race-%d", i), dirID)
+			resp, raw, err := simHTTP(ctx, sim, http.MethodPost, "/v3/snapshots/", []byte(body), nil)
+			if err != nil {
+				report(err)
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				report(fmt.Errorf("create snapshot status %d body=%s", resp.StatusCode, raw))
+				return
+			}
+			var created qumulo.Snapshot
+			if err := json.Unmarshal(raw, &created); err != nil {
+				report(err)
+				return
+			}
+			resp, _, err = simHTTP(ctx, sim, http.MethodDelete, fmt.Sprintf("/v3/snapshots/%d", created.ID), nil, nil)
+			if err != nil {
+				report(err)
+				return
+			}
+			if resp.StatusCode != http.StatusAccepted {
+				report(fmt.Errorf("delete snapshot status %d", resp.StatusCode))
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	// The original snapshot and file must remain coherent.
+	final := sim.SnapshotState()
+	foundFile := false
+	for _, file := range final.Files {
+		if file.ID == fileID && file.Path == "/concurrent/dir/file" && string(file.Body) == "alpha" {
+			foundFile = true
+		}
+	}
+	if !foundFile {
+		t.Fatal("concurrent access corrupted the seeded file")
+	}
+}
+
+func TestSimulatorNFSRequireTLSVersionGate(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		version string
+		wantTLS bool
+	}{
+		{version: "7.9.2.2", wantTLS: false},
+		{version: "7.10.0", wantTLS: false},
+		{version: "7.11.0", wantTLS: true},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			sim := NewPlainArraySimulator(MustRecordedProfile(tc.version))
+			t.Cleanup(sim.Close)
+			sim.SeedFile("/vol/export", qumulo.FileTypeDirectory, nil)
+			body := []byte(`{"export_path":"/exports/version-gate","fs_path":"/vol/export","description":"capture","restrictions":[{"host_restrictions":["192.0.2.0/24"],"require_privileged_port":false,"read_only":false,"required_authentication_mode":"AUTHENTICATION_MODE_NONE","user_mapping":"NFS_MAP_NONE","require_tls":true}]}`)
+			resp, raw, err := simHTTP(ctx, sim, http.MethodPost, "/v2/nfs/exports/", body, nil)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("create NFS export = %v, %v body=%s", resp, err, raw)
+			}
+			if got := bytes.Contains(raw, []byte(`"require_tls"`)); got != tc.wantTLS {
+				t.Fatalf("%s create response require_tls=%v want %v: %s", tc.version, got, tc.wantTLS, raw)
+			}
+			resp, raw, err = simHTTP(ctx, sim, http.MethodGet, "/v2/nfs/exports/", nil, nil)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("list NFS exports = %v, %v body=%s", resp, err, raw)
+			}
+			if got := bytes.Contains(raw, []byte(`"require_tls"`)); got != tc.wantTLS {
+				t.Fatalf("%s list response require_tls=%v want %v: %s", tc.version, got, tc.wantTLS, raw)
+			}
+			state := sim.SnapshotState()
+			if len(state.NFSExports) != 1 || len(state.NFSExports[0].Restrictions) != 1 {
+				t.Fatalf("%s NFS state = %+v", tc.version, state.NFSExports)
+			}
+			requireTLS := state.NFSExports[0].Restrictions[0].RequireTLS
+			if (requireTLS != nil) != tc.wantTLS {
+				t.Fatalf("%s state RequireTLS=%v want present=%v", tc.version, requireTLS, tc.wantTLS)
+			}
+		})
 	}
 }
 

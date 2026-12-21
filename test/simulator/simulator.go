@@ -70,11 +70,16 @@ type RequestRecord struct {
 
 // ArraySimulatorOptions configures a new ArraySimulator.
 type ArraySimulatorOptions struct {
-	Profile         CoreVersionProfile
-	ETagIfMatchMode ETagIfMatchMode
-	PlainHTTP       bool
-	RequireAuth     *bool
-	Token           string
+	Profile               CoreVersionProfile
+	ETagIfMatchMode       ETagIfMatchMode
+	PolicyETagIfMatchMode ETagIfMatchMode
+	PlainHTTP             bool
+	RequireAuth           *bool
+	Token                 string
+	DirectoryPageSize     int
+	SnapshotDeletePolls   int
+	TreeDeletePolls       int
+	TreeDeleteError       string
 }
 
 // ArraySimulator is a stateful, concurrency-safe in-process Qumulo REST array.
@@ -84,6 +89,7 @@ type ArraySimulator struct {
 
 	profile             CoreVersionProfile
 	etagMode            ETagIfMatchMode
+	policyEtagMode      ETagIfMatchMode
 	requireAuth         bool
 	token               string
 	mux                 *http.ServeMux
@@ -104,10 +110,10 @@ type ArraySimulator struct {
 	smbShares           map[string]*smbRecord
 	snapshots           map[int64]*snapshotRecord
 	treeJobs            map[string]*treeDeleteRecord
-	DirectoryPageSize   int
-	SnapshotDeletePolls int
-	TreeDeletePolls     int
-	TreeDeleteError     string
+	directoryPageSize   int
+	snapshotDeletePolls int
+	treeDeletePolls     int
+	treeDeleteError     string
 }
 
 type fileNode struct {
@@ -167,8 +173,9 @@ type smbRecord struct {
 }
 
 type snapshotRecord struct {
-	Snap qumulo.Snapshot
-	Tree map[string]*fileNode
+	Snap                 qumulo.Snapshot
+	Tree                 map[string]*fileNode
+	DeletePollsRemaining int
 }
 
 type treeDeleteRecord struct {
@@ -273,6 +280,16 @@ func NewArraySimulatorWithOptions(opts ArraySimulatorOptions) *ArraySimulator {
 	if mode == "" {
 		mode = ETagIfMatchEnforced
 	}
+	policyMode := opts.PolicyETagIfMatchMode
+	if policyMode == "" {
+		if opts.ETagIfMatchMode != "" {
+			policyMode = opts.ETagIfMatchMode
+		} else if profile.PolicyETagIfMatchMode != "" {
+			policyMode = profile.PolicyETagIfMatchMode
+		} else {
+			policyMode = mode
+		}
+	}
 	token := strings.TrimSpace(opts.Token)
 	if token == "" {
 		token = "test-token"
@@ -282,11 +299,16 @@ func NewArraySimulatorWithOptions(opts ArraySimulatorOptions) *ArraySimulator {
 		requireAuth = *opts.RequireAuth
 	}
 	s := &ArraySimulator{
-		profile:     profile,
-		etagMode:    mode,
-		requireAuth: requireAuth,
-		token:       token,
-		mux:         http.NewServeMux(),
+		profile:             profile,
+		etagMode:            mode,
+		policyEtagMode:      policyMode,
+		requireAuth:         requireAuth,
+		token:               token,
+		mux:                 http.NewServeMux(),
+		directoryPageSize:   opts.DirectoryPageSize,
+		snapshotDeletePolls: opts.SnapshotDeletePolls,
+		treeDeletePolls:     opts.TreeDeletePolls,
+		treeDeleteError:     opts.TreeDeleteError,
 	}
 	s.resetLocked()
 	s.registerRoutes()
@@ -309,6 +331,45 @@ func (s *ArraySimulator) ETagIfMatchMode() ETagIfMatchMode {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.etagMode
+}
+
+// PolicyETagIfMatchMode returns the configured bucket-policy validator mode.
+func (s *ArraySimulator) PolicyETagIfMatchMode() ETagIfMatchMode {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.policyEtagMode
+}
+
+// SetDirectoryPageSize updates the directory listing page size under the
+// simulator mutex.
+func (s *ArraySimulator) SetDirectoryPageSize(n int) {
+	s.mu.Lock()
+	s.directoryPageSize = n
+	s.mu.Unlock()
+}
+
+// SetSnapshotDeletePolls updates how many snapshot GET polls a deletion
+// remains visible with in_delete=true before disappearing.
+func (s *ArraySimulator) SetSnapshotDeletePolls(n int) {
+	s.mu.Lock()
+	s.snapshotDeletePolls = n
+	s.mu.Unlock()
+}
+
+// SetTreeDeletePolls updates how many RUNNING responses new tree-delete jobs
+// return before reporting completion.
+func (s *ArraySimulator) SetTreeDeletePolls(n int) {
+	s.mu.Lock()
+	s.treeDeletePolls = n
+	s.mu.Unlock()
+}
+
+// SetTreeDeleteError configures the error message that makes new tree-delete
+// jobs abort instead of completing.
+func (s *ArraySimulator) SetTreeDeleteError(message string) {
+	s.mu.Lock()
+	s.treeDeleteError = message
+	s.mu.Unlock()
 }
 
 // Token returns the bearer token accepted by the simulator.
@@ -509,8 +570,9 @@ func (s *ArraySimulator) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if rule != nil {
 		switch rule.FaultPoint {
 		case FaultBeforeCommit:
-			if rule.DropConnection && dropConnection(w) {
+			if rule.DropConnection && dropConnection(w, func() {
 				s.record(RequestRecord{Method: r.Method, Path: r.URL.Path, StatusCode: 0, Committed: false, FaultApplied: true, Timestamp: start})
+			}) {
 				return
 			}
 			sw := newSimResponseWriter(w)
@@ -526,8 +588,9 @@ func (s *ArraySimulator) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			committed := capture.committed
 			if committed {
-				if rule.DropConnection && dropConnection(w) {
+				if rule.DropConnection && dropConnection(w, func() {
 					s.record(RequestRecord{Method: r.Method, Path: r.URL.Path, StatusCode: 0, Committed: true, FaultApplied: true, Timestamp: start})
+				}) {
 					return
 				}
 				faultWriter := newSimResponseWriter(w)
@@ -646,7 +709,11 @@ func defaultFaultClass(status int) string {
 	}
 }
 
-func dropConnection(w http.ResponseWriter) bool {
+// dropConnection hijacks the client connection, runs beforeClose while the
+// client can still not observe EOF, then closes the socket. Recording the
+// audit entry inside beforeClose guarantees the record is visible to a test
+// as soon as the client observes the dropped connection.
+func dropConnection(w http.ResponseWriter, beforeClose func()) bool {
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		return false
@@ -654,6 +721,9 @@ func dropConnection(w http.ResponseWriter) bool {
 	conn, _, err := hijacker.Hijack()
 	if err != nil {
 		return false
+	}
+	if beforeClose != nil {
+		beforeClose()
 	}
 	_ = conn.Close()
 	return true
@@ -927,7 +997,7 @@ func (s *ArraySimulator) SnapshotState() SimulatorState {
 		}
 		sort.Slice(uploads, func(i, j int) bool { return uploads[i].UploadID < uploads[j].UploadID })
 		state.Buckets = append(state.Buckets, BucketState{
-			Bucket: b.Bucket, Policy: b.Policy.Clone(), ETag: formatETag(b.PolicyVersion, s.etagMode), Uploads: uploads,
+			Bucket: cloneBucket(b.Bucket), Policy: b.Policy.Clone(), ETag: formatETag(b.PolicyVersion, s.policyEtagMode), Uploads: uploads,
 		})
 	}
 	keyIDs := make([]string, 0, len(s.accessKeys))
@@ -938,7 +1008,7 @@ func (s *ArraySimulator) SnapshotState() SimulatorState {
 	for _, id := range keyIDs {
 		k := s.accessKeys[id]
 		state.AccessKeys = append(state.AccessKeys, AccessKeyState{
-			AccessKeyID: k.AccessKeyID, SecretAccessKey: k.SecretAccessKey, Owner: k.Owner, CreationTime: k.CreationTime,
+			AccessKeyID: k.AccessKeyID, SecretAccessKey: k.SecretAccessKey, Owner: cloneIdentity(k.Owner), CreationTime: k.CreationTime,
 		})
 	}
 	exportIDs := make([]string, 0, len(s.nfsExports))
@@ -965,7 +1035,7 @@ func (s *ArraySimulator) SnapshotState() SimulatorState {
 	}
 	sort.Slice(snapIDs, func(i, j int) bool { return snapIDs[i] < snapIDs[j] })
 	for _, id := range snapIDs {
-		state.Snapshots = append(state.Snapshots, SnapshotRecord{Snapshot: s.snapshots[id].Snap})
+		state.Snapshots = append(state.Snapshots, SnapshotRecord{Snapshot: cloneSnapshot(s.snapshots[id].Snap)})
 	}
 	jobIDs := make([]string, 0, len(s.treeJobs))
 	for id := range s.treeJobs {
@@ -1007,6 +1077,41 @@ func (s *ArraySimulator) SeedFile(fsPath, fileType string, body []byte) string {
 	return node.ID
 }
 
+func cloneSnapshot(snap qumulo.Snapshot) qumulo.Snapshot {
+	cp := snap
+	if snap.PolicyID != nil {
+		v := *snap.PolicyID
+		cp.PolicyID = &v
+	}
+	if snap.Expiration != nil {
+		v := *snap.Expiration
+		cp.Expiration = &v
+	}
+	return cp
+}
+
+func cloneIdentity(identity qumulo.Identity) qumulo.Identity {
+	cp := identity
+	if identity.UID != nil {
+		v := *identity.UID
+		cp.UID = &v
+	}
+	if identity.GID != nil {
+		v := *identity.GID
+		cp.GID = &v
+	}
+	return cp
+}
+
+func cloneBucket(bucket qumulo.Bucket) qumulo.Bucket {
+	cp := bucket
+	if bucket.LockConfig.DefaultRetention != nil {
+		v := *bucket.LockConfig.DefaultRetention
+		cp.LockConfig.DefaultRetention = &v
+	}
+	return cp
+}
+
 func cloneACL(acl *qumulo.ACL) *qumulo.ACL {
 	if acl == nil {
 		return nil
@@ -1032,6 +1137,65 @@ func cloneNode(n *fileNode) *fileNode {
 	cp.Body = append([]byte(nil), n.Body...)
 	cp.ACL = cloneACL(n.ACL)
 	return &cp
+}
+
+func versionAtLeast(version string, wantMajor, wantMinor, wantPatch int) bool {
+	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	parts := strings.Split(version, ".")
+	if len(parts) < 2 {
+		return true
+	}
+	nums := make([]int, 3)
+	for i := 0; i < 3 && i < len(parts); i++ {
+		digits := parts[i]
+		for j, r := range digits {
+			if r < '0' || r > '9' {
+				digits = digits[:j]
+				break
+			}
+		}
+		if digits == "" {
+			return true
+		}
+		nums[i], _ = strconv.Atoi(digits)
+	}
+	want := []int{wantMajor, wantMinor, wantPatch}
+	for i := 0; i < 3; i++ {
+		if nums[i] != want[i] {
+			return nums[i] > want[i]
+		}
+	}
+	return true
+}
+
+func (s *ArraySimulator) nfsSupportsRequireTLS() bool {
+	return versionAtLeast(s.profile.Version, 7, 11, 0)
+}
+
+func (s *ArraySimulator) normalizeNFSRestrictions(in []qumulo.NFSRestriction) []qumulo.NFSRestriction {
+	out := make([]qumulo.NFSRestriction, len(in))
+	for i, r := range in {
+		cp := r
+		cp.HostRestrictions = append([]string(nil), r.HostRestrictions...)
+		if r.MapToUser != nil {
+			v := *r.MapToUser
+			cp.MapToUser = &v
+		}
+		if r.MapToGroup != nil {
+			v := *r.MapToGroup
+			cp.MapToGroup = &v
+		}
+		if r.RequireTLS != nil {
+			v := *r.RequireTLS
+			cp.RequireTLS = &v
+		}
+		if !s.nfsSupportsRequireTLS() {
+			// require_tls did not exist before Core 7.11.0.
+			cp.RequireTLS = nil
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 func cloneNFSExport(e qumulo.NFSExport) qumulo.NFSExport {
@@ -1062,6 +1226,7 @@ func cloneSMBShare(sh qumulo.SMBShare) qumulo.SMBShare {
 	cp.Permissions = make([]qumulo.SMBSharePermission, len(sh.Permissions))
 	for i, p := range sh.Permissions {
 		cp.Permissions[i] = p
+		cp.Permissions[i].Trustee = cloneIdentity(p.Trustee)
 		cp.Permissions[i].Rights = append([]qumulo.SMBRight(nil), p.Rights...)
 	}
 	cp.NetworkPermissions = make([]qumulo.SMBNetworkPermission, len(sh.NetworkPermissions))
@@ -1074,6 +1239,9 @@ func cloneSMBShare(sh qumulo.SMBShare) qumulo.SMBShare {
 }
 
 func formatETag(version int, mode ETagIfMatchMode) string {
+	if mode == ETagIfMatchAbsent {
+		return ""
+	}
 	base := `"` + strconv.Itoa(version) + `"`
 	if mode == ETagIfMatchWeak {
 		return "W/" + base
@@ -1088,7 +1256,7 @@ func normalizeETag(raw string) string {
 }
 
 func ifMatchAllows(r *http.Request, version int, mode ETagIfMatchMode) bool {
-	if mode == ETagIfMatchIgnored {
+	if mode == ETagIfMatchIgnored || mode == ETagIfMatchAbsent {
 		return true
 	}
 	header := strings.TrimSpace(r.Header.Get("If-Match"))
@@ -1111,7 +1279,7 @@ func ifMatchAllows(r *http.Request, version int, mode ETagIfMatchMode) bool {
 }
 
 func bumpVersion(version int, mode ETagIfMatchMode) int {
-	if mode == ETagIfMatchIgnored {
+	if mode == ETagIfMatchIgnored || mode == ETagIfMatchAbsent {
 		return version
 	}
 	return version + 1
@@ -1376,11 +1544,57 @@ func (s *ArraySimulator) handleAccessKeys(w http.ResponseWriter, r *http.Request
 			}
 			entries = append(entries, qumulo.AccessKey{
 				AccessKeyID:  k.AccessKeyID,
-				Owner:        k.Owner,
+				Owner:        cloneIdentity(k.Owner),
 				CreationTime: k.CreationTime,
 			})
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "paging": map[string]any{"next": nil}})
+		limit := 0
+		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed <= 0 {
+				writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "invalid limit")
+				return
+			}
+			limit = parsed
+		}
+		start := 0
+		if after := strings.TrimSpace(r.URL.Query().Get("after")); after != "" {
+			found := false
+			for i := range entries {
+				if entries[i].AccessKeyID == after {
+					start = i + 1
+					found = true
+					break
+				}
+			}
+			if !found {
+				// Accept an opaque numeric position cursor as well so clients
+				// following paging.next from older recordings make progress.
+				if offset, err := strconv.Atoi(after); err == nil && offset >= 0 && offset <= len(entries) {
+					start = offset
+				} else {
+					writeErr(w, http.StatusBadRequest, qumulo.ErrClassRESTInvalidRequest, "invalid cursor")
+					return
+				}
+			}
+		}
+		end := len(entries)
+		if limit > 0 && end > start+limit {
+			end = start + limit
+		}
+		var next any
+		if end < len(entries) {
+			query := url.Values{}
+			query.Set("after", entries[end-1].AccessKeyID)
+			if limit > 0 {
+				query.Set("limit", strconv.Itoa(limit))
+			}
+			if user != "" {
+				query.Set("user", user)
+			}
+			next = "?" + query.Encode()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"entries": entries[start:end], "paging": map[string]any{"next": next}})
 	case rest == "" && r.Method == http.MethodPost:
 		var in struct {
 			User qumulo.Identity `json:"user"`
@@ -1564,11 +1778,12 @@ func (s *ArraySimulator) handleBuckets(w http.ResponseWriter, r *http.Request) {
 func (s *ArraySimulator) handleBucketPolicy(w http.ResponseWriter, r *http.Request, b *bucketRecord) {
 	switch r.Method {
 	case http.MethodGet:
-		etag := formatETag(b.PolicyVersion, s.etagMode)
-		w.Header().Set("ETag", etag)
+		if etag := formatETag(b.PolicyVersion, s.policyEtagMode); etag != "" {
+			w.Header().Set("ETag", etag)
+		}
 		writeJSON(w, http.StatusOK, b.Policy)
 	case http.MethodPut:
-		if !ifMatchAllows(r, b.PolicyVersion, s.etagMode) {
+		if !ifMatchAllows(r, b.PolicyVersion, s.policyEtagMode) {
 			writeErr(w, http.StatusPreconditionFailed, qumulo.ErrClassRESTPrecondition, "etag mismatch")
 			return
 		}
@@ -1578,8 +1793,10 @@ func (s *ArraySimulator) handleBucketPolicy(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		b.Policy = p.Clone()
-		b.PolicyVersion = bumpVersion(b.PolicyVersion, s.etagMode)
-		w.Header().Set("ETag", formatETag(b.PolicyVersion, s.etagMode))
+		b.PolicyVersion = bumpVersion(b.PolicyVersion, s.policyEtagMode)
+		if etag := formatETag(b.PolicyVersion, s.policyEtagMode); etag != "" {
+			w.Header().Set("ETag", etag)
+		}
 		markCommitted(w)
 		w.WriteHeader(http.StatusOK)
 	default:
@@ -1691,7 +1908,13 @@ func (s *ArraySimulator) handleNFS(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(ids)
 		list := make([]qumulo.NFSExport, 0, len(ids))
 		for _, id := range ids {
-			list = append(list, cloneNFSExport(s.nfsExports[id].Export))
+			export := cloneNFSExport(s.nfsExports[id].Export)
+			if !s.nfsSupportsRequireTLS() {
+				for i := range export.Restrictions {
+					export.Restrictions[i].RequireTLS = nil
+				}
+			}
+			list = append(list, export)
 		}
 		if v3 {
 			writeJSON(w, http.StatusOK, map[string]any{"entries": list})
@@ -1720,7 +1943,7 @@ func (s *ArraySimulator) handleNFS(w http.ResponseWriter, r *http.Request) {
 		id := strconv.FormatInt(s.exportSeq, 10)
 		e := qumulo.NFSExport{
 			ID: id, ExportPath: req.ExportPath, FSPath: req.FSPath, Description: req.Description,
-			Restrictions:           append([]qumulo.NFSRestriction(nil), req.Restrictions...),
+			Restrictions:           s.normalizeNFSRestrictions(req.Restrictions),
 			FieldsToPresentAs32Bit: append([]qumulo.NFS32BitField(nil), req.FieldsToPresentAs32Bit...),
 			TenantID:               req.TenantID,
 		}
@@ -1738,7 +1961,13 @@ func (s *ArraySimulator) handleNFS(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		w.Header().Set("ETag", formatETag(record.Version, s.etagMode))
-		writeJSON(w, http.StatusOK, cloneNFSExport(record.Export))
+		export := cloneNFSExport(record.Export)
+		if !s.nfsSupportsRequireTLS() {
+			for i := range export.Restrictions {
+				export.Restrictions[i].RequireTLS = nil
+			}
+		}
+		writeJSON(w, http.StatusOK, export)
 	case http.MethodPatch, http.MethodPut:
 		if !ifMatchAllows(r, record.Version, s.etagMode) {
 			writeErr(w, http.StatusPreconditionFailed, qumulo.ErrClassRESTPrecondition, "etag mismatch")
@@ -1753,7 +1982,7 @@ func (s *ArraySimulator) handleNFS(w http.ResponseWriter, r *http.Request) {
 			record.Export.ExportPath = req.ExportPath
 			record.Export.FSPath = req.FSPath
 			record.Export.Description = req.Description
-			record.Export.Restrictions = append([]qumulo.NFSRestriction(nil), req.Restrictions...)
+			record.Export.Restrictions = s.normalizeNFSRestrictions(req.Restrictions)
 			record.Export.FieldsToPresentAs32Bit = append([]qumulo.NFS32BitField(nil), req.FieldsToPresentAs32Bit...)
 			record.Export.TenantID = req.TenantID
 		} else {
@@ -1775,7 +2004,7 @@ func (s *ArraySimulator) handleNFS(w http.ResponseWriter, r *http.Request) {
 				record.Export.Description = *req.Description
 			}
 			if req.Restrictions != nil {
-				record.Export.Restrictions = append([]qumulo.NFSRestriction(nil), (*req.Restrictions)...)
+				record.Export.Restrictions = s.normalizeNFSRestrictions(*req.Restrictions)
 			}
 			if req.FieldsToPresentAs32Bit != nil {
 				record.Export.FieldsToPresentAs32Bit = append([]qumulo.NFS32BitField(nil), (*req.FieldsToPresentAs32Bit)...)
@@ -2027,7 +2256,7 @@ func (s *ArraySimulator) handleSnapshots(w http.ResponseWriter, r *http.Request)
 			if filter == "only_in_delete" && !snap.InDelete {
 				continue
 			}
-			entries = append(entries, snap)
+			entries = append(entries, cloneSnapshot(snap))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "paging": map[string]any{"next": nil}})
 	case rest == "" && r.Method == http.MethodPost:
@@ -2056,7 +2285,7 @@ func (s *ArraySimulator) handleSnapshots(w http.ResponseWriter, r *http.Request)
 		snap.Expiration = &expiration
 		s.snapshots[id] = &snapshotRecord{Snap: snap, Tree: s.cloneSubtreeLocked(source)}
 		markCommitted(w)
-		writeJSON(w, http.StatusOK, snap)
+		writeJSON(w, http.StatusOK, cloneSnapshot(snap))
 	case rest != "" && r.Method == http.MethodGet:
 		id, err := strconv.ParseInt(rest, 10, 64)
 		if err != nil || id <= 0 {
@@ -2068,7 +2297,15 @@ func (s *ArraySimulator) handleSnapshots(w http.ResponseWriter, r *http.Request)
 			writeErr(w, http.StatusNotFound, qumulo.ErrClassRESTNotFound, "snapshot not found")
 			return
 		}
-		writeJSON(w, http.StatusOK, record.Snap)
+		if record.Snap.InDelete {
+			if record.DeletePollsRemaining <= 0 {
+				delete(s.snapshots, id)
+				writeErr(w, http.StatusNotFound, qumulo.ErrClassRESTNotFound, "snapshot not found")
+				return
+			}
+			record.DeletePollsRemaining--
+		}
+		writeJSON(w, http.StatusOK, cloneSnapshot(record.Snap))
 	case rest != "" && r.Method == http.MethodDelete:
 		id, err := strconv.ParseInt(rest, 10, 64)
 		if err != nil || id <= 0 {
@@ -2080,11 +2317,12 @@ func (s *ArraySimulator) handleSnapshots(w http.ResponseWriter, r *http.Request)
 			writeErr(w, http.StatusNotFound, qumulo.ErrClassRESTNotFound, "snapshot not found")
 			return
 		}
-		snap := record.Snap
-		snap.InDelete = true
-		delete(s.snapshots, id)
+		if !record.Snap.InDelete {
+			record.Snap.InDelete = true
+			record.DeletePollsRemaining = s.snapshotDeletePolls
+		}
 		markCommitted(w)
-		writeJSON(w, http.StatusAccepted, snap)
+		writeJSON(w, http.StatusAccepted, cloneSnapshot(record.Snap))
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
@@ -2111,9 +2349,9 @@ func (s *ArraySimulator) handleTreeDelete(w http.ResponseWriter, r *http.Request
 			writeErr(w, http.StatusNotFound, qumulo.ErrClassFSNoSuchEntry, "tree-delete target not found")
 			return
 		}
-		state := &treeDeleteRecord{ID: in.ID, Status: "RUNNING", RemainingPolls: s.TreeDeletePolls}
-		if s.TreeDeleteError != "" {
-			message := s.TreeDeleteError
+		state := &treeDeleteRecord{ID: in.ID, Status: "RUNNING", RemainingPolls: s.treeDeletePolls}
+		if s.treeDeleteError != "" {
+			message := s.treeDeleteError
 			state.LastErrorMessage = &message
 			state.Status = "ABORTED"
 		}
@@ -2479,8 +2717,8 @@ func (s *ArraySimulator) handleFileEntries(w http.ResponseWriter, r *http.Reques
 			start = value
 		}
 		end := total
-		if s.DirectoryPageSize > 0 && end > start+s.DirectoryPageSize {
-			end = start + s.DirectoryPageSize
+		if s.directoryPageSize > 0 && end > start+s.directoryPageSize {
+			end = start + s.directoryPageSize
 		}
 		if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && limit > 0 && end > start+limit {
 			end = start + limit
@@ -2557,20 +2795,28 @@ func (s *ArraySimulator) handleFileEntries(w http.ResponseWriter, r *http.Reques
 				writeErr(w, http.StatusNotFound, qumulo.ErrClassFSNoSuchEntry, "source gone")
 				return
 			}
-			oldPrefix := strings.TrimRight(old.Path, "/") + "/"
-			toMove := make([]*fileNode, 0)
+			originalRoot := old.Path
+			oldPrefix := strings.TrimRight(originalRoot, "/") + "/"
+			type renameMove struct {
+				node *fileNode
+				from string
+				to   string
+			}
+			toMove := make([]renameMove, 0)
 			for p, n := range s.files {
-				if p == old.Path || strings.HasPrefix(p, oldPrefix) {
-					toMove = append(toMove, n)
+				if p == originalRoot || strings.HasPrefix(p, oldPrefix) {
+					// Compute every destination from the original path before
+					// mutating any node; map order must not affect the result.
+					suffix := strings.TrimPrefix(p, originalRoot)
+					toMove = append(toMove, renameMove{node: n, from: p, to: childPath + suffix})
 				}
 			}
-			for _, n := range toMove {
-				delete(s.files, n.Path)
+			for _, move := range toMove {
+				delete(s.files, move.from)
 			}
-			for _, n := range toMove {
-				suffix := strings.TrimPrefix(n.Path, old.Path)
-				n.Path = childPath + suffix
-				s.files[n.Path] = n
+			for _, move := range toMove {
+				move.node.Path = move.to
+				s.files[move.to] = move.node
 			}
 			markCommitted(w)
 			writeJSON(w, http.StatusOK, fileAttrsPayload(old).FileAttributes)
@@ -2638,7 +2884,12 @@ func (s *ArraySimulator) handleFileAggregates(w http.ResponseWriter, r *http.Req
 	})
 }
 
-func (s *ArraySimulator) handleCopyChunk(w http.ResponseWriter, r *http.Request, dest *fileNode, _ string) {
+func (s *ArraySimulator) handleCopyChunk(w http.ResponseWriter, r *http.Request, dest *fileNode, snapshotID string) {
+	if snapshotID != "" {
+		// Snapshot trees are frozen; never let copy-chunk mutate them.
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return

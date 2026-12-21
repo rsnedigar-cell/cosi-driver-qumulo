@@ -15,15 +15,18 @@ import (
 
 func TestRecordedCoreVersionProfiles(t *testing.T) {
 	want := map[string]struct {
-		revision   string
-		build      string
-		verified   bool
-		accessLock bool
-		authIDRef  bool
+		revision         string
+		build            string
+		verified         bool
+		accessLock       bool
+		authIDRef        bool
+		policyETagMode   ETagIfMatchMode
+		nfsRequireTLSKey bool
+		snapshotAborted  bool
 	}{
-		"7.9.2.2": {revision: "Qumulo Core 7.9.2.2", accessLock: true},
-		"7.10.0":  {revision: "Qumulo Core 7.10.0"},
-		"7.11.0":  {revision: "Qumulo Core 7.11.0", build: "393623.1.162", verified: true, authIDRef: true},
+		"7.9.2.2": {revision: "Qumulo Core 7.9.2.2", accessLock: true, policyETagMode: ETagIfMatchEnforced},
+		"7.10.0":  {revision: "Qumulo Core 7.10.0", policyETagMode: ETagIfMatchEnforced},
+		"7.11.0":  {revision: "Qumulo Core 7.11.0", build: "393623.1.162", verified: true, authIDRef: true, policyETagMode: ETagIfMatchAbsent, nfsRequireTLSKey: true, snapshotAborted: true},
 	}
 	profiles := RecordedProfiles()
 	if len(profiles) != len(want) {
@@ -69,6 +72,19 @@ func TestRecordedCoreVersionProfiles(t *testing.T) {
 		if profile.ETagIfMatchMode != ETagIfMatchEnforced {
 			t.Fatalf("%s: default ETag mode=%q", version, profile.ETagIfMatchMode)
 		}
+		if profile.PolicyETagIfMatchMode != expected.policyETagMode {
+			t.Fatalf("%s: policy ETag mode=%q want %q", version, profile.PolicyETagIfMatchMode, expected.policyETagMode)
+		}
+		// Sanitized version-specific captures: pre-7.11 NFS captures must not
+		// carry require_tls, which was only added in Core 7.11.0.
+		nfsFixture := string(profile.Fixtures[FixtureNFSExports])
+		if got := strings.Contains(nfsFixture, `"require_tls"`); got != expected.nfsRequireTLSKey {
+			t.Fatalf("%s: NFS fixture require_tls presence=%v want %v: %s", version, got, expected.nfsRequireTLSKey, nfsFixture)
+		}
+		treeFixture := string(profile.Fixtures[FixtureTreeDeleteJobs])
+		if got := strings.Contains(treeFixture, `"aborted"`); got != expected.snapshotAborted {
+			t.Fatalf("%s: tree-delete fixture aborted presence=%v want %v: %s", version, got, expected.snapshotAborted, treeFixture)
+		}
 		for _, key := range required {
 			raw, ok := profile.Fixtures[key]
 			if !ok {
@@ -97,7 +113,11 @@ func TestClientParsesRecordedFixturesAcrossCoreVersions(t *testing.T) {
 					http.Error(w, "no fixture for "+r.URL.Path, http.StatusNotFound)
 					return
 				}
-				if strings.HasSuffix(r.URL.Path, "/policy") || strings.HasPrefix(r.URL.Path, "/v1/files/quotas/") {
+				if strings.HasSuffix(r.URL.Path, "/policy") {
+					if profile.PolicyETagIfMatchMode != ETagIfMatchAbsent {
+						w.Header().Set("ETag", `"1"`)
+					}
+				} else if strings.HasPrefix(r.URL.Path, "/v1/files/quotas/") {
 					w.Header().Set("ETag", `"1"`)
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -127,8 +147,15 @@ func TestClientParsesRecordedFixturesAcrossCoreVersions(t *testing.T) {
 				t.Fatalf("ListBuckets() = %+v, %v", buckets, err)
 			}
 			policy, etag, err := conn.GetBucketPolicy(ctx, "recorded-bucket")
-			if err != nil || len(policy.Statement) != 1 || etag == "" {
+			if err != nil || len(policy.Statement) != 1 {
 				t.Fatalf("GetBucketPolicy() = %+v etag=%q err=%v", policy, etag, err)
+			}
+			if profile.PolicyETagIfMatchMode == ETagIfMatchAbsent {
+				if etag != "" {
+					t.Fatalf("%s: GetBucketPolicy() etag=%q, want empty (recorded no policy ETag)", version, etag)
+				}
+			} else if etag == "" {
+				t.Fatalf("%s: GetBucketPolicy() returned no ETag for %q", version, profile.PolicyETagIfMatchMode)
 			}
 			keys, err := conn.ListAccessKeys(ctx, "")
 			if err != nil || len(keys) != 1 || keys[0].AccessKeyID == "" || keys[0].Owner.AuthID == "" {
