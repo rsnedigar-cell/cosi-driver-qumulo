@@ -285,6 +285,12 @@ func (s *FileAuditSink) LookupAuditEvent(ctx context.Context, streamID, operatio
 	return cloneAuditEvent(event), true, nil
 }
 
+// LoadAuditEvents implements AuditChainLoader for fail-closed startup
+// recovery. It returns the complete stream in append order.
+func (s *FileAuditSink) LoadAuditEvents(ctx context.Context, streamID string) ([]AuditEvent, error) {
+	return s.Events(ctx, streamID)
+}
+
 // Events returns all persisted events for streamID in append order.
 func (s *FileAuditSink) Events(ctx context.Context, streamID string) ([]AuditEvent, error) {
 	var events []AuditEvent

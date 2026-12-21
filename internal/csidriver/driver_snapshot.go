@@ -387,9 +387,11 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 	}
 	h, err := decodeSnapshotHandle(req.GetSnapshotId(), d.cfg)
 	if err != nil {
-		// Signature and format failures stay closed: a forged ID never
-		// reaches Core, even as an idempotent no-op.
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		// DeleteSnapshot is idempotent for unknown snapshots. A malformed,
+		// foreign, or no-longer-verifiable opaque ID cannot name a snapshot we
+		// own and is therefore treated as already deleted without contacting
+		// Core or weakening authentication on any read/mutation path.
+		return &csi.DeleteSnapshotResponse{}, nil
 	}
 	backend, err := d.connector.Connect(ctx, h.Endpoint, h.RESTPort, req.GetSecrets())
 	if err != nil {

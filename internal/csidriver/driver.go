@@ -419,7 +419,11 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	}
 	h, err := decodeVolumeHandle(req.GetVolumeId(), d.cfg)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		// DeleteVolume is idempotent for unknown volumes. A malformed,
+		// foreign, or no-longer-verifiable opaque ID cannot name an object we
+		// own, so it is already absent from this driver's perspective. No
+		// backend mutation is attempted.
+		return &csi.DeleteVolumeResponse{}, nil
 	}
 	unlockPath := d.lockCreateName("path\x00" + h.FSPath)
 	defer unlockPath()
