@@ -87,11 +87,19 @@ func ListenAndServe(ctx context.Context, d *Driver) error {
 		}
 		metricsMux := newHTTPMux(d, readiness)
 		metricsServer := &http.Server{Handler: metricsMux, ReadHeaderTimeout: 5 * time.Second}
-		defer metricsServer.Close()
+		metricsDone := make(chan struct{})
 		go func() {
+			defer close(metricsDone)
 			if err := metricsServer.Serve(metricsListener); err != nil && err != http.ErrServerClosed {
 				d.log.Error("CSI metrics server stopped", "err", err)
 			}
+		}()
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = metricsServer.Shutdown(shutdownCtx)
+			_ = metricsListener.Close()
+			<-metricsDone
 		}()
 	}
 	server := newGRPCServer(d)

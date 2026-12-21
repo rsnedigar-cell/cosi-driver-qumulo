@@ -48,6 +48,11 @@ const (
 	EnvAllowTokenPasswordOverlap = "QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP"
 	// EnvEnableGRPCReflection exposes gRPC server reflection for debugging.
 	EnvEnableGRPCReflection = "QUMULO_COSI_ENABLE_GRPC_REFLECTION"
+	// EnvRequireDedicatedGrantKey makes a dedicated grant.key mandatory for
+	// COSI grant replay records instead of deriving the wrapping key from
+	// the Qumulo REST credential. Off by default for 0.2.0 upgrade
+	// compatibility; new installations should enable it.
+	EnvRequireDedicatedGrantKey = "QUMULO_COSI_REQUIRE_GRANT_KEY"
 
 	// Leader election switches. Election is off by default so CLI/local
 	// runs work without a Kubernetes API server; the Helm chart turns it on
@@ -95,6 +100,7 @@ var strictBoolEnvs = []string{
 	EnvAllowUnconditionalPolicyWrites,
 	EnvAllowTokenPasswordOverlap,
 	EnvEnableGRPCReflection,
+	EnvRequireDedicatedGrantKey,
 	EnvLeaderElection,
 }
 
@@ -147,6 +153,10 @@ type Driver struct {
 	// EnableGRPCReflection registers the gRPC reflection service. Off by
 	// default; enable only while debugging.
 	EnableGRPCReflection bool
+	// RequireDedicatedGrantKey refuses grant records unless a dedicated
+	// grant.key is configured. Off by default only to preserve upgrade
+	// compatibility with 0.2.0 grant records wrapped by the REST credential.
+	RequireDedicatedGrantKey bool
 
 	// Leader election (Kubernetes Lease). Disabled by default for
 	// CLI/local runs; the Helm chart enables it. Zero durations mean
@@ -275,6 +285,7 @@ func FromEnv() Driver {
 		AllowUnconditionalPolicyWrites: envBool(EnvAllowUnconditionalPolicyWrites),
 		AllowTokenPasswordOverlap:      envBool(EnvAllowTokenPasswordOverlap),
 		EnableGRPCReflection:           envBool(EnvEnableGRPCReflection),
+		RequireDedicatedGrantKey:       envBool(EnvRequireDedicatedGrantKey),
 
 		LeaderElectionEnabled:   envBool(EnvLeaderElection),
 		LeaderElectionNamespace: first(strings.TrimSpace(os.Getenv(EnvLeaderElectionNamespace)), ns),

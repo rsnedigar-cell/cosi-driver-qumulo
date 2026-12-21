@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -37,10 +39,24 @@ func main() {
 	flags.StringVar(&cfg.PreviousHandleKeyID, "previous-handle-key-id", cfg.PreviousHandleKeyID, "identifier for the previous CSI volume-handle verification key")
 	flags.BoolVar(&cfg.SnapshotsEnabled, "snapshots-enabled", cfg.SnapshotsEnabled, "enable CSI snapshots and restore (controller only; env QUMULO_CSI_SNAPSHOTS_ENABLED)")
 	flags.DurationVar(&cfg.RestoreTimeout, "restore-timeout", cfg.RestoreTimeout, "upper bound for one background snapshot restore (env QUMULO_CSI_RESTORE_TIMEOUT)")
+	flags.StringVar(&cfg.MetricsAddress, "metrics-address", cfg.MetricsAddress, "HTTP /metrics and /healthz listen address (empty to disable; env QUMULO_CSI_METRICS_ADDRESS)")
+	printHandleVerifyPubKey := flags.Bool("print-handle-verify-pubkey", false, "print the base64 standard-encoded Ed25519 handle verification public key derived from the handle key and exit")
 	allowed := flags.String("allowed-networks", strings.Join(cfg.DefaultAllowedNetworks, ","), "default comma-separated NFS/SMB client networks")
 	verbosity := flags.Int("v", 0, "log verbosity (0=info, 1+=debug)")
 	_ = flags.Parse(os.Args[1:])
+	handleKeyFileExplicit := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "handle-key-file" {
+			handleKeyFileExplicit = true
+		}
+	})
 	cfg.DefaultAllowedNetworks = splitList(*allowed)
+	if *printHandleVerifyPubKey {
+		if err := printHandleVerifyPubKeyFromConfig(cfg, handleKeyFileExplicit, os.Stdout); err != nil {
+			fatal(err.Error())
+		}
+		return
+	}
 	if err := cfg.LoadHandleKey(); err != nil {
 		fatal(err.Error())
 	}
@@ -77,4 +93,50 @@ func splitList(raw string) []string {
 func fatal(message string) {
 	_, _ = os.Stderr.WriteString(message + "\n")
 	os.Exit(2)
+}
+
+// loadPrintHandleKey reads the handle key for --print-handle-verify-pubkey
+// without starting the driver or validating unrelated endpoint settings.
+func loadPrintHandleKey(cfg csidriver.Config, keyFileExplicit bool) ([]byte, error) {
+	readFile := func(file string) ([]byte, error) {
+		if strings.TrimSpace(file) == "" {
+			return nil, fmt.Errorf("CSI handle key file is required")
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("read CSI handle key: %w", err)
+		}
+		key := []byte(strings.TrimSpace(string(raw)))
+		if len(key) < 32 {
+			return nil, fmt.Errorf("CSI handle key must contain at least 32 bytes")
+		}
+		return key, nil
+	}
+	if keyFileExplicit {
+		return readFile(cfg.HandleKeyFile)
+	}
+	if len(cfg.HandleKey) > 0 {
+		key := []byte(strings.TrimSpace(string(cfg.HandleKey)))
+		if len(key) < 32 {
+			return nil, fmt.Errorf("CSI handle key must contain at least 32 bytes")
+		}
+		return key, nil
+	}
+	if strings.TrimSpace(cfg.HandleKeyFile) != "" {
+		return readFile(cfg.HandleKeyFile)
+	}
+	return nil, fmt.Errorf("CSI handle key is required (--handle-key-file or QUMULO_CSI_HANDLE_KEY_FILE)")
+}
+
+func printHandleVerifyPubKeyFromConfig(cfg csidriver.Config, keyFileExplicit bool, stdout io.Writer) error {
+	key, err := loadPrintHandleKey(cfg, keyFileExplicit)
+	if err != nil {
+		return err
+	}
+	encoded, err := csidriver.EncodeHandleVerifyPubKey(key)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, encoded)
+	return err
 }

@@ -66,6 +66,10 @@ type Driver struct {
 	// retry. They are fields so tests can shorten them.
 	snapshotDeletePoll time.Duration
 	snapshotDeleteWait time.Duration
+	// unmountStageTimeout and unmountLazyTimeout bound one stage of the
+	// NodeUnpublishVolume unmount ladder. Zero uses the defaults.
+	unmountStageTimeout time.Duration
+	unmountLazyTimeout  time.Duration
 }
 
 type createNameLock struct {
@@ -74,7 +78,9 @@ type createNameLock struct {
 }
 
 type nodeTargetLock struct {
-	mu                 sync.Mutex
+	// token is a one-slot semaphore used instead of a mutex so acquisition
+	// can respect the RPC context. refs is guarded by Driver.targetMu.
+	token              chan struct{}
 	refs               int
 	publishFingerprint string
 }
@@ -539,6 +545,9 @@ func (d *Driver) ControllerGetCapabilities(context.Context, *csi.ControllerGetCa
 			controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT),
 			controllerCapability(csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS),
 		)
+	}
+	if d.capacityProbeEnabled() {
+		caps = append(caps, controllerCapability(csi.ControllerServiceCapability_RPC_GET_CAPACITY))
 	}
 	return &csi.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
 }

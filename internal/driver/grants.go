@@ -159,7 +159,27 @@ type grantRecord struct {
 	saved *qumulo.AccessKey
 }
 
+// requireGrantKey enforces the dedicated grant.key policy before a grant
+// record is read or written. Strict mode rejects the legacy fallback that
+// derives record encryption from the REST credential; the permissive default
+// keeps 0.2.0 upgrades readable but logs a warning when the fallback is used.
+func (d *Driver) requireGrantKey(conn *qumulo.Connection) error {
+	if conn.HasDedicatedGrantKey() {
+		return conn.ValidateDedicatedGrantKey()
+	}
+	if d.cfg.RequireDedicatedGrantKey {
+		return fmt.Errorf("%w: a dedicated grant.key is required when %s=true; refusing to derive grant-record encryption from the Qumulo REST credential", qumulo.ErrGrantRecord, config.EnvRequireDedicatedGrantKey)
+	}
+	return nil
+}
+
 func (d *Driver) grantRecordFor(conn *qumulo.Connection, local *qumulo.LocalUser, bucketID string) (*grantRecord, error) {
+	if err := d.requireGrantKey(conn); err != nil {
+		return nil, err
+	}
+	if !conn.HasDedicatedGrantKey() {
+		d.log.Warn("grant.key is not configured; COSI grant replay records use a key derived from the Qumulo REST credential, so rotating that credential loses replay history; configure grant.key and set " + config.EnvRequireDedicatedGrantKey + "=true for new installations")
+	}
 	file := path.Join(d.grantDir(local.Name, local.ID), grantRecordName)
 	aead, err := conn.GrantCipher(bucketID + "\x00" + file)
 	if err != nil {

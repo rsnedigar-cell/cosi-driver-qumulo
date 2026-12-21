@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,28 @@ const (
 	headerIfMatch     = "If-Match"
 	headerETag        = "ETag"
 )
+
+// DriverVersion overrides the version component of the default REST
+// User-Agent. Shipped entrypoints set it from their injected build version;
+// when empty it is derived from the module build info.
+var DriverVersion = ""
+
+// defaultUserAgent derives the REST User-Agent from the build version so it
+// does not drift from the shipped binary.
+func defaultUserAgent() string {
+	version := strings.TrimSpace(DriverVersion)
+	if version == "" {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			if v := strings.TrimSpace(info.Main.Version); v != "" && v != "(devel)" {
+				version = strings.TrimPrefix(v, "v")
+			}
+		}
+	}
+	if version == "" {
+		version = "dev"
+	}
+	return "cosi-driver-qumulo/" + version
+}
 
 // Credentials authenticates the driver to the Qumulo REST API.
 type Credentials struct {
@@ -194,15 +217,25 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 	}
 	ua := cfg.UserAgent
 	if ua == "" {
-		ua = "cosi-driver-qumulo/0.2.0"
+		ua = defaultUserAgent()
 	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
 	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		// Never follow redirects: every REST request carries the bearer
+		// token, and Go would replay a redirectable request (including the
+		// login body) to an arbitrary target. Treat 3xx as an error instead.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	c := &Connection{
 		baseURL:                        u,
-		http:                           &http.Client{Transport: transport, Timeout: timeout},
+		http:                           client,
 		creds:                          cfg.Credentials,
 		ua:                             ua,
 		log:                            log,
@@ -251,6 +284,24 @@ func bracketBareIPv6Endpoint(raw string) string {
 func (c *Connection) EndpointHost() string { return c.baseURL.Hostname() }
 func (c *Connection) RESTPort() string     { return c.baseURL.Port() }
 func (c *Connection) BaseURL() string      { return c.baseURL.String() }
+
+// HasDedicatedGrantKey reports whether the connection was configured with a
+// grant.key independent of the Qumulo REST credential.
+func (c *Connection) HasDedicatedGrantKey() bool {
+	return c != nil && strings.TrimSpace(c.creds.GrantKey) != ""
+}
+
+// ValidateDedicatedGrantKey checks the dedicated grant.key used to wrap COSI
+// grant replay records without falling back to the REST credential.
+func (c *Connection) ValidateDedicatedGrantKey() error {
+	if c == nil || strings.TrimSpace(c.creds.GrantKey) == "" {
+		return fmt.Errorf("%w: dedicated grant.key is missing", ErrGrantRecord)
+	}
+	if len(c.creds.GrantKey) < 32 {
+		return fmt.Errorf("%w: grant.key must contain at least 32 bytes", ErrGrantRecord)
+	}
+	return nil
+}
 
 // DoJSON performs a JSON REST call with retry, context, and 401 re-login.
 //
@@ -384,6 +435,8 @@ func (c *Connection) doRequest(ctx context.Context, method, pth string, query ur
 			}
 			continue
 		case resp.StatusCode >= 400:
+			return resp.Header, parseAPIError(resp.StatusCode, respBody)
+		case resp.StatusCode >= 300:
 			return resp.Header, parseAPIError(resp.StatusCode, respBody)
 		default:
 			if raw, ok := out.(*[]byte); ok && accept == "application/octet-stream" {
@@ -531,7 +584,7 @@ func (c *Connection) doLogin(ctx context.Context) error {
 	}
 	b, readErr := readBody(resp)
 	_ = resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		return parseAPIError(resp.StatusCode, b)
 	}
 	if readErr != nil {

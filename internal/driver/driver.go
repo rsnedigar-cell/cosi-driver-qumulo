@@ -928,6 +928,9 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 	if err := conn.RequirePolicyWriter(); err != nil {
 		return nil, toStatus(err)
 	}
+	if err := d.requireGrantKey(conn); err != nil {
+		return nil, toStatus(err)
+	}
 	var root string
 	if id.RootPath == "" || id.RootFileID == "" {
 		// Legacy (pre-0.2.0) handle: no immutable root identity recorded.

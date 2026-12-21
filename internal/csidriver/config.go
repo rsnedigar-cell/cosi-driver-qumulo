@@ -4,6 +4,7 @@
 package csidriver
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -36,26 +37,30 @@ const (
 // bound to one Qumulo endpoint; accepting endpoints from arbitrary PV handles
 // would turn controller and node pods into SSRF/mount proxies.
 type Config struct {
-	Name                       string
-	Version                    string
-	Address                    string
-	Mode                       string
-	NodeID                     string
-	Endpoint                   string
-	DataServer                 string
-	RESTPort                   string
-	BasePath                   string
-	VersionFloor               string
-	CredentialsDir             string
-	CAFile                     string
-	InsecureSkipTLSVerify      bool
-	DefaultAllowedNetworks     []string
-	StateDir                   string
-	KubeletRoot                string
-	HandleKeyFile              string
-	HandleKey                  []byte
-	HandleKeyID                string
-	HandleVerifyPubKey         []byte
+	Name                   string
+	Version                string
+	Address                string
+	Mode                   string
+	NodeID                 string
+	Endpoint               string
+	DataServer             string
+	RESTPort               string
+	BasePath               string
+	VersionFloor           string
+	CredentialsDir         string
+	CAFile                 string
+	InsecureSkipTLSVerify  bool
+	DefaultAllowedNetworks []string
+	StateDir               string
+	KubeletRoot            string
+	HandleKeyFile          string
+	HandleKey              []byte
+	HandleKeyID            string
+	HandleVerifyPubKey     []byte
+	// HandleVerifyPubKeyExplicit records whether HandleVerifyPubKey came
+	// from operator configuration (env/flag/file) rather than being derived
+	// from HandleKey. An auto-derived key must never mask an HMAC mismatch.
+	HandleVerifyPubKeyExplicit bool
 	HandleVerifyPubKeyFile     string
 	PreviousHandleKeyFile      string
 	PreviousHandleKeyFiles     []string
@@ -81,6 +86,9 @@ type Config struct {
 	SnapshotsEnabled bool
 	// RestoreTimeout bounds a background snapshot restore job.
 	RestoreTimeout time.Duration
+	// handleVerifyPubKeyDerived distinguishes a key derived by this package
+	// from one supplied directly in a Config literal.
+	handleVerifyPubKeyDerived bool
 	// configErrors records unparsable environment values for Validate.
 	configErrors []string
 }
@@ -157,6 +165,7 @@ func ConfigFromEnv(version string) Config {
 		RestoreTimeout:             DefaultRestoreTimeout,
 	}
 	if len(cfg.HandleVerifyPubKey) > 0 {
+		cfg.HandleVerifyPubKeyExplicit = true
 		pub, err := parseHandleVerifyPubKey(cfg.HandleVerifyPubKey)
 		if err != nil {
 			cfg.configErrors = append(cfg.configErrors, err.Error())
@@ -164,8 +173,10 @@ func ConfigFromEnv(version string) Config {
 			cfg.HandleVerifyPubKey = pub
 		}
 	}
-	if len(cfg.HandleVerifyPubKey) == 0 && len(cfg.HandleKey) >= 32 {
+	if len(cfg.HandleVerifyPubKey) == 0 && cfg.HandleVerifyPubKeyFile == "" && len(cfg.HandleKey) >= 32 {
 		cfg.HandleVerifyPubKey = deriveHandleVerifyPublicKey(cfg.HandleKey)
+		cfg.handleVerifyPubKeyDerived = true
+		cfg.HandleVerifyPubKeyExplicit = false
 	}
 	if raw := strings.TrimSpace(os.Getenv("QUMULO_CSI_SNAPSHOTS_ENABLED")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
@@ -308,9 +319,14 @@ func (c *Config) LoadHandleKey() error {
 				return err
 			}
 			c.HandleVerifyPubKey = pub
+			c.HandleVerifyPubKeyExplicit = true
+			c.handleVerifyPubKeyDerived = false
 		}
 	}
 	if len(c.HandleVerifyPubKey) > 0 {
+		if !c.handleVerifyPubKeyDerived || !bytes.Equal(c.HandleVerifyPubKey, deriveHandleVerifyPublicKey(c.HandleKey)) {
+			c.HandleVerifyPubKeyExplicit = true
+		}
 		pub, err := parseHandleVerifyPubKey(c.HandleVerifyPubKey)
 		if err != nil {
 			return err
@@ -318,6 +334,8 @@ func (c *Config) LoadHandleKey() error {
 		c.HandleVerifyPubKey = pub
 	} else if len(c.HandleKey) >= 32 {
 		c.HandleVerifyPubKey = deriveHandleVerifyPublicKey(c.HandleKey)
+		c.handleVerifyPubKeyDerived = true
+		c.HandleVerifyPubKeyExplicit = false
 	}
 	if len(c.HandleKey) >= 32 {
 		rememberHandleKeyID(c.HandleKey, c.HandleKeyID)
@@ -388,6 +406,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("CSI next handle key ID: %w", err)
 	}
 	if len(c.HandleVerifyPubKey) > 0 {
+		if !c.handleVerifyPubKeyDerived || !bytes.Equal(c.HandleVerifyPubKey, deriveHandleVerifyPublicKey(c.HandleKey)) {
+			c.HandleVerifyPubKeyExplicit = true
+		}
 		pub, err := parseHandleVerifyPubKey(c.HandleVerifyPubKey)
 		if err != nil {
 			return fmt.Errorf("CSI handle verification public key: %w", err)
@@ -395,6 +416,8 @@ func (c *Config) Validate() error {
 		c.HandleVerifyPubKey = pub
 	} else if len(c.HandleKey) >= 32 {
 		c.HandleVerifyPubKey = deriveHandleVerifyPublicKey(c.HandleKey)
+		c.handleVerifyPubKeyDerived = true
+		c.HandleVerifyPubKeyExplicit = false
 	}
 	if err := validateHandleKeyID(c.HandleKeyID); err != nil {
 		return fmt.Errorf("CSI handle key ID: %w", err)

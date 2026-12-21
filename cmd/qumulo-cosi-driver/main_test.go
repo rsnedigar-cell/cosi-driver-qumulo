@@ -25,6 +25,7 @@ func setSwitchEnv(t *testing.T, kv map[string]string) {
 	for _, key := range []string{
 		config.EnvAllowUnconditionalPolicyWrites,
 		config.EnvAllowTokenPasswordOverlap,
+		config.EnvRequireDedicatedGrantKey,
 		config.EnvCredentialsSecretName,
 		config.EnvCredentialsSecretNamespace,
 		config.EnvInsecureTLS,
@@ -402,5 +403,29 @@ func TestServeWithLeaderElection_InstallsLeadershipContextOnDriver(t *testing.T)
 	}
 	if d.LeadershipContext() != context.Background() {
 		t.Fatal("leadership context was not cleared after the leader server exited")
+	}
+}
+
+func TestLoadConfigRequireGrantKeyFlagAndEnv(t *testing.T) {
+	setSwitchEnv(t, map[string]string{
+		config.EnvRequireDedicatedGrantKey: "true",
+	})
+	cfg, _, err := loadConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.RequireDedicatedGrantKey {
+		t.Fatal("strict grant key env not applied")
+	}
+	cfg, _, err = loadConfig([]string{"--require-grant-key=false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RequireDedicatedGrantKey {
+		t.Fatal("--require-grant-key=false did not override env")
+	}
+	setSwitchEnv(t, map[string]string{config.EnvRequireDedicatedGrantKey: "maybe"})
+	if _, _, err := loadConfig(nil); !errors.Is(err, config.ErrInvalidDriverConfig) {
+		t.Fatalf("malformed strict grant key env error=%v", err)
 	}
 }

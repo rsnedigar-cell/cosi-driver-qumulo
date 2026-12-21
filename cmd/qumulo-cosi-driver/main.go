@@ -18,6 +18,7 @@ import (
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/config"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/driver"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/naming"
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
 var version = "0.2.0"
@@ -102,6 +103,7 @@ func loadConfig(args []string) (config.Driver, int, error) {
 	fs.BoolVar(&cfg.EnableGRPCReflection, "enable-grpc-reflection", cfg.EnableGRPCReflection, "expose the gRPC reflection service (debugging only; disabled by default)")
 	fs.BoolVar(&cfg.AllowUnconditionalPolicyWrites, "allow-unconditional-policy-writes", cfg.AllowUnconditionalPolicyWrites, "permit bucket-policy writes without a working ETag precondition; only safe with a single coordinated policy writer ("+config.EnvAllowUnconditionalPolicyWrites+")")
 	fs.BoolVar(&cfg.AllowTokenPasswordOverlap, "allow-token-password-overlap", cfg.AllowTokenPasswordOverlap, "during a credential transition, accept a credential source holding both a token and username/password and use the token ("+config.EnvAllowTokenPasswordOverlap+")")
+	fs.BoolVar(&cfg.RequireDedicatedGrantKey, "require-grant-key", cfg.RequireDedicatedGrantKey, "require a dedicated grant.key for COSI grant replay records instead of deriving one from the Qumulo REST credential ("+config.EnvRequireDedicatedGrantKey+")")
 	fs.BoolVar(&cfg.LeaderElectionEnabled, "leader-election", cfg.LeaderElectionEnabled, "elect a single leader via a Kubernetes Lease before serving; only the leader runs the COSI server ("+config.EnvLeaderElection+")")
 	fs.StringVar(&cfg.LeaderElectionNamespace, "leader-election-namespace", cfg.LeaderElectionNamespace, "namespace of the leader-election Lease (defaults to --secret-namespace) ("+config.EnvLeaderElectionNamespace+")")
 	fs.StringVar(&cfg.LeaderElectionLeaseName, "leader-election-lease-name", cfg.LeaderElectionLeaseName, "name of the leader-election Lease ("+config.EnvLeaderElectionLeaseName+")")
@@ -129,6 +131,7 @@ func loadConfig(args []string) (config.Driver, int, error) {
 }
 
 func main() {
+	qumulo.DriverVersion = version
 	cfg, verbosity, err := loadConfig(os.Args[1:])
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -178,6 +181,9 @@ func main() {
 	}
 	if cfg.AllowTokenPasswordOverlap {
 		log.Warn("credential sources holding both a token and username/password are accepted and the token is used; disable once the credential transition is complete", "env", config.EnvAllowTokenPasswordOverlap)
+	}
+	if !cfg.RequireDedicatedGrantKey {
+		log.Warn("dedicated grant.key is not enforced; COSI grant replay records will fall back to a key derived from the Qumulo REST credential unless grant.key is configured; enable this requirement for new installations", "env", config.EnvRequireDedicatedGrantKey, "flag", "--require-grant-key")
 	}
 	if cfg.CredentialsSecretName != "" {
 		log.Info("using the driver-level Qumulo credentials Secret for every RPC", "secret", cfg.CredentialsSecretName, "namespace", cfg.DriverCredentialsSecretNamespace())
