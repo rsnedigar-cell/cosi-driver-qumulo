@@ -117,6 +117,7 @@ spec:
 {{- if $csiMonitoring }}
 {{- $controllerBase := include "cosi-driver-qumulo.csiControllerName" . | trunc 55 | trimSuffix "-" }}
 {{- $nodeBase := include "cosi-driver-qumulo.csiNodeName" . | trunc 55 | trimSuffix "-" }}
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -172,7 +173,7 @@ spec:
   ports:
     - name: metrics
       port: {{ .Values.csi.node.metricsPort }}
-      targetPort: {{ .Values.csi.node.metricsPort }}
+      targetPort: metrics
       protocol: TCP
 ---
 apiVersion: monitoring.coreos.com/v1

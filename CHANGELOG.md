@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 - 2026-12-20
+
+### Feature availability in v1.0
+
+The shipped v1.0 binaries (`qumulo-cosi-driver`, `qumulo-csi-driver`, and
+`qumulo-doctor`) link the core COSI/CSI lifecycles described below. Wave B–F
+modules present in the source tree — intent journal/orphan reconciler,
+inventory cache/breaker/admission, shared-subdir provisioning, `qv2:` DR
+handles, multi-array credentials, zero-copy snapshots, checkpointed restore,
+snapshot fence manager, dataset binding, two-key rotation/off-filesystem grant
+store, per-namespace identity/Kerberos/AD, compliance guardrails/Object Lock
+policy engine/signed audit, floating-IP spread/mount profiles/unmount ladder,
+capacity/stats/showback metrics, OpenShift detection/SCC reconciliation, and
+OpenTelemetry tracing — are library modules not linked or enabled at runtime
+in v1.0. See `docs/status.md` and `docs/known-issues.md` for the authoritative
+active vs library-only list.
 
 ### Upgrade notes (read before upgrading)
 
@@ -114,15 +129,16 @@
   driver's credentials-map key), waiting for the grant and that key to
   appear before asserting the Secret.
 - **CSI volume snapshots** for `file.qumulo.com`: CreateSnapshot, DeleteSnapshot,
-  and restore into a new volume from a snapshot dataSource. `ListSnapshots`
-  is not supported or advertised (a CSI volume ID cannot be reconstructed
-  from Core state, so `source_volume_id` cannot be populated for every
-  entry); the RPC returns `Unimplemented`.
+  ListSnapshots, and restore into a new volume from a snapshot dataSource.
+  ListSnapshots is implemented and advertised (`LIST_SNAPSHOTS`) while
+  snapshots are enabled, supports filtering and pagination, and returns
+  `Unimplemented` while snapshots are disabled.
   Restore uses server-side copy and controller read-back. The
   snapshotter sidecar is off by default (Helm `csi.snapshots.enabled`,
   Kustomize overlay `deploy/csi/snapshots`) so clusters without snapshot CRDs
   keep a working CSI install. Unit-tested against the fake Qumulo server;
-  live verification is pending.
+  live verification is pending. Zero-copy snapshot volumes and file-granular
+  restore checkpoints remain library-only and are not linked in v1.0.
 
 ### Fixed
 

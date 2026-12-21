@@ -20,41 +20,87 @@ image, and host mount propagation into the kubelet directory.
 
 ## Security boundaries and required Secrets
 
-Use three separate Secrets. They serve different trust domains and must not
-be combined:
+Use separate Secrets. They serve different trust domains and must not be
+combined:
 
 | Secret | Mounted or supplied to | Required keys | Purpose |
 |---|---|---|---|
-| `qumulo-cosi-creds` | COSI driver only | `token` or `username` + `password`, optional `ca.crt`, recommended `grant.key` | COSI administrative Qumulo REST operations and [grant replay](install.md#protect-grant-replay-records) |
+| `qumulo-cosi-creds` | COSI driver only | `token` or `username` + `password`, optional `ca.crt`, required `grant.key` | COSI administrative Qumulo REST operations and [grant replay](install.md#protect-grant-replay-records) |
 | `qumulo-csi-creds` | CSI controller only; never CSI node | exactly one of `token` or `username` + `password`; optional `ca.crt` | CSI administrative Qumulo REST operations |
-| `qumulo-csi-handle-key` | CSI controller and every CSI node | `key`, at least 32 bytes | HMAC authentication of CSI volume handles |
+| `qumulo-csi-handle-key` | CSI controller only; never CSI node | `key`, at least 32 bytes | Signs CSI volume and snapshot handles (HMAC-SHA256 plus Ed25519) |
+| `qumulo-csi-handle-verify-pubkey` | CSI node pods only; never the controller credential Secret | `pubkey`, base64 of the 32-byte Ed25519 public key | Lets nodes verify controller-signed handles without the signing key |
 | `qumulo-smb-credentials` | Kubelet passes it only to SMB `NodePublishVolume` | `username` + `password`; optional `domain` | SMB data-plane mount authentication |
 
 The controller REST identity should have only the Qumulo privileges required
 to manage directories, quotas, NFS exports, and SMB shares. The CSI node
-DaemonSet must not receive this administrative Secret. Conversely, SMB mount
-credentials are not controller credentials and are not mounted globally into
-the node pod. The node writes them to a mode-`0600` file in a size-limited,
-in-memory directory for the mount call, then removes the file.
+DaemonSet must not receive this administrative Secret, and it never receives
+`qumulo-csi-handle-key`: nodes hold only the derived Ed25519 public key and
+cannot sign or forge handles. Conversely, SMB mount credentials are not
+controller credentials and are not mounted globally into the node pod. The
+node writes them to a mode-`0600` file in a size-limited, in-memory directory
+for the mount call, then removes the file.
 
-Create and back up a dedicated handle key before installation:
+Create and back up a dedicated handle signing key before installation:
 
 ```bash
 kubectl create namespace qumulo-cosi
+openssl rand -base64 48 > ./handle.key
 kubectl create secret generic qumulo-csi-handle-key \
   --namespace qumulo-cosi \
-  --from-literal=key="$(openssl rand -base64 48)"
+  --from-file=key=./handle.key
 ```
 
 The key file must contain at least 32 bytes and be identical on every
-controller and node replica. Volume IDs are immutable, HMAC-SHA256-signed
-handles that bind the protocol, endpoint, data server, Qumulo directory and
-share/export identities, quota setting, and deletion policy.
-Tampered handles and handles for another configured endpoint are rejected.
+controller replica. Volume IDs are immutable, HMAC-SHA256-signed handles
+that bind the protocol, endpoint, data server, Qumulo directory and
+share/export identities, quota setting, and deletion policy. The same
+handle encoding also carries an Ed25519 signature so verify-only nodes can
+authenticate handles. Tampered handles and handles for another configured
+endpoint are rejected.
+
+### Derive and create the node verification public key
+
+The node public key is the 32-byte Ed25519 public key whose seed is
+`SHA-256(handle key bytes)`. Derive it from the same key file with the
+shipped CLI (the `make handle-verify-pubkey` target runs the equivalent
+self-contained openssl/python3 derivation in `hack/derive-handle-verify-pubkey.sh`):
+
+```bash
+# Use the built binary from the release image/build, or:
+#   go run ./cmd/qumulo-csi-driver --print-handle-verify-pubkey --handle-key-file=./handle.key > ./pubkey
+./bin/qumulo-csi-driver \
+  --print-handle-verify-pubkey \
+  --handle-key-file=./handle.key > ./pubkey
+
+# Equivalent Makefile target:
+# make handle-verify-pubkey HANDLE_KEY_FILE=./handle.key > ./pubkey
+
+kubectl create secret generic qumulo-csi-handle-verify-pubkey \
+  --namespace qumulo-cosi \
+  --from-file=pubkey=./pubkey
+```
+
+The command prints the base64 (standard encoding) 32-byte public key to
+stdout. Both install paths require the Secret `qumulo-csi-handle-verify-pubkey`
+by default (Helm `csi.handleVerifyPubKeySecret` defaults to that name and
+Kustomize mounts the same Secret non-optionally); it must contain the key
+`pubkey`. The node DaemonSet mounts it read-only at
+`/etc/qumulo/handle-verify-pubkey` and sets
+`QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE=/etc/qumulo/handle-verify-pubkey/pubkey`.
+
+Re-derive and recreate this Secret whenever the handle key changes, and keep
+the Secret in sync with the controller key. If you set Helm
+`csi.handleVerifyPubKeySecret=""` the node verification Secret mount and env
+var are omitted; node handles then cannot be verified and every
+`NodePublishVolume`/`NodeStageVolume` fails closed with
+"CSI handle signing key is unavailable". The only bypass is the explicit
+legacy-migration opt-out `QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES=true`,
+which is unset in both shipped manifests and must not be used in production.
 
 ### Mixed versions and rollback
 
-Keep the same signing key on both sides of a 0.2.0 rollout. New `qv1`
+Keep the same signing key available to controllers across a 0.2.0 rollout,
+and mount the matching public key on v1.0 nodes. New `qv1`
 IDs use the 0.2.0 field set. A signed explicit `capacityBytes: 0` signals
 that the backend description must include the original directory ID.
 0.2.0 omitted zero and accepts explicit zero. Actual capacity is reported
@@ -72,10 +118,12 @@ expansion and deletion of bound volumes. Do not strip the directory suffix
 or edit a PV handle. Confirm real mounts and controller behavior in a
 staging rollout before allowing mixed versions.
 
-Back up the signing Secret with persistent storage metadata. New binaries
-can verify previous keys via `QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES`.
-Retain every needed verification key and defer signing-key changes until
-all 0.2.0 consumers are gone. Losing a required key prevents use of its IDs.
+Back up the signing Secret with persistent storage metadata. Controllers
+can verify previous full keys via
+`QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES`; never mount those signing keys
+on nodes. Retain every needed verification key and defer signing-key changes
+until all 0.2.0 consumers are gone. Losing a required key prevents use of its
+IDs.
 
 Create the controller and SMB Secrets separately:
 
@@ -134,10 +182,12 @@ same intended access boundary.
 
 The bundled StorageClasses use directory mode `0777` because the CSIDriver's
 `fsGroupPolicy` is `None` and arbitrary pod UIDs otherwise cannot write a
-new, administrator-owned root. Host/network restrictions, NFS root squash,
-SMB share ACLs, and SMB credentials remain the primary access boundaries.
-Use a narrower mode when workload identities and permissions are managed
-consistently.
+new, administrator-owned root. NFS mounts always use `sec=sys`; there is no
+Kerberos/AD per-namespace identity mapping in the shipped v1.0 binary (that
+module is library-only — see [status.md](status.md#feature-availability-in-v1.0)).
+Host/network restrictions, NFS root squash, SMB share ACLs, and SMB
+credentials remain the primary access boundaries. Use a narrower mode when
+workload identities and permissions are managed consistently.
 
 ## Install with Kustomize
 
@@ -159,15 +209,17 @@ top-level root from `/` by itself.
    ```bash
    cd deploy/csi/base
    kustomize edit set image \
-     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0-csi"
+     ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:1.0.0-csi"
    cd ../../..
    ```
 
    You can edit `deploy/csi/base/kustomization.yaml` directly instead.
    That file owns the CSI `newTag` (the `deploy/csi/kustomization.yaml`
    wrapper only points at `base`); the CI release-tag check reads it there.
-4. Create the three Secrets described above. If only NFS is enabled, the SMB
-   Secret is not needed.
+4. Create the Secrets described above: `qumulo-csi-creds`,
+   `qumulo-csi-handle-key`, `qumulo-csi-handle-verify-pubkey` (derived with
+   `--print-handle-verify-pubkey`), and `qumulo-smb-credentials` when SMB is
+   enabled. If only NFS is enabled, the SMB Secret is not needed.
 5. Confirm `/var/lib/kubelet` is the kubelet root on every node. If it is not,
    update the host paths, node `--kubelet-root`, and registrar
    `--kubelet-registration-path` together.
@@ -193,7 +245,7 @@ mount Secret:
 helm upgrade --install qumulo-cosi deploy/helm/cosi-driver-qumulo \
   --namespace qumulo-cosi \
   --create-namespace \
-  --set image.tag=0.2.0 \
+  --set image.tag=1.0.0 \
   --set csi.enabled=true \
   --set qumulo.endpoint=qumulo-rest.example.com \
   --set csi.dataServer=qumulo-data.example.com \
@@ -317,15 +369,16 @@ from asking the driver to delete the volume at all.
 
 ## Snapshots
 
-The CSI driver can create Qumulo directory snapshots and restore them into
-**new** volumes. Create, delete, and restore are implemented (`ListSnapshots`
-is not — see below); they are unit-tested against a fake Qumulo server and
-**not yet live-verified**.
+The CSI driver can create Qumulo directory snapshots, list them, and restore
+them into **new** volumes. `CreateSnapshot`, `DeleteSnapshot`,
+`ListSnapshots`, and restore are implemented (see
+[Snapshots and ListSnapshots](#snapshots-and-listsnapshots) below); they are
+unit-tested against a fake Qumulo server and **not yet live-verified**.
 Core copies snapshot data server-side. The controller then reads back
 both versions over REST. Budget for roughly twice the logical file bytes
 in controller ingress plus per-entry metadata requests.
 
-This is unreleased relative to v0.2.0. Do not claim it proven until
+Snapshots are off by default. Do not claim them proven until
 `docs/status.md` says so.
 
 ### Cluster prerequisites
@@ -574,17 +627,18 @@ as a shortcut around the retained-snapshot guard.
 Users will see a `.snapshot/` directory inside NFS/SMB mounts. Restores skip
 that directory and never recurse into it.
 
-ListSnapshots is **not** implemented or advertised, in either mode. The
-driver never advertises `LIST_SNAPSHOTS` and does not implement the RPC,
-so it falls through to the embedded `Unimplemented` handler: a CSI
-volume ID is a signed handle that cannot be reconstructed from Core
-state, so a listing could not populate the required `source_volume_id`
-of every entry. When snapshots are enabled the driver advertises
-`CREATE_DELETE_SNAPSHOT` (`CreateSnapshot`, `DeleteSnapshot`, and
-restore as a `CreateVolume` content source); with snapshots disabled it
-advertises no snapshot capability, `CreateSnapshot` returns
-`Unimplemented`, and `DeleteSnapshot` alone stays available to clean up
-snapshots taken earlier.
+### Snapshots and ListSnapshots
+
+ListSnapshots is implemented and advertised when snapshots are enabled: the
+controller advertises `LIST_SNAPSHOTS` together with
+`CREATE_DELETE_SNAPSHOT` (`CreateSnapshot`, `DeleteSnapshot`, and restore as
+a `CreateVolume` content source). Listings return published, driver-owned,
+non-deleting snapshots discovered from Core with a durable publication
+record, support filtering by `snapshot_id` or `source_volume_id`, and
+paginate with opaque tokens. Listing with snapshots disabled returns
+`Unimplemented`, and the disabled controller advertises no snapshot
+capabilities; `DeleteSnapshot` alone stays available to clean up snapshots
+taken earlier.
 
 Cloning, group snapshots, snapshot expiry/scheduling, raw
 block volumes, Windows node mounting, tenant-aware preview APIs, and volume

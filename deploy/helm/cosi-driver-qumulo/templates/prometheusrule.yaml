@@ -39,6 +39,7 @@ spec:
           annotations:
             summary: "CSI RPC error rate is above 5% for {{`{{ $labels.method }}`}} on release {{`{{ $labels.release }}`}}"
             description: "The Qumulo CSI controller is returning non-OK gRPC responses at an elevated rate."
+    {{- if .Values.metrics.showback.enabled }}
     - name: {{ include "cosi-driver-qumulo.fullname" . }}.capacity
       rules:
         - alert: QumuloNamespaceQuotaWarning
@@ -71,4 +72,5 @@ spec:
           annotations:
             summary: "Namespace quota utilization is critical in {{`{{ $labels.namespace }}`}} on release {{`{{ $labels.release }}`}}"
             description: "Namespace quota usage has crossed {{ .Values.metrics.prometheusRule.quotaCriticalRatio }} of the configured positive quota limit."
+    {{- end }}
 {{- end }}

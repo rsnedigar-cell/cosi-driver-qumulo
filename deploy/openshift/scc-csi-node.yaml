@@ -5,14 +5,15 @@ metadata:
   labels:
     app.kubernetes.io/name: qumulo-csi
     app.kubernetes.io/component: scc
-    app.kubernetes.io/managed-by: qumulo-cosi-csi-operator
+    app.kubernetes.io/managed-by: qumulo-deploy
   annotations:
     kubernetes.io/description: >-
       Dedicated mount-capable SCC for the Qumulo CSI node DaemonSet. Grants
       hostNetwork, hostPath, bidirectional mount propagation, privileged
-      execution and CAP_SYS_ADMIN needed to mount NFS and SMB volumes. It is
-      bound only to the rendered node ServiceAccount by a cluster administrator;
-      controllers and COSI workloads must use restricted-v2 and never this SCC.
+      execution, runtime/default seccomp and CAP_SYS_ADMIN needed to mount NFS
+      and SMB volumes. It is bound only to the rendered node ServiceAccount by
+      a cluster administrator; controllers and COSI workloads must use
+      restricted-v2 and never this SCC.
 allowPrivilegedContainer: true
 allowPrivilegeEscalation: true
 allowHostDirVolumePlugin: true
@@ -20,6 +21,8 @@ allowHostNetwork: true
 allowHostPorts: false
 allowHostPID: false
 allowHostIPC: false
+seccompProfiles:
+  - runtime/default
 allowedCapabilities:
   - SYS_ADMIN
 defaultAddCapabilities: []

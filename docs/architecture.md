@@ -104,15 +104,17 @@ destructive cleanup is reserved for roots the driver provably created.
 4. Install the inheritable directory ACE. A failed policy or ACL update
    prevents key issuance.
 5. Verify the saved key against the live account and return the same pair.
-   On first issue, exclusively create an encrypted credential file and
-   read it back before returning success. AES-GCM binds the record to the
-   bucket, username and auth ID. The wrapping key uses HKDF-SHA256 with
-   `grant.key` or the configured REST token, or PBKDF2-SHA256 with a REST
-   password. Core never needs to return an existing secret.
-6. A lost Core key response can leave an extra active key. The second slot
-   permits recovery. Grant never retires a key. Two unrecorded keys, an
-   incomplete file, a changed credential or a missing recorded key require
-   operator recovery. The v0.2.2 sidecar can keep its create-only Secret.
+   On first issue, exclusively create an encrypted credential file on the
+   Qumulo filesystem and read it back before returning success. AES-GCM binds
+   the record to the bucket, username and auth ID. The wrapping key uses
+   HKDF-SHA256 with the required `grant.key`. Core never needs to return an
+   existing secret.
+6. v1.0 issues one S3 access key per account without automatic rotation.
+   A retried Grant replays the saved encrypted record and returns the same
+   credential pair. A lost Core key response can leave an unrecorded extra
+   active key; it requires operator recovery. The v0.2.2 sidecar can keep its
+   create-only Secret. The two-key rotation and off-filesystem grant store
+   modules are library-only and not linked in v1.0.
 
 Revoke uses the account's immutable identity: delete keys → remove policy Sid
 → drop the ACE → delete the original `cosi-*` user and its replay record. A missing original
@@ -142,9 +144,12 @@ enforcement was disabled at volume creation.
 The returned `qv1` volume handle is an HMAC-SHA256-authenticated opaque
 record. It binds the endpoint, data server, protocol resource, immutable
 directory ID, capacity, quota setting, and deletion behavior. A dedicated
-key of at least 32 bytes is mounted in controller and node pods; Qumulo
-administrative credentials remain controller-only. Handles that are tampered
-with or belong to another configured endpoint/data server are rejected.
+signing key of at least 32 bytes (`qumulo-csi-handle-key`) is mounted only in
+the CSI controller; CSI node pods receive only the derived Ed25519 public key
+(`qumulo-csi-handle-verify-pubkey`) at
+`/etc/qumulo/handle-verify-pubkey/pubkey`. Qumulo administrative credentials
+remain controller-only. Handles that are tampered with or belong to another
+configured endpoint/data server are rejected.
 
 The node accepts targets only below its configured kubelet root, rejects
 existing symlink components, and blocks mount options that could inject

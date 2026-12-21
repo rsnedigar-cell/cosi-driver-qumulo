@@ -53,8 +53,10 @@ spec:
                     {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 20 }}
                     app.kubernetes.io/component: csi-controller
       securityContext:
+        {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
         fsGroup: 65532
         fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.imagePullSecrets }}
@@ -86,8 +88,10 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi
@@ -116,8 +120,10 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi
@@ -147,8 +153,10 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi
@@ -174,8 +182,10 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi
@@ -260,8 +270,10 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi

@@ -120,6 +120,7 @@ data:
           "title": "RPC Error Rate",
           "type": "timeseries"
         },
+        {{- if .Values.metrics.showback.enabled }}
         {
           "datasource": {
             "type": "prometheus",
@@ -158,6 +159,7 @@ data:
           "title": "Namespace Quota Utilization",
           "type": "timeseries"
         },
+        {{- end }}
         {
           "datasource": {
             "type": "prometheus",

@@ -30,7 +30,7 @@ leaderElection:
 
 image:
   repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
-  tag: "1.0.0-dev"
+  tag: "1.0.0"
   # When set, the immutable digest takes precedence over tag.
   digest: ""
   pullPolicy: IfNotPresent
@@ -52,6 +52,20 @@ sidecar:
       memory: 128Mi
 
 driverName: s3.qumulo.com
+
+# OpenShift restricted-v2 compatibility. The stock manifests pin the
+# non-root COSI/CSI controller workloads to UID/GID/fsGroup 65532. On OpenShift
+# that identity can fall outside the namespace-assigned
+# openshift.io/sa.scc.uid-range / supplemental-groups range. Setting this to
+# true omits the fixed runAsUser, runAsGroup, fsGroup (and fsGroupChangePolicy)
+# fields from the COSI and CSI controller pods so OpenShift's SCC admission
+# injects the namespace identity; keep runAsNonRoot and seccomp RuntimeDefault.
+# csi.openshift.omitFixedIDs is an equivalent CSI-scoped alias. Default false
+# preserves the pinned 65532 identity on vanilla Kubernetes.
+podSecurity:
+  omitFixedIDs: false
+  # Compatibility alias for podSecurity.omitFixedIDs.
+  omitRunAs: false
 
 metrics:
   enabled: true
@@ -75,6 +89,13 @@ metrics:
     labels:
       grafana_dashboard: "1"
     annotations: {}
+  # Showback metrics (qumulo_namespace_used_bytes, qumulo_namespace_quota_bytes,
+  # etc.), quota alerts, and the Grafana namespace-quota panel are present in
+  # the chart for a future release, but the shipped binary does not register
+  # the ShowbackCollector or emit qumulo_namespace_* series. They are gated
+  # off by default; leave false unless you ship a build that emits those series.
+  showback:
+    enabled: false
 
 qumulo:
   endpoint: ""
@@ -150,12 +171,20 @@ csi:
   # Handle-signing key Secret mounted ONLY on the CSI controller Deployment.
   # Node pods never receive this key and cannot forge or sign handles.
   handleKeySecret: qumulo-csi-handle-key
-  # Optional public-key Secret mounted ONLY on CSI node pods so nodes can
-  # verify controller-signed handles without holding the signing key
+  # Public-key Secret mounted ONLY on CSI node pods so nodes can verify
+  # controller-signed handles without holding the signing key
   # (QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE=/etc/qumulo/handle-verify-pubkey/pubkey).
-  # The Secret must contain the key `pubkey`. Empty disables node-side public
-  # key verification.
+  # The Secret must contain the key `pubkey` and is NOT optional: create it
+  # before installing from the handle signing key with:
+  #   qumulo-csi-driver --print-handle-verify-pubkey --handle-key-file=<key-file> > pubkey
+  #   kubectl -n <namespace> create secret generic qumulo-csi-handle-verify-pubkey --from-file=pubkey=pubkey
+  # See docs/csi.md. Empty disables node-side public-key verification; node
+  # publishes then fail closed unless the explicit legacy opt-out
+  # QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES is set (never recommended).
   handleVerifyPubKeySecret: "qumulo-csi-handle-verify-pubkey"
+  # OpenShift-compatible alias for podSecurity.omitFixedIDs scoped to CSI.
+  openshift:
+    omitFixedIDs: false
   # Optional key ID reported with newly signed handles (QUMULO_CSI_HANDLE_KEY_ID).
   handleKeyId: ""
   # Optional previous verification key Secret mounted ONLY on the controller
@@ -206,8 +235,7 @@ csi:
     # on this port; liveness stays on the csi-livenessprobe sidecar /healthz.
     metricsPort: 9091
     # Snapshotter RPC timeout (--timeout on csi-snapshotter); bounds
-    # snapshot create/delete RPCs (ListSnapshots is not advertised).
-    # Restore copies run under
+    # snapshot create/delete/list RPCs. Restore copies run under
     # csi.snapshots.restoreTimeout above, not this timeout.
     snapshotterTimeout: "300s"
     provisionerImage: registry.k8s.io/sig-storage/csi-provisioner:v6.3.0@sha256:a4b0b1a37605b7b04a293e136edf7006ec1786a8eb3f4e5a945f81d667dcc371

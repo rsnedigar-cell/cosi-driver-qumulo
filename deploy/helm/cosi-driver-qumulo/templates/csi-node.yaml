@@ -110,6 +110,18 @@ spec:
             - name: QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE
               value: /etc/qumulo/handle-verify-pubkey/pubkey
             {{- end }}
+            {{- if .Values.metrics.enabled }}
+            # Node HTTP metrics/health listener. The metrics Service and
+            # ServiceMonitor target this port by name ("metrics").
+            - name: QUMULO_CSI_METRICS_ADDRESS
+              value: {{ printf ":%v" .Values.csi.node.metricsPort | quote }}
+            {{- end }}
+          {{- if .Values.metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.csi.node.metricsPort }}
+              protocol: TCP
+          {{- end }}
           livenessProbe:
             httpGet:
               host: 127.0.0.1

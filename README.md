@@ -7,7 +7,7 @@ Kubernetes storage drivers for Qumulo:
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![COSI](https://img.shields.io/badge/COSI-v0.2.2-informational.svg)](https://github.com/kubernetes-sigs/container-object-storage-interface/releases/tag/v0.2.2)
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27-00ADD8.svg)](https://go.dev/)
 
 | | |
 |---|---|
@@ -16,9 +16,9 @@ Kubernetes storage drivers for Qumulo:
 | COSI API | `objectstorage.k8s.io/v1alpha1` (alpha) |
 | COSI release | [v0.2.2](https://github.com/kubernetes-sigs/container-object-storage-interface/releases/tag/v0.2.2) |
 | Qumulo Core | Floor 7.2.0 (S3 GA 5.3.3); exercised on 7.9.2.x |
-| Build toolchain | Go 1.26 (module toolchain 1.26.6) |
+| Build toolchain | Go 1.27 (module toolchain 1.27.5) |
 | COSI authentication | Key only (`IAM` is rejected) |
-| Image | `ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0` (`linux/amd64`, `linux/arm64`) |
+| Image | `ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0` (`linux/amd64`, `linux/arm64`; CSI is `:1.0.0-csi`) |
 | License | [Apache-2.0](LICENSE) |
 
 This is an **independent** project. It is not a Qumulo product and is not a
@@ -33,7 +33,7 @@ security model are in **[docs/csi.md](docs/csi.md)**.
 
 1. Open **TCP 8000** (driver → Qumulo REST) and **TCP 9000** (apps → Qumulo S3) from the EKS nodes to the Qumulo cluster.
 2. On Qumulo: enable S3, create `/k8s-buckets`, mint an access token. See [docs/qumulo-setup.md](docs/qumulo-setup.md).
-3. Pull the 0.2.0 multi-architecture image, or build it and push it to your registry.
+3. Pull the 1.0.0 multi-architecture image, or build it and push it to your registry.
 4. Install COSI v0.2.2.
 5. Create the `qumulo-cosi-creds` Secret and [qualify policy writes](docs/install.md#qualify-policy-writes) before installing. Managed creates and Grant are blocked by default.
 6. Configure the driver process endpoint, then apply a `BucketClass` whose
@@ -54,8 +54,10 @@ helm install qumulo-cosi deploy/helm/cosi-driver-qumulo -n qumulo-cosi \
 
 For NFS and SMB, either apply [`deploy/csi`](deploy/csi) or enable the CSI
 stack in the Helm chart with `--set csi.enabled=true`. CSI requires a
-dedicated handle-signing key and restricted client networks; see
-[docs/csi.md](docs/csi.md) before enabling it.
+dedicated handle-signing Secret on the controller plus the derived node
+public-key Secret (`qumulo-csi-handle-verify-pubkey`, created from
+`qumulo-csi-driver --print-handle-verify-pubkey --handle-key-file=<key>`) and
+restricted client networks; see [docs/csi.md](docs/csi.md) before enabling it.
 
 ## How it works
 
@@ -161,7 +163,7 @@ Qumulo S3 (Core 7.9.x) does **not** implement: bucket ACL writes, lifecycle, not
 
 ## Develop
 
-Source builds require Go 1.26; the module selects the 1.26.6 toolchain.
+Source builds require Go 1.27; the module selects the 1.27.5 toolchain.
 
 ```bash
 make test
@@ -174,11 +176,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Status
 
-v0.2.0 includes S3 COSI plus Linux NFS/SMB CSI. Both drivers were validated
+v1.0 includes S3 COSI plus Linux NFS/SMB CSI. Both drivers were validated
 end-to-end against live Qumulo Core 7.9.2.2: the full COSI lifecycle with
 application S3 PUT/GET, and CSI pods doing real IO through NFS 4.1, NFS 3,
 and encrypted SMB 3.1.1 mounts, including online expansion and full teardown.
-Remaining gaps are listed plainly in [docs/status.md](docs/status.md).
+Remaining gaps, including library-only Wave B–F modules not linked into the
+shipped v1.0 binaries, are listed plainly in [docs/status.md](docs/status.md).
 
 ## License
 

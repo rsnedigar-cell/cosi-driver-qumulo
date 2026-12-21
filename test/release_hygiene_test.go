@@ -466,29 +466,42 @@ func TestReleaseWorkflow(t *testing.T) {
 	matrix := asMap(t, buildJob["strategy"], "jobs.build-and-scan.strategy")
 	matrixMap := asMap(t, matrix["matrix"], "jobs.build-and-scan.strategy.matrix")
 	include := asSlice(t, matrixMap["include"], "jobs.build-and-scan.strategy.matrix.include")
-	repos := map[string]bool{}
+	repos := map[string]string{}
 	targets := map[string]bool{}
+	suffixes := map[string]string{}
 	for i, item := range include {
 		entry := asMap(t, item, fmt.Sprintf("matrix.include[%d]", i))
 		target := fmt.Sprint(entry["target"])
 		repo := fmt.Sprint(entry["repository"])
+		suffix := fmt.Sprint(entry["tag_suffix"])
 		targets[target] = true
+		suffixes[target] = suffix
 		if repo == "" || repo == "<nil>" {
-			t.Errorf("matrix target %q has no distinct repository", target)
+			t.Errorf("matrix target %q has no repository", target)
 		}
-		if repos[repo] {
-			t.Errorf("matrix repository %q is shared by multiple targets", repo)
+		if previous, ok := repos[repo]; ok {
+			pair := previous + "+" + target
+			if pair != "cosi+csi" && pair != "csi+cosi" {
+				t.Errorf("matrix repository %q is shared by unexpected targets %q and %q", repo, previous, target)
+			}
 		}
-		repos[repo] = true
-		if strings.HasSuffix(repo, "-csi") || strings.HasSuffix(repo, "-doctor") {
-			// Distinct repository names are expected; suffix alone is fine
-			// only when each target has its own repository (checked above).
-		}
+		repos[repo] = target
 	}
 	for _, target := range []string{"cosi", "csi", "doctor"} {
 		if !targets[target] {
 			t.Errorf("matrix missing target %q", target)
 		}
+	}
+	// One CSI image naming scheme: same repository as COSI with a -csi tag
+	// suffix, matching Helm/Kustomize/Makefile; doctor stays in its own repo.
+	if repos["ghcr.io/rsnedigar-cell/cosi-driver-qumulo-csi"] != "" {
+		t.Error("release matrix must not publish CSI to a separate -csi repository")
+	}
+	if suffixes["cosi"] != "" || suffixes["csi"] != "-csi" || suffixes["doctor"] != "" {
+		t.Errorf("matrix tag suffixes = %v, want cosi='' csi='-csi' doctor=''", suffixes)
+	}
+	if strings.Contains(raw, "IMAGE_CSI") || strings.Contains(raw, "cosi-driver-qumulo-csi") {
+		t.Error("release.yaml must not reference a separate CSI repository; CSI is IMAGE with the -csi tag suffix")
 	}
 
 	promoteJob := jobMap(t, doc, "promote-image")
@@ -1376,7 +1389,7 @@ func TestMakefileReleaseTargets(t *testing.T) {
 	root := repoRoot(t)
 	makefile := readRepoFile(t, root, "Makefile")
 
-	for _, target := range []string{"build-doctor", "vulncheck", "helm-package-oci", "cve-scan", "release-verify"} {
+	for _, target := range []string{"build-doctor", "vulncheck", "helm-package-oci", "cve-scan", "release-verify", "handle-verify-pubkey"} {
 		re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(target) + `:`)
 		if !re.MatchString(makefile) {
 			t.Errorf("Makefile missing target %q", target)
@@ -1409,8 +1422,9 @@ func TestMakefileReleaseTargets(t *testing.T) {
 		"IMAGE_METADATA_DIR",
 		"cve-scan: image",
 		`"cosi:$(IMAGE)"`,
-		`"csi:$(IMAGE)-csi"`,
+		`"csi:$(IMAGE)"`,
 		`"doctor:$(IMAGE)-doctor"`,
+		`--print-handle-verify-pubkey`,
 		`containerimage.digest`,
 		`"$$repo@$$digest"`,
 	} {
@@ -1420,6 +1434,9 @@ func TestMakefileReleaseTargets(t *testing.T) {
 	}
 	if strings.Contains(makefile, `--ignore-unfixed=false $(IMAGE):$(TAG)`) {
 		t.Error("cve-scan must scan digest references, not mutable tags")
+	}
+	if strings.Contains(makefile, `$(IMAGE)-csi`) {
+		t.Error("Makefile must use the <IMAGE>:<TAG>-csi naming scheme, not a separate -csi repository")
 	}
 	buildCount := strings.Count(makefile, "docker buildx build --load --platform linux/amd64")
 	if buildCount != 3 {

@@ -26,7 +26,7 @@ kubectl create secret generic qumulo-cosi-creds \
 helm install qumulo-cosi . \
   --namespace qumulo-cosi \
   --set image.repository=ACCOUNT.dkr.ecr.REGION.amazonaws.com/cosi-driver-qumulo \
-  --set image.tag=1.0.0-dev \
+  --set image.tag=1.0.0 \
   --set qumulo.endpoint=qumulo.example.internal
 ```
 
@@ -129,14 +129,27 @@ kubectl create secret generic qumulo-smb-credentials \
   --from-literal=username='k8s-smb' \
   --from-literal=password='...'
 
-openssl rand -base64 32 | kubectl create secret generic qumulo-csi-handle-key \
+openssl rand -base64 48 > ./handle.key
+kubectl create secret generic qumulo-csi-handle-key \
   -n qumulo-cosi \
-  --from-file=key=/dev/stdin
+  --from-file=key=./handle.key
+
+# Derive the node verification public key (base64 of the 32-byte Ed25519
+# public key; SHA-256 of the handle key is the Ed25519 seed) and create the
+# non-optional Secret mounted by CSI node pods:
+./bin/qumulo-csi-driver --print-handle-verify-pubkey \
+  --handle-key-file=./handle.key > ./pubkey
+# or: make handle-verify-pubkey HANDLE_KEY_FILE=./handle.key > ./pubkey
+# (self-contained openssl/python3 derivation in hack/derive-handle-verify-pubkey.sh)
+
+kubectl create secret generic qumulo-csi-handle-verify-pubkey \
+  -n qumulo-cosi \
+  --from-file=pubkey=./pubkey
 
 helm upgrade --install qumulo-cosi . \
   --namespace qumulo-cosi \
   --set image.repository=ACCOUNT.dkr.ecr.REGION.amazonaws.com/cosi-driver-qumulo \
-  --set image.tag=1.0.0-dev \
+  --set image.tag=1.0.0 \
   --set csi.enabled=true \
   --set qumulo.endpoint=qumulo.example.com \
   --set csi.dataServer=qumulo-data.example.com \
@@ -166,14 +179,37 @@ the signing key and cannot sign or forge volume/snapshot handles. Back it up
 and restore the same key during disaster recovery. Optional dual-key rotation
 uses `csi.handleKeyId` (`QUMULO_CSI_HANDLE_KEY_ID`),
 `csi.previousHandleKeySecret` (`QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE`), and
-`csi.previousHandleKeyId` (`QUMULO_CSI_HANDLE_PREVIOUS_KEY_ID`). Set
-`csi.handleVerifyPubKeySecret` to mount an optional public-key Secret (key
-`pubkey`) only on CSI node pods and expose it as
+`csi.previousHandleKeyId` (`QUMULO_CSI_HANDLE_PREVIOUS_KEY_ID`).
+`csi.handleVerifyPubKeySecret` defaults to
+`qumulo-csi-handle-verify-pubkey` and mounts that Secret (key `pubkey`,
+mode `0440`, non-optional) read-only at `/etc/qumulo/handle-verify-pubkey`
+only on CSI node pods, exposing
 `QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE=/etc/qumulo/handle-verify-pubkey/pubkey`
-so nodes can verify controller-signed handles without signing capability.
+so nodes verify controller-signed handles without signing capability. Create
+the Secret before installing as shown above. Setting
+`csi.handleVerifyPubKeySecret=""` omits the mount and env var; node publishes
+then fail closed with "CSI handle signing key is unavailable" unless the
+explicit legacy opt-out `QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES=true` is
+set (never recommended; the stock chart leaves it unset). See
+[docs/csi.md](../../../docs/csi.md) for the full derivation procedure.
 The CSI controller HTTP listener serves `/readyz` on
 `csi.controller.metricsPort` (default `9091`); its readinessProbe uses that
 endpoint while liveness remains the `csi-livenessprobe` sidecar `/healthz`.
+When `metrics.enabled=true` the CSI node container also listens on
+`QUMULO_CSI_METRICS_ADDRESS=:<csi.node.metricsPort>` (default `9092`) and
+declares the `metrics` containerPort used by the node metrics Service and
+ServiceMonitor.
+
+On OpenShift, set `podSecurity.omitFixedIDs=true` (or the CSI-scoped alias
+`csi.openshift.omitFixedIDs=true`) to omit the pinned
+`runAsUser`/`runAsGroup`/`fsGroup` `65532` fields from the COSI and CSI
+controller pods so `restricted-v2` can inject the namespace SCC identity.
+See [deploy/openshift/README.md](../../openshift/README.md).
+
+The quota alerts and Grafana namespace-quota panel use
+`qumulo_namespace_*` showback series that the shipped binary does not emit.
+They are gated behind `metrics.showback.enabled` (default `false`); leave
+them off unless a build registers the showback collector.
 
 The StorageClass trustee `LOCAL/k8s-smb` is a Qumulo REST identity for the
 share ACL; `LOCAL` is not the SMB client login domain. The mount Secret above

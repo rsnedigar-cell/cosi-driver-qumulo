@@ -145,7 +145,7 @@ spec:
             - name: socket
               mountPath: /csi
         - name: qumulo-csi-controller
-          image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-dev-csi
+          image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-csi
           imagePullPolicy: IfNotPresent
           args:
             - --mode=controller

@@ -59,7 +59,7 @@ spec:
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
         - name: qumulo-cosi-driver
-          image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-dev
+          image: ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0
           imagePullPolicy: IfNotPresent
           args:
             - "--driver-address=unix:///var/lib/cosi/cosi.sock"

@@ -159,7 +159,7 @@ grep -q 's3Port: "9000"' deploy/examples/bucketclass.yaml || fail "bucketclass e
 grep -q 'region: "us-east-1"' deploy/examples/bucketclass.yaml || fail "bucketclass example region drift"
 
 echo "== preflight: CSI image tag =="
-grep -q 'cosi-driver-qumulo:0.2.0-csi' "$TMP/csi.yaml" || fail "CSI kustomize render must use the -csi image tag"
+grep -q 'cosi-driver-qumulo:1.0.0-csi' "$TMP/csi.yaml" || fail "CSI kustomize render must use the -csi image tag"
 # CSI Kustomize must NOT hard-code QUMULO_CA_FILE either: a mounted ca.crt
 # is auto-detected and a Secret without ca.crt must still start.
 if grep -q 'QUMULO_CA_FILE' "$TMP/csi.yaml"; then
@@ -282,9 +282,10 @@ fi
 grep -q 'csi.snapshots.enabled=true requires csi.enabled=true' "$TMP/helm-snap-guard.err" \
   || fail "helm snapshots guard error must explain the csi.enabled=true requirement"
 # Docs must not regress to contradicted claims (synchronous copy,
-# expiration:"") and must keep the truthful ListSnapshots statement:
-# the RPC is not implemented/advertised (source_volume_id cannot be
-# reconstructed from Core state) and falls through to Unimplemented.
+# expiration: null) and must keep the truthful ListSnapshots statement:
+# ListSnapshots IS implemented and advertised when snapshots are enabled
+# (LIST_SNAPSHOTS in ControllerGetCapabilities), and Unimplemented while
+# snapshots are disabled.
 grep -q 'QUMULO_CSI_RESTORE_TIMEOUT' docs/csi.md \
   || fail "docs/csi.md must document QUMULO_CSI_RESTORE_TIMEOUT"
 grep -q 'restore=pending' docs/csi.md \
@@ -293,17 +294,21 @@ grep -q 'qs2:' docs/csi.md \
   || fail "docs/csi.md must document the qs2 snapshot ID format"
 grep -qi 'delete snapshots before disabling' docs/csi.md \
   || fail "docs/csi.md must document deleting snapshots before disabling"
-grep -q 'ListSnapshots is \*\*not\*\*' docs/csi.md \
-  || fail "docs/csi.md must state ListSnapshots is not supported/advertised"
-if grep -q 'ListSnapshots \*\*is\*\* implemented' docs/csi.md; then
-  fail "docs/csi.md must not claim ListSnapshots is implemented/advertised"
+grep -qi 'ListSnapshots is implemented and advertised' docs/csi.md \
+  || fail "docs/csi.md must state ListSnapshots is implemented and advertised when snapshots are enabled"
+if grep -Eqi 'ListSnapshots is \*\*not\*\*|ListSnapshots.*not implemented|never advertises .*LIST_SNAPSHOTS' docs/csi.md; then
+  fail "docs/csi.md must not claim ListSnapshots is unimplemented/unadvertised"
 fi
 grep -q 'owner=' docs/csi.md \
   || fail "docs/csi.md must document the restore claim owner/lease format"
 grep -q 'another controller replica' docs/csi.md \
   || fail "docs/csi.md must document cross-replica restore Aborted/takeover"
-if grep -q 'expiration:""' docs/status.md; then
-  fail "docs/status.md must send expiration: null, not expiration:\"\""
+# internal/qumulo/snapshots.go sends expiration: "" (an empty string), not
+# null: Core 7.11.0 rejects null with HTTP 400.
+grep -q 'expiration: ""' docs/status.md \
+  || fail "docs/status.md must document expiration: \"\" for snapshot create"
+if grep -q 'expiration: null' docs/status.md; then
+  fail "docs/status.md must not claim expiration: null (Core 7.11.0 rejects it)"
 fi
 if grep -q 'copies synchronously' docs/csi.md docs/status.md CHANGELOG.md \
     deploy/helm/cosi-driver-qumulo/values.yaml \
@@ -432,9 +437,9 @@ wait_gone() {
 
 echo "== cluster: build and load images =="
 docker buildx build --load --platform linux/amd64 --target cosi \
-  --build-arg VERSION="${KIND_E2E_VERSION:-0.2.0}" \
-  -t "ghcr.io/rsnedigar-cell/cosi-driver-qumulo:${KIND_E2E_VERSION:-0.2.0}" .
-kind load docker-image "ghcr.io/rsnedigar-cell/cosi-driver-qumulo:${KIND_E2E_VERSION:-0.2.0}" --name "${KIND_E2E_CLUSTER:-cosi}"
+  --build-arg VERSION="${KIND_E2E_VERSION:-1.0.0}" \
+  -t "ghcr.io/rsnedigar-cell/cosi-driver-qumulo:${KIND_E2E_VERSION:-1.0.0}" .
+kind load docker-image "ghcr.io/rsnedigar-cell/cosi-driver-qumulo:${KIND_E2E_VERSION:-1.0.0}" --name "${KIND_E2E_CLUSTER:-cosi}"
 
 echo "== cluster: install COSI v0.2.2 CRDs + controller =="
 kubectl apply -k "${COSI_CONTROLLER_KUSTOMIZE:-github.com/kubernetes-sigs/container-object-storage-interface?ref=v0.2.2}"

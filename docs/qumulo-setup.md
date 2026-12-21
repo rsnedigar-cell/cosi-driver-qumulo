@@ -211,6 +211,9 @@ Secret are related but distinct: the trustee defines authorization on the
 share, while the Secret authenticates the Linux CIFS client. Make sure that
 credential resolves to an identity allowed by the configured trustee.
 
-CSI also requires a dedicated HMAC handle-key Secret shared by controller
-and node replicas. It is not a Qumulo credential. Back it up and never rotate
-it while its PVs exist. Complete setup: [csi.md](csi.md).
+CSI also requires a dedicated handle-signing Secret (`qumulo-csi-handle-key`)
+mounted only on the controller. Derive the node verification public key with
+`qumulo-csi-driver --print-handle-verify-pubkey --handle-key-file=<path>` and
+create `qumulo-csi-handle-verify-pubkey` (key `pubkey`); node pods mount only
+that public key. Neither Secret is a Qumulo credential. Back up the handle key
+and never rotate it while its PVs exist. Complete setup: [csi.md](csi.md).
