@@ -19,27 +19,25 @@ type fakeZeroCopyBackend struct {
 	snapshots map[string]qumulo.Snapshot
 	attrs     map[string]qumulo.FileAttributes
 	exports   map[string]qumulo.NFSExport
-	pins      map[string]SnapshotPin
-	nextPin   int
+	pinStates map[string]SnapshotPinState
 	data      map[string]string
 
-	getSnapshotErr  error
-	attrsErr        map[string]error
-	ensureExportErr error
-	getExportErr    error
-	createPinErr    error
-	deletePinErr    error
-	listPinsErr     error
-	deleteExportErr error
-	exportWritable  bool
+	getSnapshotErr    error
+	attrsErr          map[string]error
+	ensureExportErr   error
+	getExportErr      error
+	getPinStateErr    error
+	updatePinStateErr error
+	deleteExportErr   error
+	exportWritable    bool
+	exportMutate      func(*qumulo.NFSExport)
 
 	getSnapshotCalls    int
 	fileAttrsCalls      int
 	ensureExportCalls   int
 	getExportCalls      int
-	createPinCalls      int
-	deletePinCalls      int
-	listPinsCalls       int
+	getPinStateCalls    int
+	updatePinStateCalls int
 	deleteExportCalls   int
 	deleteSnapshotCalls int
 	copyCalls           int
@@ -52,7 +50,7 @@ func newFakeZeroCopyBackend() *fakeZeroCopyBackend {
 		snapshots: map[string]qumulo.Snapshot{},
 		attrs:     map[string]qumulo.FileAttributes{},
 		exports:   map[string]qumulo.NFSExport{},
-		pins:      map[string]SnapshotPin{},
+		pinStates: map[string]SnapshotPinState{},
 		data:      map[string]string{},
 		attrsErr:  map[string]error{},
 	}
@@ -120,7 +118,13 @@ func (f *fakeZeroCopyBackend) EnsureROExport(_ context.Context, exportPath, fsPa
 		}
 	}
 	export.FSPath = fsPath
-	export.Restrictions = []qumulo.NFSRestriction{{ReadOnly: !f.exportWritable}}
+	export.Restrictions = []qumulo.NFSRestriction{{
+		HostRestrictions: []string{"127.0.0.1/32"},
+		ReadOnly:         !f.exportWritable,
+	}}
+	if f.exportMutate != nil {
+		f.exportMutate(&export)
+	}
 	f.exports[exportPath] = export
 	return exportPath, nil
 }
@@ -141,52 +145,46 @@ func (f *fakeZeroCopyBackend) GetExport(_ context.Context, exportPath string) (*
 	return &copyExport, nil
 }
 
-func (f *fakeZeroCopyBackend) CreatePin(_ context.Context, pin SnapshotPin) (*SnapshotPin, error) {
+func (f *fakeZeroCopyBackend) GetPinState(_ context.Context, snapshotID string) (*SnapshotPinState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.createPinCalls++
-	if f.createPinErr != nil {
-		return nil, f.createPinErr
+	f.getPinStateCalls++
+	if f.getPinStateErr != nil {
+		return nil, f.getPinStateErr
 	}
-	for _, existing := range f.pins {
-		if existing.SnapshotID == pin.SnapshotID && existing.VolumeID == pin.VolumeID {
-			copyPin := existing
-			return &copyPin, nil
-		}
+	state, ok := f.pinStates[snapshotID]
+	if !ok {
+		return &SnapshotPinState{SnapshotID: snapshotID, Pins: map[string]SnapshotPin{}}, nil
 	}
-	f.nextPin++
-	pin.ID = fmt.Sprintf("pin-%d", f.nextPin)
-	pin.PinID = pin.ID
-	f.pins[pin.ID] = pin
-	copyPin := pin
-	return &copyPin, nil
+	return cloneZeroCopyPinState(&state), nil
 }
 
-func (f *fakeZeroCopyBackend) DeletePin(_ context.Context, pinID string) error {
+func (f *fakeZeroCopyBackend) UpdatePinState(_ context.Context, snapshotID string, state *SnapshotPinState, expectedRevision int64) (*SnapshotPinState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.deletePinCalls++
-	if f.deletePinErr != nil {
-		return f.deletePinErr
+	f.updatePinStateCalls++
+	if f.updatePinStateErr != nil {
+		return nil, f.updatePinStateErr
 	}
-	delete(f.pins, pinID)
-	return nil
-}
-
-func (f *fakeZeroCopyBackend) ListPins(_ context.Context, snapshotID string) ([]SnapshotPin, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.listPinsCalls++
-	if f.listPinsErr != nil {
-		return nil, f.listPinsErr
+	currentRevision := int64(0)
+	if existing, ok := f.pinStates[snapshotID]; ok {
+		currentRevision = existing.Revision
 	}
-	var out []SnapshotPin
-	for _, pin := range f.pins {
-		if snapshotID == "" || pin.SnapshotID == snapshotID {
-			out = append(out, pin)
-		}
+	if expectedRevision != currentRevision {
+		return nil, fmt.Errorf("%w: snapshot %s expected revision %d, current %d",
+			ErrPinConflict, snapshotID, expectedRevision, currentRevision)
 	}
-	return out, nil
+	if state == nil {
+		return nil, errors.New("nil pin state")
+	}
+	if state.SnapshotID != "" && state.SnapshotID != snapshotID {
+		return nil, fmt.Errorf("pin state snapshot %q does not match %q", state.SnapshotID, snapshotID)
+	}
+	next := cloneZeroCopyPinState(state)
+	next.SnapshotID = snapshotID
+	next.Revision = currentRevision + 1
+	f.pinStates[snapshotID] = *cloneZeroCopyPinState(next)
+	return cloneZeroCopyPinState(next), nil
 }
 
 func (f *fakeZeroCopyBackend) DeleteROExport(_ context.Context, exportPath string) error {
@@ -214,7 +212,42 @@ func (f *fakeZeroCopyBackend) DeleteSnapshot(_ context.Context, snapshotID strin
 func (f *fakeZeroCopyBackend) counts() (pins, exports, deleteSnapshot, copy int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.pins), len(f.exports), f.deleteSnapshotCalls, f.copyCalls
+	for _, state := range f.pinStates {
+		pins += len(state.Pins)
+	}
+	return pins, len(f.exports), f.deleteSnapshotCalls, f.copyCalls
+}
+
+func (f *fakeZeroCopyBackend) pinState(snapshotID string) SnapshotPinState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	state, ok := f.pinStates[snapshotID]
+	if !ok {
+		return SnapshotPinState{SnapshotID: snapshotID, Pins: map[string]SnapshotPin{}}
+	}
+	return *cloneZeroCopyPinState(&state)
+}
+
+func (f *fakeZeroCopyBackend) seedPin(snapshotID string, pin SnapshotPin) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	state, ok := f.pinStates[snapshotID]
+	if !ok {
+		state = SnapshotPinState{SnapshotID: snapshotID, Pins: map[string]SnapshotPin{}}
+	}
+	state = *cloneZeroCopyPinState(&state)
+	if state.Pins == nil {
+		state.Pins = map[string]SnapshotPin{}
+	}
+	pinID := snapshotPinID(pin)
+	if pinID == "" {
+		pinID = zeroCopyPinID(snapshotID, pin.VolumeID)
+		pin.ID = pinID
+		pin.PinID = pinID
+	}
+	state.Pins[pinID] = pin
+	state.Revision++
+	f.pinStates[snapshotID] = state
 }
 
 func (f *fakeZeroCopyBackend) snapshotPresent(snapshotID string) bool {
@@ -258,7 +291,19 @@ func (f *fakeZeroCopyBackend) setEnsureExportErr(err error) {
 func (f *fakeZeroCopyBackend) setListPinsErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.listPinsErr = err
+	f.getPinStateErr = err
+}
+
+func (f *fakeZeroCopyBackend) setGetPinStateErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getPinStateErr = err
+}
+
+func (f *fakeZeroCopyBackend) setUpdatePinStateErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updatePinStateErr = err
 }
 
 func (f *fakeZeroCopyBackend) setDeleteExportErr(err error) {
@@ -267,10 +312,10 @@ func (f *fakeZeroCopyBackend) setDeleteExportErr(err error) {
 	f.deleteExportErr = err
 }
 
-func (f *fakeZeroCopyBackend) setDeletePinErr(err error) {
+func (f *fakeZeroCopyBackend) setExportMutate(mutate func(*qumulo.NFSExport)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.deletePinErr = err
+	f.exportMutate = mutate
 }
 
 type fakeZeroCopyCloneBackend struct {
@@ -302,6 +347,11 @@ func newZeroCopyTestFixture(t *testing.T) (*fakeZeroCopyBackend, *ZeroCopySnapsh
 		Path: "/vol/src",
 		Type: qumulo.FileTypeDirectory,
 	})
+	backend.addSource("/vol/src/.snapshot/1-csi-abcdef0123456789", qumulo.FileAttributes{
+		ID:   "dir-1",
+		Path: "/vol/src/.snapshot/1-csi-abcdef0123456789",
+		Type: qumulo.FileTypeDirectory,
+	})
 	backend.mu.Lock()
 	backend.data["/vol/src/file.txt"] = "source-data-must-survive"
 	backend.mu.Unlock()
@@ -316,6 +366,9 @@ func validZeroCopyRequest() ZeroCopyProvisionRequest {
 		ExpectedSourceDirectoryID: "dir-1",
 		ExportPath:                "/exports/zc-1",
 		MountOptions:              []string{"nosuid", "nodev"},
+		VolumeCapabilities: []*csi.VolumeCapability{
+			zeroCopyMountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY),
+		},
 	}
 }
 
@@ -364,6 +417,13 @@ func TestZeroCopyValidateReadOnlyCapabilities(t *testing.T) {
 		{"empty", nil},
 		{"nil capability", []*csi.VolumeCapability{nil}},
 		{"missing access mode", []*csi.VolumeCapability{{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}}}},
+		{"block access type", []*csi.VolumeCapability{{
+			AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY},
+		}}},
+		{"missing access type", []*csi.VolumeCapability{{
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY},
+		}}},
 		{"unknown mode", []*csi.VolumeCapability{zeroCopyMountCapability(csi.VolumeCapability_AccessMode_UNKNOWN)}},
 		{"single node writer", []*csi.VolumeCapability{zeroCopyMountCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)}},
 		{"multi node single writer", []*csi.VolumeCapability{zeroCopyMountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_SINGLE_WRITER)}},
@@ -893,4 +953,595 @@ func TestZeroCopyInstantForkSuccessAndErrorHandling(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("unsafe fork invoked TreeClone %d times", calls)
 	}
+}
+
+func TestZeroCopyPinStateRevisionCASAndDeletionProtocol(t *testing.T) {
+	backend, manager := newZeroCopyTestFixture(t)
+	ctx := context.Background()
+
+	stale := &SnapshotPinState{SnapshotID: "1", Pins: map[string]SnapshotPin{}}
+	if _, err := backend.UpdatePinState(ctx, "1", stale, 5); err == nil || !errors.Is(err, ErrPinConflict) {
+		t.Fatalf("stale revision update = %v, want ErrPinConflict", err)
+	}
+
+	vol, err := manager.ProvisionReadOnlySnapshotVolume(ctx, validZeroCopyRequest())
+	if err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	state := backend.pinState("1")
+	if len(state.Pins) != 1 || state.Tombstoned {
+		t.Fatalf("unexpected pinned state: %+v", state)
+	}
+	pin, ok := findZeroCopyPin(&state, vol.PinID, vol.VolumeID)
+	if !ok || pin.AttemptID == "" || pin.Generation == 0 {
+		t.Fatalf("pin missing attempt generation metadata: %+v", pin)
+	}
+	if err := manager.BeginSnapshotDeletion(ctx, "1"); !errors.Is(err, ErrSnapshotPinned) {
+		t.Fatalf("begin deletion pinned = %v, want ErrSnapshotPinned", err)
+	}
+	if backend.pinState("1").Tombstoned {
+		t.Fatal("pinned snapshot was tombstoned")
+	}
+	if err := manager.DeleteReadOnlySnapshotVolume(ctx, *vol); err != nil {
+		t.Fatalf("delete volume: %v", err)
+	}
+	if err := manager.BeginSnapshotDeletion(ctx, "1"); err != nil {
+		t.Fatalf("begin deletion unpinned: %v", err)
+	}
+	if !backend.pinState("1").Tombstoned {
+		t.Fatal("begin deletion did not tombstone pin state")
+	}
+	if err := manager.CanDeleteSnapshot(ctx, "1"); err != nil {
+		t.Fatalf("CanDeleteSnapshot on tombstoned snapshot: %v", err)
+	}
+	if _, err := manager.CreatePin(ctx, SnapshotPin{SnapshotID: "1", VolumeID: "zc-late"}); !errors.Is(err, ErrSnapshotDeleting) {
+		t.Fatalf("CreatePin on tombstoned snapshot = %v, want ErrSnapshotDeleting", err)
+	}
+	lateReq := validZeroCopyRequest()
+	lateReq.VolumeID = "zc-late"
+	lateReq.ExportPath = "/exports/zc-late"
+	if _, err := manager.ProvisionReadOnlySnapshotVolume(ctx, lateReq); !errors.Is(err, ErrSnapshotDeleting) {
+		t.Fatalf("provision on tombstoned snapshot = %v, want ErrSnapshotDeleting", err)
+	}
+	pins, exports, _, _ := backend.counts()
+	if pins != 0 || exports != 0 {
+		t.Fatalf("tombstoned snapshot leaked pin/export: pins=%d exports=%d", pins, exports)
+	}
+
+	if err := manager.CompleteSnapshotDeletion(ctx, "1"); err == nil || !errors.Is(err, ErrSnapshotDeleting) {
+		t.Fatalf("complete before Core deletion = %v, want ErrSnapshotDeleting", err)
+	}
+	if !backend.pinState("1").Tombstoned {
+		t.Fatal("tombstone dropped before Core confirmed snapshot deletion")
+	}
+	if err := backend.DeleteSnapshot(ctx, "1"); err != nil {
+		t.Fatalf("delete snapshot in fake Core: %v", err)
+	}
+	if err := manager.CompleteSnapshotDeletion(ctx, "1"); err != nil {
+		t.Fatalf("complete after Core deletion: %v", err)
+	}
+	state = backend.pinState("1")
+	if state.Tombstoned || len(state.Pins) != 0 {
+		t.Fatalf("completed deletion left state: %+v", state)
+	}
+	if err := manager.CompleteSnapshotDeletion(ctx, "1"); err != nil {
+		t.Fatalf("idempotent complete: %v", err)
+	}
+}
+
+func TestZeroCopyConcurrentPinCreationAndSnapshotDeletionNeverRace(t *testing.T) {
+	ctx := context.Background()
+	const iterations = 80
+	for iteration := 0; iteration < iterations; iteration++ {
+		backend, manager := newZeroCopyTestFixture(t)
+		start := make(chan struct{})
+		type provisionOutcome struct {
+			vol *ZeroCopyVolume
+			err error
+		}
+		provCh := make(chan provisionOutcome, 1)
+		beginCh := make(chan error, 1)
+		go func() {
+			<-start
+			vol, err := manager.ProvisionReadOnlySnapshotVolume(ctx, validZeroCopyRequest())
+			provCh <- provisionOutcome{vol: vol, err: err}
+		}()
+		go func() {
+			<-start
+			beginCh <- manager.BeginSnapshotDeletion(ctx, "1")
+		}()
+		close(start)
+		prov := <-provCh
+		beginErr := <-beginCh
+		state := backend.pinState("1")
+
+		if prov.err == nil && beginErr == nil {
+			t.Fatalf("iteration %d: pin creation and snapshot deletion both succeeded", iteration)
+		}
+		if prov.err == nil {
+			if !errors.Is(beginErr, ErrSnapshotPinned) {
+				t.Fatalf("iteration %d: begin after pin win = %v, want ErrSnapshotPinned", iteration, beginErr)
+			}
+			if len(state.Pins) != 1 || state.Tombstoned {
+				t.Fatalf("iteration %d: pin win state invalid: %+v", iteration, state)
+			}
+			if err := manager.DeleteReadOnlySnapshotVolume(ctx, *prov.vol); err != nil {
+				t.Fatalf("iteration %d: cleanup volume: %v", iteration, err)
+			}
+			if err := manager.BeginSnapshotDeletion(ctx, "1"); err != nil {
+				t.Fatalf("iteration %d: begin after volume cleanup: %v", iteration, err)
+			}
+			if err := backend.DeleteSnapshot(ctx, "1"); err != nil {
+				t.Fatalf("iteration %d: delete snapshot: %v", iteration, err)
+			}
+			if err := manager.CompleteSnapshotDeletion(ctx, "1"); err != nil {
+				t.Fatalf("iteration %d: complete deletion: %v", iteration, err)
+			}
+			continue
+		}
+
+		if !errors.Is(prov.err, ErrSnapshotDeleting) {
+			t.Fatalf("iteration %d: lost pin race returned %v, want ErrSnapshotDeleting", iteration, prov.err)
+		}
+		if beginErr != nil {
+			t.Fatalf("iteration %d: begin after deletion win = %v", iteration, beginErr)
+		}
+		if len(state.Pins) != 0 || !state.Tombstoned {
+			t.Fatalf("iteration %d: deletion win state invalid: %+v", iteration, state)
+		}
+		pins, exports, _, _ := backend.counts()
+		if pins != 0 || exports != 0 {
+			t.Fatalf("iteration %d: deletion win leaked pins=%d exports=%d", iteration, pins, exports)
+		}
+		if err := backend.DeleteSnapshot(ctx, "1"); err != nil {
+			t.Fatalf("iteration %d: delete snapshot: %v", iteration, err)
+		}
+		if err := manager.CompleteSnapshotDeletion(ctx, "1"); err != nil {
+			t.Fatalf("iteration %d: complete deletion: %v", iteration, err)
+		}
+	}
+}
+
+func TestZeroCopyProvisionStampsUniqueAttemptGenerations(t *testing.T) {
+	backend, manager := newZeroCopyTestFixture(t)
+	ctx := context.Background()
+	req1 := validZeroCopyRequest()
+	req2 := validZeroCopyRequest()
+	req2.VolumeID = "zc-vol-2"
+	req2.ExportPath = "/exports/zc-2"
+	if _, err := manager.ProvisionReadOnlySnapshotVolume(ctx, req1); err != nil {
+		t.Fatalf("provision volume 1: %v", err)
+	}
+	if _, err := manager.ProvisionReadOnlySnapshotVolume(ctx, req2); err != nil {
+		t.Fatalf("provision volume 2: %v", err)
+	}
+	state := backend.pinState("1")
+	if len(state.Pins) != 2 {
+		t.Fatalf("pins = %d, want 2", len(state.Pins))
+	}
+	pin1, ok1 := findZeroCopyPin(&state, "", req1.VolumeID)
+	pin2, ok2 := findZeroCopyPin(&state, "", req2.VolumeID)
+	if !ok1 || !ok2 {
+		t.Fatalf("missing pins: %+v", state.Pins)
+	}
+	if pin1.AttemptID == "" || pin2.AttemptID == "" || pin1.Generation == 0 || pin2.Generation == 0 {
+		t.Fatalf("pins missing attempt stamps: %+v %+v", pin1, pin2)
+	}
+	if pin1.AttemptID == pin2.AttemptID || pin1.Generation == pin2.Generation {
+		t.Fatalf("pins share attempt stamps: %+v %+v", pin1, pin2)
+	}
+}
+
+func TestZeroCopyProvisionRollbackPreservesOtherAttemptResources(t *testing.T) {
+	ctx := context.Background()
+	snapshotPath := "/vol/src/.snapshot/1-csi-abcdef0123456789"
+
+	t.Run("pre-existing same-volume pin and export survive failed provision", func(t *testing.T) {
+		backend, manager := newZeroCopyTestFixture(t)
+		oldPin := SnapshotPin{
+			ID:         "pin-old",
+			PinID:      "pin-old",
+			SnapshotID: "1",
+			VolumeID:   "zc-vol-1",
+			ExportPath: "/exports/zc-1",
+			AttemptID:  "zc-attempt-old",
+			Generation: 7,
+		}
+		backend.seedPin("1", oldPin)
+		backend.mu.Lock()
+		backend.exports["/exports/zc-1"] = qumulo.NFSExport{
+			ID:         "export-old",
+			ExportPath: "/exports/zc-1",
+			FSPath:     snapshotPath,
+			Restrictions: []qumulo.NFSRestriction{{
+				HostRestrictions: []string{"127.0.0.1/32"},
+				ReadOnly:         true,
+			}},
+		}
+		backend.mu.Unlock()
+		backend.setEnsureExportErr(errors.New("export reconcile failed"))
+
+		if _, err := manager.ProvisionReadOnlySnapshotVolume(ctx, validZeroCopyRequest()); err == nil {
+			t.Fatal("provision succeeded despite export failure")
+		}
+		pins, exports, _, _ := backend.counts()
+		if pins != 1 || exports != 1 {
+			t.Fatalf("pre-existing resources were removed: pins=%d exports=%d", pins, exports)
+		}
+		state := backend.pinState("1")
+		got, ok := findZeroCopyPin(&state, "pin-old", "")
+		if !ok || got.AttemptID != oldPin.AttemptID || got.Generation != oldPin.Generation {
+			t.Fatalf("pre-existing pin changed: %+v present=%v", got, ok)
+		}
+	})
+
+	t.Run("pre-existing other-volume pin survives failed provision", func(t *testing.T) {
+		backend, manager := newZeroCopyTestFixture(t)
+		backend.seedPin("1", SnapshotPin{
+			ID:         "pin-old",
+			PinID:      "pin-old",
+			SnapshotID: "1",
+			VolumeID:   "zc-vol-old",
+			ExportPath: "/exports/zc-old",
+			AttemptID:  "zc-attempt-old",
+			Generation: 3,
+		})
+		backend.setEnsureExportErr(errors.New("export create failed"))
+
+		req := validZeroCopyRequest()
+		req.VolumeID = "zc-vol-new"
+		req.ExportPath = "/exports/zc-new"
+		if _, err := manager.ProvisionReadOnlySnapshotVolume(ctx, req); err == nil {
+			t.Fatal("provision succeeded despite export failure")
+		}
+		state := backend.pinState("1")
+		if len(state.Pins) != 1 {
+			t.Fatalf("pins = %d, want only pre-existing pin: %+v", len(state.Pins), state.Pins)
+		}
+		if old, ok := findZeroCopyPin(&state, "pin-old", ""); !ok || old.VolumeID != "zc-vol-old" {
+			t.Fatalf("pre-existing pin missing: %+v", state.Pins)
+		}
+		if _, ok := findZeroCopyPin(&state, "", "zc-vol-new"); ok {
+			t.Fatal("rollback left the failed attempt's pin")
+		}
+	})
+
+	t.Run("pin is never dropped when export cleanup fails during rollback", func(t *testing.T) {
+		backend, manager := newZeroCopyTestFixture(t)
+		backend.setExportWritable(true)
+		backend.setDeleteExportErr(errors.New("export cleanup failed"))
+
+		_, err := manager.ProvisionReadOnlySnapshotVolume(ctx, validZeroCopyRequest())
+		if err == nil || !errors.Is(err, ErrReadOnlyExportRequired) {
+			t.Fatalf("provision error = %v, want ErrReadOnlyExportRequired", err)
+		}
+		pins, exports, _, _ := backend.counts()
+		if pins != 1 {
+			t.Fatalf("pin dropped despite export cleanup failure: pins=%d", pins)
+		}
+		if exports != 1 {
+			t.Fatalf("export unexpectedly removed: exports=%d", exports)
+		}
+		state := backend.pinState("1")
+		pin, ok := findZeroCopyPin(&state, "", "zc-vol-1")
+		if !ok || pin.AttemptID == "" || pin.Generation == 0 {
+			t.Fatalf("retained pin missing attempt metadata: %+v present=%v", pin, ok)
+		}
+		if err := manager.CanDeleteSnapshot(ctx, "1"); !errors.Is(err, ErrSnapshotPinned) {
+			t.Fatalf("snapshot not protected after failed rollback: %v", err)
+		}
+	})
+}
+
+func TestZeroCopyProvisionRequiresReadOnlyMountCapabilities(t *testing.T) {
+	ctx := context.Background()
+	blockCapability := &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY},
+	}
+	cases := []struct {
+		name string
+		caps []*csi.VolumeCapability
+	}{
+		{"nil capabilities", nil},
+		{"empty capabilities", []*csi.VolumeCapability{}},
+		{"nil capability entry", []*csi.VolumeCapability{nil}},
+		{"block access type", []*csi.VolumeCapability{blockCapability}},
+		{"writer mode", []*csi.VolumeCapability{zeroCopyMountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, manager := newZeroCopyTestFixture(t)
+			req := validZeroCopyRequest()
+			req.VolumeCapabilities = tc.caps
+			req.Capabilities = nil
+			_, err := manager.ProvisionReadOnlySnapshotVolume(ctx, req)
+			if err == nil || !errors.Is(err, ErrReadOnlyModeRequired) {
+				t.Fatalf("error = %v, want ErrReadOnlyModeRequired", err)
+			}
+			pins, exports, _, _ := backend.counts()
+			if pins != 0 || exports != 0 {
+				t.Fatalf("invalid capabilities leaked pin/export: pins=%d exports=%d", pins, exports)
+			}
+		})
+	}
+}
+
+func TestZeroCopyProvisionStrictExportVerification(t *testing.T) {
+	ctx := context.Background()
+	snapshotPath := "/vol/src/.snapshot/1-csi-abcdef0123456789"
+	cases := []struct {
+		name    string
+		mutate  func(*qumulo.NFSExport)
+		wantErr error
+	}{
+		{
+			name:    "empty export path",
+			mutate:  func(export *qumulo.NFSExport) { export.ExportPath = "" },
+			wantErr: errVolumeIdentityChanged,
+		},
+		{
+			name:    "different export path",
+			mutate:  func(export *qumulo.NFSExport) { export.ExportPath = "/exports/other" },
+			wantErr: errVolumeIdentityChanged,
+		},
+		{
+			name:    "empty filesystem path",
+			mutate:  func(export *qumulo.NFSExport) { export.FSPath = "" },
+			wantErr: errVolumeIdentityChanged,
+		},
+		{
+			name:    "different filesystem path",
+			mutate:  func(export *qumulo.NFSExport) { export.FSPath = "/vol/src/other" },
+			wantErr: errVolumeIdentityChanged,
+		},
+		{
+			name:    "non-canonical filesystem path",
+			mutate:  func(export *qumulo.NFSExport) { export.FSPath = snapshotPath + "/" },
+			wantErr: ErrUnsafeZeroCopyPath,
+		},
+		{
+			name:    "no restrictions",
+			mutate:  func(export *qumulo.NFSExport) { export.Restrictions = nil },
+			wantErr: ErrReadOnlyExportRequired,
+		},
+		{
+			name: "writable restriction",
+			mutate: func(export *qumulo.NFSExport) {
+				export.Restrictions = []qumulo.NFSRestriction{{
+					HostRestrictions: []string{"127.0.0.1/32"},
+					ReadOnly:         false,
+				}}
+			},
+			wantErr: ErrReadOnlyExportRequired,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, manager := newZeroCopyTestFixture(t)
+			backend.setExportMutate(tc.mutate)
+			_, err := manager.ProvisionReadOnlySnapshotVolume(ctx, validZeroCopyRequest())
+			if err == nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+			pins, exports, _, _ := backend.counts()
+			if pins != 0 || exports != 0 {
+				t.Fatalf("rejected export leaked pin/export: pins=%d exports=%d", pins, exports)
+			}
+		})
+	}
+}
+
+func TestZeroCopyProvisionValidatesSnapshotTargetBinding(t *testing.T) {
+	ctx := context.Background()
+	snapshotPath := "/vol/src/.snapshot/1-csi-abcdef0123456789"
+	cases := []struct {
+		name    string
+		setup   func(*fakeZeroCopyBackend)
+		wantErr error
+	}{
+		{
+			name: "wrong target directory ID",
+			setup: func(backend *fakeZeroCopyBackend) {
+				backend.addSource(snapshotPath, qumulo.FileAttributes{
+					ID:   "dir-other",
+					Path: snapshotPath,
+					Type: qumulo.FileTypeDirectory,
+				})
+			},
+			wantErr: errSnapshotIdentity,
+		},
+		{
+			name: "wrong target path",
+			setup: func(backend *fakeZeroCopyBackend) {
+				backend.addSource(snapshotPath, qumulo.FileAttributes{
+					ID:   "dir-1",
+					Path: "/vol/src/other",
+					Type: qumulo.FileTypeDirectory,
+				})
+			},
+			wantErr: errSnapshotIdentity,
+		},
+		{
+			name: "non-canonical target path",
+			setup: func(backend *fakeZeroCopyBackend) {
+				backend.addSource(snapshotPath, qumulo.FileAttributes{
+					ID:   "dir-1",
+					Path: snapshotPath + "/..",
+					Type: qumulo.FileTypeDirectory,
+				})
+			},
+			wantErr: ErrUnsafeZeroCopyPath,
+		},
+		{
+			name: "target is not a directory",
+			setup: func(backend *fakeZeroCopyBackend) {
+				backend.addSource(snapshotPath, qumulo.FileAttributes{
+					ID:   "dir-1",
+					Path: snapshotPath,
+					Type: qumulo.FileTypeFile,
+				})
+			},
+			wantErr: errSnapshotIdentity,
+		},
+		{
+			name: "missing target attributes",
+			setup: func(backend *fakeZeroCopyBackend) {
+				backend.mu.Lock()
+				delete(backend.attrs, snapshotPath)
+				backend.mu.Unlock()
+			},
+			wantErr: errVolumeNotFound,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, manager := newZeroCopyTestFixture(t)
+			tc.setup(backend)
+			_, err := manager.ProvisionReadOnlySnapshotVolume(ctx, validZeroCopyRequest())
+			if err == nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+			pins, exports, _, _ := backend.counts()
+			if pins != 0 || exports != 0 {
+				t.Fatalf("invalid snapshot target leaked pin/export: pins=%d exports=%d", pins, exports)
+			}
+		})
+	}
+}
+
+func TestZeroCopyInstantForkValidatesBeforeCapabilityProbe(t *testing.T) {
+	ctx := context.Background()
+	base, _ := newZeroCopyTestFixture(t)
+	clone := &fakeZeroCopyCloneBackend{fakeZeroCopyBackend: base}
+	manager := NewZeroCopySnapshotManager(clone)
+
+	validReq := InstantForkRequest{
+		SnapshotID:   "1",
+		SourceDirID:  "dir-1",
+		DestParentID: "dir-2",
+		DestName:     "forked",
+	}
+	cases := []struct {
+		name    string
+		req     InstantForkRequest
+		wantErr error
+	}{
+		{
+			name:    "missing snapshot ID",
+			req:     InstantForkRequest{SourceDirID: "dir-1", DestParentID: "dir-2", DestName: "forked"},
+			wantErr: errSnapshotIdentity,
+		},
+		{
+			name:    "missing source directory ID",
+			req:     InstantForkRequest{SnapshotID: "1", DestParentID: "dir-2", DestName: "forked"},
+			wantErr: errSnapshotIdentity,
+		},
+		{
+			name:    "missing destination parent ID",
+			req:     InstantForkRequest{SnapshotID: "1", SourceDirID: "dir-1", DestName: "forked"},
+			wantErr: errSnapshotIdentity,
+		},
+		{
+			name:    "missing destination name",
+			req:     InstantForkRequest{SnapshotID: "1", SourceDirID: "dir-1", DestParentID: "dir-2"},
+			wantErr: ErrUnsafeZeroCopyPath,
+		},
+		{
+			name: "path traversal destination",
+			req: InstantForkRequest{
+				SnapshotID:   "1",
+				SourceDirID:  "dir-1",
+				DestParentID: "dir-2",
+				DestName:     "../escape",
+			},
+			wantErr: ErrUnsafeZeroCopyPath,
+		},
+		{
+			name: "snapshot source directory mismatch",
+			req: InstantForkRequest{
+				SnapshotID:   "1",
+				SourceDirID:  "dir-other",
+				DestParentID: "dir-2",
+				DestName:     "forked",
+			},
+			wantErr: errSnapshotIdentity,
+		},
+		{
+			name: "snapshot missing",
+			req: InstantForkRequest{
+				SnapshotID:   "99",
+				SourceDirID:  "dir-1",
+				DestParentID: "dir-2",
+				DestName:     "forked",
+			},
+			wantErr: errSnapshotNotFound,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := manager.TryInstantFork(ctx, tc.req)
+			if result != nil || err == nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("result=%+v error=%v, want %v", result, err, tc.wantErr)
+			}
+			if errors.Is(err, ErrTreeCloneUnsupported) {
+				t.Fatalf("validation error was reported as unsupported: %v", err)
+			}
+			clone.mu.Lock()
+			calls := clone.treeCloneCalls
+			clone.mu.Unlock()
+			if calls != 0 {
+				t.Fatalf("invalid fork invoked TreeClone %d times", calls)
+			}
+		})
+	}
+
+	t.Run("in-delete snapshot validated before probe", func(t *testing.T) {
+		base.mu.Lock()
+		snapshot := base.snapshots["1"]
+		snapshot.InDelete = true
+		base.snapshots["1"] = snapshot
+		base.mu.Unlock()
+		defer func() {
+			base.mu.Lock()
+			snapshot := base.snapshots["1"]
+			snapshot.InDelete = false
+			base.snapshots["1"] = snapshot
+			base.mu.Unlock()
+		}()
+		_, err := manager.TryInstantFork(ctx, validReq)
+		if err == nil || !errors.Is(err, errSnapshotDeleting) {
+			t.Fatalf("in-delete snapshot error = %v, want errSnapshotDeleting", err)
+		}
+		clone.mu.Lock()
+		calls := clone.treeCloneCalls
+		clone.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("in-delete fork invoked TreeClone %d times", calls)
+		}
+	})
+
+	t.Run("non-clone backend still validates before capability probe", func(t *testing.T) {
+		otherBackend, otherManager := newZeroCopyTestFixture(t)
+		if _, err := otherManager.TryInstantFork(ctx, InstantForkRequest{}); err == nil || !errors.Is(err, errSnapshotIdentity) {
+			t.Fatalf("empty fork on non-clone backend = %v, want errSnapshotIdentity", err)
+		}
+		missingSnapshot := validReq
+		missingSnapshot.SnapshotID = "99"
+		if _, err := otherManager.TryInstantFork(ctx, missingSnapshot); err == nil || !errors.Is(err, errSnapshotNotFound) {
+			t.Fatalf("missing snapshot on non-clone backend = %v, want errSnapshotNotFound", err)
+		}
+		mismatch := validReq
+		mismatch.SourceDirID = "dir-other"
+		if _, err := otherManager.TryInstantFork(ctx, mismatch); err == nil || !errors.Is(err, errSnapshotIdentity) {
+			t.Fatalf("mismatched source on non-clone backend = %v, want errSnapshotIdentity", err)
+		}
+		if _, err := otherManager.TryInstantFork(ctx, validReq); !errors.Is(err, ErrTreeCloneUnsupported) {
+			t.Fatalf("valid fork on non-clone backend = %v, want ErrTreeCloneUnsupported", err)
+		}
+		pins, exports, deleteSnapshots, _ := otherBackend.counts()
+		if pins != 0 || exports != 0 || deleteSnapshots != 0 {
+			t.Fatalf("fork validation had side effects: pins=%d exports=%d deleteSnapshots=%d", pins, exports, deleteSnapshots)
+		}
+	})
 }
