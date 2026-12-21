@@ -506,6 +506,9 @@ func (b *qumuloBackend) EnsureSMB(ctx context.Context, opts volumeOptions) (stor
 // field prevents a deleted-and-recreated object from satisfying a stale
 // handle merely because it reused the same path or display name.
 func (b *qumuloBackend) ValidateVolume(ctx context.Context, h volumeHandle) error {
+	if h.MountPath != "" {
+		return b.validateSharedVolume(ctx, h)
+	}
 	return b.validateVolumeClaim(ctx, h, managedDescriptionForHandle(h))
 }
 
@@ -1059,6 +1062,8 @@ type immutableVolumeSpec struct {
 	RESTPort             string          `json:"restPort"`
 	FSPath               string          `json:"fsPath"`
 	ResourceName         string          `json:"resourceName"`
+	MountPath            string          `json:"mountPath,omitempty"`
+	SharedResourceName   string          `json:"sharedResourceName,omitempty"`
 	DirectoryMode        string          `json:"directoryMode"`
 	AllowedNetworks      []string        `json:"allowedNetworks"`
 	AllowAllHosts        bool            `json:"allowAllHosts"`
@@ -1087,7 +1092,8 @@ func volumeSpecFingerprint(opts volumeOptions) (string, error) {
 	spec := immutableVolumeSpec{
 		RequestName: opts.RequestName, Parameters: canonicalMapEntries(opts.Parameters),
 		Protocol: opts.Protocol, Endpoint: strings.ToLower(endpointHost(opts.Endpoint)), Server: strings.ToLower(strings.Trim(opts.Server, "[]")),
-		RESTPort: opts.RESTPort, FSPath: opts.FSPath, ResourceName: opts.ResourceName, DirectoryMode: opts.DirectoryMode,
+		RESTPort: opts.RESTPort, FSPath: opts.FSPath, ResourceName: opts.ResourceName,
+		MountPath: opts.MountPath, SharedResourceName: opts.SharedResourceName, DirectoryMode: opts.DirectoryMode,
 		AllowedNetworks: networks, AllowAllHosts: opts.AllowAllHosts, QuotaEnabled: opts.QuotaEnabled, DeleteData: opts.DeleteData,
 		InitialCapacity: opts.RequestedCapacity, InitialCapacityLimit: opts.CapacityLimit,
 		ContentSource: opts.ContentSource,

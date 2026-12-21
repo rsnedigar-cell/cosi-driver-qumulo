@@ -713,23 +713,26 @@ func snapshotNameSuffix(csiName string) string {
 const qumuloSnapshotPrefix = "csi-"
 
 type volumeHandle struct {
-	Protocol        protocol `json:"protocol"`
-	Endpoint        string   `json:"endpoint"`
-	RESTPort        string   `json:"restPort"`
-	Server          string   `json:"server"`
-	FSPath          string   `json:"fsPath"`
-	DirectoryID     string   `json:"directoryID"`
-	ResourceID      string   `json:"resourceID"`
-	ResourceName    string   `json:"resourceName"`
-	SpecFingerprint string   `json:"specFingerprint"`
-	Capacity        int64    `json:"capacityBytes,omitempty"`
-	QuotaEnabled    bool     `json:"quotaEnabled"`
-	DeleteData      bool     `json:"deleteData"`
-	NFSVersion      string   `json:"nfsVersion,omitempty"`
-	SMBEncrypted    bool     `json:"smbEncrypted,omitempty"`
-	ArrayID         string   `json:"arrayID,omitempty"`
-	TenantID        string   `json:"tenantID,omitempty"`
-	BoundDirectory  bool     `json:"-"`
+	Protocol     protocol `json:"protocol"`
+	Endpoint     string   `json:"endpoint"`
+	RESTPort     string   `json:"restPort"`
+	Server       string   `json:"server"`
+	FSPath       string   `json:"fsPath"`
+	DirectoryID  string   `json:"directoryID"`
+	ResourceID   string   `json:"resourceID"`
+	ResourceName string   `json:"resourceName"`
+	// MountPath isolates a shared-export volume to one direct child. It is
+	// signed into the handle so nodes never mount the common parent.
+	MountPath       string `json:"mountPath,omitempty"`
+	SpecFingerprint string `json:"specFingerprint"`
+	Capacity        int64  `json:"capacityBytes,omitempty"`
+	QuotaEnabled    bool   `json:"quotaEnabled"`
+	DeleteData      bool   `json:"deleteData"`
+	NFSVersion      string `json:"nfsVersion,omitempty"`
+	SMBEncrypted    bool   `json:"smbEncrypted,omitempty"`
+	ArrayID         string `json:"arrayID,omitempty"`
+	TenantID        string `json:"tenantID,omitempty"`
+	BoundDirectory  bool   `json:"-"`
 }
 
 func (h volumeHandle) encode(key []byte, keyIDs ...string) (string, error) {
@@ -1011,6 +1014,11 @@ func (h volumeHandle) validate() error {
 	}
 	if strings.ContainsAny(h.FSPath, "\x00\r\n") || !strings.HasPrefix(h.FSPath, "/") || h.FSPath == "/" || path.Clean(h.FSPath) != h.FSPath {
 		return fmt.Errorf("volume filesystem path is unsafe")
+	}
+	if h.MountPath != "" {
+		if err := validateSharedSubdirName(h.MountPath); err != nil || path.Base(h.FSPath) != h.MountPath || path.Dir(h.FSPath) == "/" {
+			return fmt.Errorf("shared volume mount path is not the direct per-PVC subdirectory")
+		}
 	}
 	if strings.ContainsAny(h.Endpoint+h.Server+h.ResourceName+h.RESTPort, "\x00\r\n") {
 		return fmt.Errorf("volume ID contains control characters")

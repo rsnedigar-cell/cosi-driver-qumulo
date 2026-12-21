@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -299,9 +300,17 @@ func mountSource(h volumeHandle) string {
 		server = "[" + server + "]"
 	}
 	if h.Protocol == protocolSMB {
-		return "//" + server + "/" + strings.Trim(h.ResourceName, "/")
+		resource := strings.Trim(h.ResourceName, "/")
+		if h.MountPath != "" {
+			resource += "/" + h.MountPath
+		}
+		return "//" + server + "/" + resource
 	}
-	return server + ":" + h.ResourceName
+	resource := h.ResourceName
+	if h.MountPath != "" {
+		resource = path.Join(resource, h.MountPath)
+	}
+	return server + ":" + resource
 }
 
 func readerOnlyAccessMode(capability *csi.VolumeCapability) bool {

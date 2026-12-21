@@ -25,12 +25,11 @@ import (
 // a configured base path and gives every PV its own subdirectory
 // (basePath/<subdirName>) with its own Qumulo directory quota.
 //
-// Isolation boundary, stated plainly: subdirectories isolate capacity (via
-// per-directory quotas) and lifecycle (delete touches only the PV's own
-// subdirectory), but every workload that can mount the shared export can
-// also see sibling subdirectories. Network restrictions on the shared
-// export/share are therefore the trust boundary; do not use this mode to
-// isolate mutually untrusted tenants from each other.
+// Isolation boundary: every PV gets its own quota, lifecycle record and mount
+// source rooted at its own subdirectory. MountSpec and signed volume handles
+// include that child path for both NFS and SMB; publishing the common parent
+// as a workload root is never required or accepted. Network restrictions on
+// the shared parent remain a second, independent layer of access control.
 //
 // Every destructive or quota-changing operation first proves ownership: the
 // subdirectory must be a direct child of the base path, its immutable
@@ -260,13 +259,16 @@ type SharedSubdirVolume struct {
 }
 
 // SharedMountSpec is what node staging needs for one subdirectory volume:
-// mount Source (the shared export or share) at the staging path, then
-// bind-mount RelativePath inside that mount (or chroot/narrow to it) to
-// expose exactly this PV's subdirectory. RelativePath is a POSIX relative
-// path with no leading slash and is the validated SubdirName.
+// Source already names exactly this PV's child and is mounted directly.
+// RelativePath is a POSIX relative path with no leading slash and is the
+// validated SubdirName, useful for independent remote-identity checks.
 type SharedMountSpec struct {
-	Protocol       protocol
+	Protocol protocol
+	// Source is the isolated per-PVC mount source. ParentSource is retained
+	// only for diagnostics and legacy staging code; it must never be published
+	// as a workload root.
 	Source         string
+	ParentSource   string
 	ExportPath     string
 	ShareName      string
 	RelativePath   string
@@ -2022,12 +2024,11 @@ func (m *SharedSubdirManager) removeSharedDeletionRecord(ctx context.Context, ba
 	_ = m.backend.TreeDelete(removeCtx, attrs.ID)
 }
 
-// MountSpec returns the mount source and in-export relative path for vol.
-// For NFS the source is "<server>:<exportPath>" when the volume carries a
-// server, otherwise the bare export path; for SMB it is
-// "//<server>/<shareName>" or the bare share name. RelativePath is the
-// subdirectory name: node staging mounts the shared export once and then
-// bind-mounts <staging>/<RelativePath> as the PV's root.
+// MountSpec returns an isolated per-PVC mount source for vol. NFS uses
+// <server>:<exportPath>/<subdirName>; SMB uses //<server>/<share>/<subdirName>.
+// ParentSource records the common parent only for diagnostics. RelativePath is
+// retained for callers that also verify the remote directory identity, but no
+// caller needs to mount the parent and bind it into place.
 func MountSpec(vol SharedSubdirVolume) (SharedMountSpec, error) {
 	basePath, subdirName, fullPath, err := validateSharedVolumePath(vol)
 	if err != nil {
@@ -2056,19 +2057,24 @@ func MountSpec(vol SharedSubdirVolume) (SharedMountSpec, error) {
 		if _, err := validatedVolumePath("shared NFS export path", vol.ExportPath, true); err != nil {
 			return SharedMountSpec{}, fmt.Errorf("%w: %v", errSharedSubdirInvalid, err)
 		}
+		isolatedPath := path.Join(vol.ExportPath, subdirName)
 		if server != "" {
-			spec.Source = server + ":" + vol.ExportPath
+			spec.ParentSource = server + ":" + vol.ExportPath
+			spec.Source = server + ":" + isolatedPath
 		} else {
-			spec.Source = vol.ExportPath
+			spec.ParentSource = vol.ExportPath
+			spec.Source = isolatedPath
 		}
 	case protocolSMB:
 		if err := validateSharedShareName(vol.ShareName); err != nil {
 			return SharedMountSpec{}, err
 		}
 		if server != "" {
-			spec.Source = "//" + server + "/" + vol.ShareName
+			spec.ParentSource = "//" + server + "/" + vol.ShareName
+			spec.Source = spec.ParentSource + "/" + subdirName
 		} else {
-			spec.Source = vol.ShareName
+			spec.ParentSource = vol.ShareName
+			spec.Source = vol.ShareName + "/" + subdirName
 		}
 	default:
 		return SharedMountSpec{}, fmt.Errorf("%w: protocol %q must be %q or %q", errSharedSubdirInvalid, vol.Protocol, protocolNFS, protocolSMB)

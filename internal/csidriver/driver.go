@@ -273,6 +273,12 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if _, err := backend.EnsureVersion(ctx, d.cfg.VersionFloor); err != nil {
 		return nil, toGRPCError(err)
 	}
+	if opts.MountPath != "" {
+		if sourceSnap != nil {
+			return nil, status.Error(codes.FailedPrecondition, "shared-subdirectory snapshot restore is not supported; provision a per-volume restore instead of ever mounting the shared parent")
+		}
+		return d.createSharedVolume(ctx, backend, opts, capacity)
+	}
 	if err := backend.CheckVolume(ctx, &opts); err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -499,6 +505,19 @@ func (d *Driver) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
+	if h.MountPath != "" {
+		if err := d.refuseIfSnapshotsExist(ctx, backend, h.DirectoryID); err != nil {
+			return nil, err
+		}
+		shared, ok := backend.(sharedVolumeStorageBackend)
+		if !ok {
+			return nil, status.Error(codes.FailedPrecondition, "storage backend cannot safely delete a shared-subdirectory volume")
+		}
+		if err := shared.DeleteSharedVolume(ctx, h, h.DeleteData); err != nil {
+			return nil, toGRPCError(err)
+		}
+		return &csi.DeleteVolumeResponse{}, nil
+	}
 	if !h.DeleteData {
 		if err := backend.DeleteVolumeResource(ctx, h, false); err != nil {
 			return nil, toGRPCError(err)
@@ -684,6 +703,9 @@ func volumeContextForHandle(h volumeHandle) map[string]string {
 	} else {
 		context["shareName"] = h.ResourceName
 		context["encryptionRequired"] = fmt.Sprintf("%t", h.SMBEncrypted)
+	}
+	if h.MountPath != "" {
+		context["mountPath"] = h.MountPath
 	}
 	return context
 }

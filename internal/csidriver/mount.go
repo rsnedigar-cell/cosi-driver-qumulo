@@ -202,10 +202,15 @@ func validateMountedVolumeIdentity(h volumeHandle, record mountRecord) error {
 	if !strings.EqualFold(strings.TrimSpace(record.FSType), expectedMountFSType(h)) {
 		return fmt.Errorf("existing mount has an incompatible filesystem type")
 	}
-	// This driver always mounts the root of the signed NFS export or SMB
-	// share directly. A different mountinfo root identifies a bind mount or
-	// X-mount.subdir view whose source and filesystem type may still match.
-	if record.Root != "/" {
+	// Per-volume exports mount at root. A shared-subdirectory NFS mount must
+	// expose exactly the signed PVC child, never the common parent or a bind /
+	// X-mount alias. CIFS reports the share root even for a UNC subdirectory;
+	// its exact per-PVC UNC is checked by sameMountSource above.
+	expectedRoot := "/"
+	if h.Protocol == protocolNFS && h.MountPath != "" {
+		expectedRoot += h.MountPath
+	}
+	if record.Root != expectedRoot {
 		return fmt.Errorf("existing mount exposes an incompatible filesystem subtree")
 	}
 	return nil

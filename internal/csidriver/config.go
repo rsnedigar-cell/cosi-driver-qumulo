@@ -664,17 +664,21 @@ const (
 )
 
 type volumeOptions struct {
-	OriginalDirectoryID  string
-	RequestName          string
-	Parameters           map[string]string
-	Protocol             protocol
-	Endpoint             string
-	Server               string
-	RESTPort             string
-	ArrayID              string
-	TenantID             string
-	FSPath               string
-	ResourceName         string
+	OriginalDirectoryID string
+	RequestName         string
+	Parameters          map[string]string
+	Protocol            protocol
+	Endpoint            string
+	Server              string
+	RESTPort            string
+	ArrayID             string
+	TenantID            string
+	FSPath              string
+	ResourceName        string
+	// MountPath is the single per-PVC subdirectory below ResourceName when
+	// provisioningMode=shared-subdir. Empty preserves per-volume exports.
+	MountPath            string
+	SharedResourceName   string
 	DirectoryMode        string
 	AllowedNetworks      []string
 	AllowAllHosts        bool
@@ -706,7 +710,7 @@ type volumeOptions struct {
 var modePattern = regexp.MustCompile(`^0[0-7]{3}$`)
 
 var volumeParameterKeys = map[string]struct{}{
-	"protocol": {}, "endpoint": {}, "basePath": {},
+	"protocol": {}, "endpoint": {}, "basePath": {}, "provisioningMode": {},
 	"allowedNetworks": {}, "allowAllHosts": {}, "directoryMode": {},
 	"quotaEnabled": {}, "deleteData": {}, "tenantID": {},
 	"nfsVersion": {}, "nfsExportPrefix": {}, "nfsRequirePrivilegedPort": {},
@@ -768,6 +772,13 @@ func parseVolumeOptions(cfg Config, name string, params map[string]string) (volu
 	}
 
 	resourceName := volumeResourceName(name)
+	provisioningMode := strings.ToLower(strings.TrimSpace(params["provisioningMode"]))
+	if provisioningMode == "" {
+		provisioningMode = "per-volume"
+	}
+	if provisioningMode != "per-volume" && provisioningMode != "shared-subdir" {
+		return volumeOptions{}, fmt.Errorf("provisioningMode must be per-volume or shared-subdir")
+	}
 	baseInput := cfg.BasePath
 	if raw, ok := params["basePath"]; ok && raw != "" {
 		baseInput = raw
@@ -894,6 +905,12 @@ func parseVolumeOptions(cfg Config, name string, params map[string]string) (volu
 		}
 	}
 
+	mountPath, sharedResourceName := "", ""
+	if provisioningMode == "shared-subdir" {
+		mountPath = resourceName
+		sharedResourceName = "shared-" + volumeResourceName(base+"/"+string(proto))
+	}
+
 	server := strings.TrimSpace(cfg.DataServer)
 	if server == "" {
 		server = endpointHost(cfg.Endpoint)
@@ -916,12 +933,14 @@ func parseVolumeOptions(cfg Config, name string, params map[string]string) (volu
 		TenantID:             tenantID,
 		FSPath:               path.Join(base, string(proto), resourceName),
 		ResourceName:         resourceName,
+		MountPath:            mountPath,
+		SharedResourceName:   sharedResourceName,
 		DirectoryMode:        mode,
 		AllowedNetworks:      allowed,
 		AllowAllHosts:        allowAll,
 		QuotaEnabled:         quota,
 		DeleteData:           deleteData,
-		NFSExportPath:        path.Join(nfsPrefix, resourceName),
+		NFSExportPath:        path.Join(nfsPrefix, firstNonEmpty(sharedResourceName, resourceName)),
 		NFSRequirePrivileged: requirePrivileged,
 		NFSVersion:           nfsVersion,
 		NFSRootSquash:        rootSquash,
