@@ -76,7 +76,10 @@
       "required": [
         "enabled",
         "port",
-        "service"
+        "service",
+        "serviceMonitor",
+        "prometheusRule",
+        "grafanaDashboard"
       ],
       "properties": {
         "enabled": {
@@ -104,6 +107,80 @@
                 "NodePort",
                 "LoadBalancer"
               ]
+            },
+            "annotations": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "interval",
+            "scrapeTimeout",
+            "additionalLabels"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "interval": {
+              "type": "string",
+              "minLength": 1
+            },
+            "scrapeTimeout": {
+              "type": "string",
+              "minLength": 1
+            },
+            "additionalLabels": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        "prometheusRule": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "additionalLabels",
+            "quotaWarningRatio",
+            "quotaCriticalRatio"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "additionalLabels": {
+              "type": "object"
+            },
+            "quotaWarningRatio": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "quotaCriticalRatio": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "grafanaDashboard": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "labels",
+            "annotations"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "labels": {
+              "type": "object"
             },
             "annotations": {
               "type": "object"

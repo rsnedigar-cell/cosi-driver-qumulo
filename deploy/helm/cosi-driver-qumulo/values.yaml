@@ -60,6 +60,21 @@ metrics:
     enabled: true
     type: ClusterIP
     annotations: {}
+  serviceMonitor:
+    enabled: false
+    interval: "30s"
+    scrapeTimeout: "10s"
+    additionalLabels: {}
+  prometheusRule:
+    enabled: false
+    additionalLabels: {}
+    quotaWarningRatio: 0.85
+    quotaCriticalRatio: 0.95
+  grafanaDashboard:
+    enabled: true
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}
 
 qumulo:
   endpoint: ""

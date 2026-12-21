@@ -1,0 +1,290 @@
+{{- if and .Values.cosi.enabled .Values.metrics.enabled .Values.metrics.grafanaDashboard.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cosi-driver-qumulo.fullname" . }}-dashboard
+  labels:
+    {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
+    {{- with .Values.metrics.grafanaDashboard.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.grafanaDashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  qumulo-driver-dashboard.json: |
+    {
+      "annotations": {
+        "list": []
+      },
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 1,
+      "id": null,
+      "links": [],
+      "panels": [
+        {
+          "datasource": "${DS_PROMETHEUS}",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 0
+          },
+          "id": 1,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "expr": "sum by (method) (rate(qumulo_cosi_rpc_total[5m]))",
+              "legendFormat": "COSI {{`{{method}}`}}",
+              "refId": "A"
+            },
+            {
+              "expr": "sum by (method) (rate(qumulo_csi_operations_total[5m]))",
+              "legendFormat": "CSI {{`{{method}}`}}",
+              "refId": "B"
+            }
+          ],
+          "title": "RPC Rate",
+          "type": "timeseries"
+        },
+        {
+          "datasource": "${DS_PROMETHEUS}",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 0
+          },
+          "id": 2,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "expr": "sum by (method) (rate(qumulo_cosi_rpc_total{code!=\"OK\"}[5m])) / clamp_min(sum by (method) (rate(qumulo_cosi_rpc_total[5m])), 1e-9)",
+              "legendFormat": "COSI {{`{{method}}`}}",
+              "refId": "A"
+            },
+            {
+              "expr": "sum by (method) (rate(qumulo_csi_operations_total{code!=\"OK\"}[5m])) / clamp_min(sum by (method) (rate(qumulo_csi_operations_total[5m])), 1e-9)",
+              "legendFormat": "CSI {{`{{method}}`}}",
+              "refId": "B"
+            }
+          ],
+          "title": "RPC Error Rate",
+          "type": "timeseries"
+        },
+        {
+          "datasource": "${DS_PROMETHEUS}",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 8
+          },
+          "id": 3,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "expr": "sum(increase(qumulo_csi_nfs_lazy_unmount_total[10m])) or sum(increase(qumulo_csi_nfs_lazy_unmounts_total[10m])) or sum(increase(qumulo_csi_hung_unmounts_total[10m]))",
+              "legendFormat": "hung lazy unmounts",
+              "refId": "A"
+            }
+          ],
+          "title": "Hung NFS Lazy Unmounts",
+          "type": "timeseries"
+        },
+        {
+          "datasource": "${DS_PROMETHEUS}",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 8
+          },
+          "id": 4,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "expr": "max by (namespace) (qumulo_namespace_quota_utilization_ratio or qumulo_csi_namespace_quota_utilization_ratio or qumulo_cosi_quota_utilization_ratio)",
+              "legendFormat": "{{`{{namespace}}`}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Namespace Quota Utilization",
+          "type": "timeseries"
+        },
+        {
+          "datasource": "${DS_PROMETHEUS}",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 8
+          },
+          "id": 5,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "expr": "max by (endpoint) (qumulo_circuit_breaker_open or qumulo_cosi_circuit_breaker_open or qumulo_csi_circuit_breaker_open or qumulo_circuit_breaker_state{state=\"open\"})",
+              "legendFormat": "{{`{{endpoint}}`}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Circuit Breaker Open",
+          "type": "timeseries"
+        },
+        {
+          "datasource": "${DS_PROMETHEUS}",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 16
+          },
+          "id": 6,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "expr": "min by (grant) (qumulo_cosi_grant_rotation_expires_timestamp_seconds or qumulo_grant_rotation_expires_timestamp_seconds) - time()",
+              "legendFormat": "{{`{{grant}}`}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Grant Rotation Time Remaining",
+          "type": "timeseries"
+        },
+        {
+          "datasource": "${DS_PROMETHEUS}",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 16
+          },
+          "id": 7,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "expr": "sum(increase(qumulo_policy_audit_failures_total[5m])) or sum(increase(qumulo_cosi_audit_failures_total[5m])) or sum(increase(qumulo_csi_audit_failures_total[5m]))",
+              "legendFormat": "audit failures",
+              "refId": "A"
+            }
+          ],
+          "title": "Policy Audit Failures",
+          "type": "timeseries"
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "tags": [
+        "qumulo",
+        "cosi",
+        "csi"
+      ],
+      "templating": {
+        "list": [
+          {
+            "current": {},
+            "hide": 0,
+            "includeAll": false,
+            "label": "Datasource",
+            "multi": false,
+            "name": "datasource",
+            "options": [],
+            "query": "prometheus",
+            "refresh": 1,
+            "regex": "",
+            "skipUrlSync": false,
+            "type": "datasource"
+          }
+        ]
+      },
+      "time": {
+        "from": "now-6h",
+        "to": "now"
+      },
+      "timepicker": {},
+      "timezone": "browser",
+      "title": "Qumulo COSI/CSI Driver",
+      "uid": "qumulo-cosi-driver-qumulo",
+      "version": 1
+    }
+{{- end }}

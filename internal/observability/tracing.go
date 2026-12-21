@@ -1,0 +1,1905 @@
+// Package observability provides zero-dependency OpenTelemetry-style tracing
+// primitives for the Qumulo COSI/CSI drivers.
+//
+// The implementation intentionally uses only the Go standard library and
+// google.golang.org/grpc (already a module dependency). It provides W3C
+// TraceContext parsing/formatting, an in-process tracer/span model with strict
+// attribute redaction, pluggable exporters (in-memory and OTLP/HTTP JSON), and
+// a gRPC unary server tracing interceptor.
+package observability
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+const redactedValue = "[REDACTED]"
+
+// ErrExporterShutdown is returned when spans are exported after an exporter
+// has been shut down.
+var ErrExporterShutdown = errors.New("observability: exporter is shut down")
+
+// TraceContext is a W3C TraceContext traceparent value split into its
+// components. TraceID is 32 lowercase hex characters, SpanID is 16 lowercase
+// hex characters and Flags is 2 lowercase hex characters.
+type TraceContext struct {
+	TraceID      string `json:"trace_id"`
+	SpanID       string `json:"span_id"`
+	ParentID     string `json:"parent_id,omitempty"`
+	ParentSpanID string `json:"parent_span_id,omitempty"`
+	Flags        string `json:"flags"`
+	TraceFlags   string `json:"trace_flags,omitempty"`
+}
+
+// ParseTraceparent parses a W3C traceparent header:
+//
+//	version-trace_id-parent_id-trace_flags
+//
+// Only version 00 is accepted. All fields must be lowercase hexadecimal and
+// trace/span IDs must not be all zero.
+func ParseTraceparent(header string) (TraceContext, error) {
+	if header == "" {
+		return TraceContext{}, fmt.Errorf("traceparent: empty header")
+	}
+	if header != strings.TrimSpace(header) {
+		return TraceContext{}, fmt.Errorf("traceparent: whitespace is not allowed")
+	}
+	parts := strings.Split(header, "-")
+	if len(parts) != 4 {
+		return TraceContext{}, fmt.Errorf("traceparent: expected 4 dash-separated fields, got %d", len(parts))
+	}
+	version, traceID, parentID, flags := parts[0], parts[1], parts[2], parts[3]
+	if version != "00" {
+		return TraceContext{}, fmt.Errorf("traceparent: unsupported version %q", version)
+	}
+	if len(traceID) != 32 || !isLowerHex(traceID) {
+		return TraceContext{}, fmt.Errorf("traceparent: invalid trace-id %q", traceID)
+	}
+	if len(parentID) != 16 || !isLowerHex(parentID) {
+		return TraceContext{}, fmt.Errorf("traceparent: invalid parent-id %q", parentID)
+	}
+	if len(flags) != 2 || !isLowerHex(flags) {
+		return TraceContext{}, fmt.Errorf("traceparent: invalid flags %q", flags)
+	}
+	if isAllZero(traceID) {
+		return TraceContext{}, fmt.Errorf("traceparent: trace-id must not be all zero")
+	}
+	if isAllZero(parentID) {
+		return TraceContext{}, fmt.Errorf("traceparent: parent-id must not be all zero")
+	}
+	return TraceContext{
+		TraceID:      traceID,
+		SpanID:       parentID,
+		ParentID:     parentID,
+		ParentSpanID: parentID,
+		Flags:        flags,
+		TraceFlags:   flags,
+	}, nil
+}
+
+// FormatTraceparent formats a TraceContext as a canonical version-00 W3C
+// traceparent header. Invalid contexts return the empty string.
+func FormatTraceparent(tc TraceContext) string {
+	flags := tc.Flags
+	if flags == "" {
+		flags = tc.TraceFlags
+	}
+	if flags == "" {
+		flags = "00"
+	}
+	id := tc.SpanID
+	if id == "" {
+		id = tc.ParentID
+	}
+	if id == "" {
+		id = tc.ParentSpanID
+	}
+	if len(tc.TraceID) != 32 || !isLowerHex(tc.TraceID) || isAllZero(tc.TraceID) {
+		return ""
+	}
+	if len(id) != 16 || !isLowerHex(id) || isAllZero(id) {
+		return ""
+	}
+	if len(flags) != 2 || !isLowerHex(flags) {
+		return ""
+	}
+	return "00-" + tc.TraceID + "-" + id + "-" + flags
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllZero(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+type spanContextKey struct{}
+type traceContextKey struct{}
+
+// ContextWithSpan attaches span to ctx so child spans and handlers can find
+// it. A nil ctx is treated as context.Background().
+func ContextWithSpan(ctx context.Context, span *Span) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if span == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, spanContextKey{}, span)
+}
+
+// SpanFromContext returns the span attached to ctx, or nil.
+func SpanFromContext(ctx context.Context) *Span {
+	if ctx == nil {
+		return nil
+	}
+	span, _ := ctx.Value(spanContextKey{}).(*Span)
+	return span
+}
+
+// ContextWithTraceContext attaches a remote parent trace context to ctx.
+func ContextWithTraceContext(ctx context.Context, tc TraceContext) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, traceContextKey{}, tc)
+}
+
+// TraceContextFromContext returns the remote trace context attached to ctx.
+func TraceContextFromContext(ctx context.Context) (TraceContext, bool) {
+	if ctx == nil {
+		return TraceContext{}, false
+	}
+	tc, ok := ctx.Value(traceContextKey{}).(TraceContext)
+	return tc, ok
+}
+
+// ContextWithTraceparent parses a traceparent header and attaches it to ctx.
+func ContextWithTraceparent(ctx context.Context, traceparent string) (context.Context, error) {
+	tc, err := ParseTraceparent(traceparent)
+	if err != nil {
+		return ctx, err
+	}
+	return ContextWithTraceContext(ctx, tc), nil
+}
+
+// StatusCode is a span status value.
+type StatusCode string
+
+const (
+	StatusUnset StatusCode = "unset"
+	StatusOK    StatusCode = "ok"
+	StatusError StatusCode = "error"
+
+	// Long-form aliases for callers that prefer the conventional prefix.
+	StatusCodeUnset = StatusUnset
+	StatusCodeOK    = StatusOK
+	StatusCodeError = StatusError
+)
+
+// SpanKind describes the role of a span.
+type SpanKind string
+
+const (
+	SpanKindInternal SpanKind = "internal"
+	SpanKindServer   SpanKind = "server"
+	SpanKindClient   SpanKind = "client"
+	SpanKindProducer SpanKind = "producer"
+	SpanKindConsumer SpanKind = "consumer"
+)
+
+// SpanEvent is a timestamped annotation on a span.
+type SpanEvent struct {
+	Name       string         `json:"name"`
+	Time       time.Time      `json:"time"`
+	Attributes map[string]any `json:"attributes,omitempty"`
+}
+
+// SpanError is an error recorded on a span.
+type SpanError struct {
+	Type       string         `json:"type,omitempty"`
+	Message    string         `json:"message"`
+	Time       time.Time      `json:"time"`
+	Attributes map[string]any `json:"attributes,omitempty"`
+}
+
+// SpanData is the immutable snapshot delivered to span exporters.
+type SpanData struct {
+	TraceID           string         `json:"trace_id"`
+	SpanID            string         `json:"span_id"`
+	ParentSpanID      string         `json:"parent_span_id,omitempty"`
+	Name              string         `json:"name"`
+	Kind              SpanKind       `json:"kind,omitempty"`
+	StartTime         time.Time      `json:"start_time"`
+	EndTime           time.Time      `json:"end_time"`
+	Attributes        map[string]any `json:"attributes,omitempty"`
+	Events            []SpanEvent    `json:"events,omitempty"`
+	Errors            []SpanError    `json:"errors,omitempty"`
+	Status            StatusCode     `json:"status,omitempty"`
+	StatusDescription string         `json:"status_description,omitempty"`
+}
+
+func (d SpanData) clone() SpanData {
+	out := d
+	if d.Attributes != nil {
+		out.Attributes = make(map[string]any, len(d.Attributes))
+		for k, v := range d.Attributes {
+			out.Attributes[k] = cloneAttributeValue(v)
+		}
+	}
+	if d.Events != nil {
+		out.Events = make([]SpanEvent, len(d.Events))
+		for i, ev := range d.Events {
+			out.Events[i] = ev
+			if ev.Attributes != nil {
+				out.Events[i].Attributes = RedactAttributes(ev.Attributes)
+			}
+		}
+	}
+	if d.Errors != nil {
+		out.Errors = make([]SpanError, len(d.Errors))
+		for i, e := range d.Errors {
+			out.Errors[i] = e
+			if e.Attributes != nil {
+				out.Errors[i].Attributes = RedactAttributes(e.Attributes)
+			}
+		}
+	}
+	if out.Status == "" {
+		out.Status = StatusUnset
+	}
+	return out
+}
+
+func cloneAttributeValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return RedactAttributes(x)
+	case []any:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = cloneAttributeValue(x[i])
+		}
+		return out
+	case []string:
+		return append([]string(nil), x...)
+	default:
+		return v
+	}
+}
+
+// sensitiveAttributeTokens are matched case-insensitively after removing
+// punctuation from attribute keys, so accessKey, access-key and access_key
+// are all redacted.
+var sensitiveAttributeTokens = []string{
+	"secret",
+	"token",
+	"password",
+	"authorization",
+	"accesskey",
+	"secretkey",
+	"grantkey",
+	"cookie",
+	"credential",
+}
+
+// IsSensitiveAttributeKey reports whether key names secret or credential
+// material and must be redacted automatically.
+func IsSensitiveAttributeKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if lower == "" {
+		return false
+	}
+	compact := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(lower)
+	for _, token := range sensitiveAttributeTokens {
+		if strings.Contains(lower, token) || strings.Contains(compact, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactAttribute returns "[REDACTED]" for sensitive keys and value otherwise.
+func RedactAttribute(key string, value any) any {
+	if IsSensitiveAttributeKey(key) {
+		return redactedValue
+	}
+	return cloneAttributeValue(value)
+}
+
+// RedactAttributes copies attrs applying RedactAttribute to every entry.
+func RedactAttributes(attrs map[string]any) map[string]any {
+	if attrs == nil {
+		return nil
+	}
+	out := make(map[string]any, len(attrs))
+	for k, v := range attrs {
+		out[k] = RedactAttribute(k, v)
+	}
+	return out
+}
+
+// Span records one traced operation.
+type Span struct {
+	tracer       *Tracer
+	tc           TraceContext
+	parentSpanID string
+	name         string
+	kind         SpanKind
+
+	mu                sync.Mutex
+	start             time.Time
+	end               time.Time
+	ended             bool
+	attributes        map[string]any
+	events            []SpanEvent
+	errors            []SpanError
+	status            StatusCode
+	statusDescription string
+}
+
+// SpanContext returns the immutable trace context identifying this span.
+func (s *Span) SpanContext() TraceContext {
+	if s == nil {
+		return TraceContext{}
+	}
+	return s.tc
+}
+
+// TraceID returns this span's trace ID.
+func (s *Span) TraceID() string {
+	if s == nil {
+		return ""
+	}
+	return s.tc.TraceID
+}
+
+// SpanID returns this span's span ID.
+func (s *Span) SpanID() string {
+	if s == nil {
+		return ""
+	}
+	return s.tc.SpanID
+}
+
+// ParentSpanID returns the parent span ID, or empty for a root span.
+func (s *Span) ParentSpanID() string {
+	if s == nil {
+		return ""
+	}
+	return s.parentSpanID
+}
+
+// Name returns the span name.
+func (s *Span) Name() string {
+	if s == nil {
+		return ""
+	}
+	return s.name
+}
+
+// Kind returns the span kind.
+func (s *Span) Kind() SpanKind {
+	if s == nil {
+		return ""
+	}
+	return s.kind
+}
+
+// StartTime returns when the span started.
+func (s *Span) StartTime() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.start
+}
+
+// EndTime returns when the span ended, or the zero time while still recording.
+func (s *Span) EndTime() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.end
+}
+
+// Ended reports whether End has been called.
+func (s *Span) Ended() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ended
+}
+
+// SpanContextData returns a snapshot of the span's current state without
+// ending it.
+func (s *Span) Snapshot() SpanData {
+	if s == nil {
+		return SpanData{Status: StatusUnset}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotLocked(time.Time{})
+}
+
+func (s *Span) snapshotLocked(end time.Time) SpanData {
+	endTime := s.end
+	if endTime.IsZero() {
+		endTime = end
+	}
+	out := SpanData{
+		TraceID:           s.tc.TraceID,
+		SpanID:            s.tc.SpanID,
+		ParentSpanID:      s.parentSpanID,
+		Name:              s.name,
+		Kind:              s.kind,
+		StartTime:         s.start,
+		EndTime:           endTime,
+		Attributes:        make(map[string]any, len(s.attributes)),
+		Events:            make([]SpanEvent, len(s.events)),
+		Errors:            make([]SpanError, len(s.errors)),
+		Status:            s.status,
+		StatusDescription: s.statusDescription,
+	}
+	if out.Status == "" {
+		out.Status = StatusUnset
+	}
+	for k, v := range s.attributes {
+		out.Attributes[k] = cloneAttributeValue(v)
+	}
+	for i := range s.events {
+		out.Events[i] = cloneSpanEvent(s.events[i])
+	}
+	for i := range s.errors {
+		out.Errors[i] = cloneSpanError(s.errors[i])
+	}
+	return out
+}
+
+func cloneSpanEvent(ev SpanEvent) SpanEvent {
+	out := ev
+	if ev.Attributes != nil {
+		out.Attributes = RedactAttributes(ev.Attributes)
+	}
+	return out
+}
+
+func cloneSpanError(e SpanError) SpanError {
+	out := e
+	if e.Attributes != nil {
+		out.Attributes = RedactAttributes(e.Attributes)
+	}
+	return out
+}
+
+// SetAttribute sets one span attribute, redacting sensitive keys.
+func (s *Span) SetAttribute(key string, value any) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return
+	}
+	if s.attributes == nil {
+		s.attributes = make(map[string]any)
+	}
+	s.attributes[key] = RedactAttribute(key, value)
+}
+
+// SetAttributes sets multiple span attributes, redacting sensitive keys.
+func (s *Span) SetAttributes(attrs map[string]any) {
+	if s == nil {
+		return
+	}
+	for k, v := range attrs {
+		s.SetAttribute(k, v)
+	}
+}
+
+// Attributes returns a defensive copy of the span attributes.
+func (s *Span) Attributes() map[string]any {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]any, len(s.attributes))
+	for k, v := range s.attributes {
+		out[k] = cloneAttributeValue(v)
+	}
+	return out
+}
+
+// RecordError records an error as a timestamped error event on the span.
+func (s *Span) RecordError(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return
+	}
+	now := time.Now()
+	if s.tracer != nil && s.tracer.now != nil {
+		now = s.tracer.now()
+	}
+	attrs := map[string]any{
+		"exception.type":    fmt.Sprintf("%T", err),
+		"exception.message": err.Error(),
+	}
+	if IsSensitiveAttributeKey("exception.message") {
+		attrs["exception.message"] = redactedValue
+	}
+	s.errors = append(s.errors, SpanError{
+		Type:       fmt.Sprintf("%T", err),
+		Message:    err.Error(),
+		Time:       now,
+		Attributes: attrs,
+	})
+	s.events = append(s.events, SpanEvent{
+		Name:       "exception",
+		Time:       now,
+		Attributes: attrs,
+	})
+}
+
+// SetStatus sets the span status. code may be a StatusCode or string value
+// such as "ok", "error", "unset", "STATUS_CODE_OK" or "STATUS_CODE_ERROR".
+func (s *Span) SetStatus(code any, description ...string) {
+	if s == nil {
+		return
+	}
+	normalized := normalizeStatusCode(code)
+	desc := ""
+	if len(description) > 0 {
+		desc = description[0]
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return
+	}
+	s.status = normalized
+	s.statusDescription = desc
+}
+
+func normalizeStatusCode(code any) StatusCode {
+	switch v := code.(type) {
+	case StatusCode:
+		return normalizeStatusString(string(v))
+	case string:
+		return normalizeStatusString(v)
+	case int:
+		switch v {
+		case 0:
+			return StatusUnset
+		case 1:
+			return StatusOK
+		case 2:
+			return StatusError
+		default:
+			return StatusUnset
+		}
+	case codes.Code:
+		if v == codes.OK {
+			return StatusOK
+		}
+		return StatusError
+	case error:
+		if v == nil {
+			return StatusOK
+		}
+		return StatusError
+	default:
+		return normalizeStatusString(fmt.Sprintf("%v", v))
+	}
+}
+
+func normalizeStatusString(v string) StatusCode {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "unset", "status_code_unset", "none", "0":
+		return StatusUnset
+	case "ok", "status_code_ok", "1", "success":
+		return StatusOK
+	case "error", "status_code_error", "2", "failed", "failure":
+		return StatusError
+	default:
+		return StatusCode(strings.ToLower(strings.TrimSpace(v)))
+	}
+}
+
+// Status returns the span status.
+func (s *Span) Status() StatusCode {
+	if s == nil {
+		return StatusUnset
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status == "" {
+		return StatusUnset
+	}
+	return s.status
+}
+
+// StatusDescription returns the span status description.
+func (s *Span) StatusDescription() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.statusDescription
+}
+
+// Events returns a defensive copy of the span events.
+func (s *Span) Events() []SpanEvent {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]SpanEvent, len(s.events))
+	for i := range s.events {
+		out[i] = cloneSpanEvent(s.events[i])
+	}
+	return out
+}
+
+// Errors returns a defensive copy of the recorded errors.
+func (s *Span) Errors() []SpanError {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]SpanError, len(s.errors))
+	for i := range s.errors {
+		out[i] = cloneSpanError(s.errors[i])
+	}
+	return out
+}
+
+// End completes the span and exports it exactly once.
+func (s *Span) End() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if s.tracer != nil && s.tracer.now != nil {
+		now = s.tracer.now()
+	}
+	s.end = now
+	s.ended = true
+	data := s.snapshotLocked(now)
+	exporter := SpanExporter(nil)
+	if s.tracer != nil {
+		exporter = s.tracer.exporter
+	}
+	s.mu.Unlock()
+
+	if exporter != nil {
+		_ = exporter.ExportSpans(context.Background(), []SpanData{data})
+	}
+}
+
+// SpanOption customizes StartSpan.
+type SpanOption func(*spanConfig)
+
+type spanConfig struct {
+	kind       SpanKind
+	attributes map[string]any
+	parent     *TraceContext
+	start      *time.Time
+}
+
+// WithAttribute sets one initial span attribute.
+func WithAttribute(key string, value any) SpanOption {
+	return func(c *spanConfig) {
+		if c.attributes == nil {
+			c.attributes = make(map[string]any)
+		}
+		c.attributes[key] = value
+	}
+}
+
+// WithAttributes sets initial span attributes.
+func WithAttributes(attrs map[string]any) SpanOption {
+	return func(c *spanConfig) {
+		if len(attrs) == 0 {
+			return
+		}
+		if c.attributes == nil {
+			c.attributes = make(map[string]any, len(attrs))
+		}
+		for k, v := range attrs {
+			c.attributes[k] = v
+		}
+	}
+}
+
+// WithKind sets the span kind.
+func WithKind(kind SpanKind) SpanOption {
+	return func(c *spanConfig) {
+		if kind != "" {
+			c.kind = kind
+		}
+	}
+}
+
+// WithSpanKind is an alias for WithKind.
+func WithSpanKind(kind SpanKind) SpanOption { return WithKind(kind) }
+
+// WithParent overrides the parent trace context for the new span.
+func WithParent(tc TraceContext) SpanOption {
+	return func(c *spanConfig) {
+		cp := tc
+		c.parent = &cp
+	}
+}
+
+// WithStartTime overrides the span start timestamp.
+func WithStartTime(t time.Time) SpanOption {
+	return func(c *spanConfig) {
+		if !t.IsZero() {
+			cp := t
+			c.start = &cp
+		}
+	}
+}
+
+// SpanExporter receives completed spans.
+type SpanExporter interface {
+	ExportSpans(ctx context.Context, spans []SpanData) error
+	Shutdown(ctx context.Context) error
+}
+
+// MemorySpanExporter is a race-safe in-memory exporter for tests.
+type MemorySpanExporter struct {
+	mu     sync.Mutex
+	spans  []SpanData
+	closed bool
+}
+
+// NewMemorySpanExporter returns an empty memory exporter.
+func NewMemorySpanExporter() *MemorySpanExporter {
+	return &MemorySpanExporter{}
+}
+
+// ExportSpans stores copies of spans.
+func (m *MemorySpanExporter) ExportSpans(ctx context.Context, spans []SpanData) error {
+	if m == nil {
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrExporterShutdown
+	}
+	for _, span := range spans {
+		m.spans = append(m.spans, span.clone())
+	}
+	return nil
+}
+
+// Spans returns a defensive copy of exported spans.
+func (m *MemorySpanExporter) Spans() []SpanData {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]SpanData, len(m.spans))
+	for i := range m.spans {
+		out[i] = m.spans[i].clone()
+	}
+	return out
+}
+
+// Len returns the number of exported spans.
+func (m *MemorySpanExporter) Len() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.spans)
+}
+
+// Reset clears exported spans without closing the exporter.
+func (m *MemorySpanExporter) Reset() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.spans = nil
+	m.mu.Unlock()
+}
+
+// Shutdown marks the exporter closed and discards no already stored spans.
+func (m *MemorySpanExporter) Shutdown(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	return nil
+}
+
+// Tracer creates spans and delivers completed spans to an exporter.
+type Tracer struct {
+	exporter    SpanExporter
+	serviceName string
+	now         func() time.Time
+}
+
+// TracerOption customizes tracer construction.
+type TracerOption func(*Tracer)
+
+// WithExporter configures the tracer's span exporter.
+func WithExporter(exporter SpanExporter) TracerOption {
+	return func(t *Tracer) {
+		t.exporter = exporter
+	}
+}
+
+// WithServiceName configures the service.name resource attribute.
+func WithServiceName(name string) TracerOption {
+	return func(t *Tracer) {
+		t.serviceName = name
+	}
+}
+
+// WithClock overrides the tracer clock (primarily for tests).
+func WithClock(now func() time.Time) TracerOption {
+	return func(t *Tracer) {
+		if now != nil {
+			t.now = now
+		}
+	}
+}
+
+// TracerConfig configures a Tracer.
+type TracerConfig struct {
+	Exporter    SpanExporter
+	ServiceName string
+	Clock       func() time.Time
+}
+
+// NewTracer constructs a Tracer. It accepts a SpanExporter, *TracerConfig,
+// TracerConfig, TracerOption values, or a string service name in any mix.
+func NewTracer(args ...any) *Tracer {
+	t := &Tracer{serviceName: "cosi-driver-qumulo", now: time.Now}
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case nil:
+		case SpanExporter:
+			t.exporter = v
+		case TracerOption:
+			if v != nil {
+				v(t)
+			}
+		case TracerConfig:
+			if v.Exporter != nil {
+				t.exporter = v.Exporter
+			}
+			if v.ServiceName != "" {
+				t.serviceName = v.ServiceName
+			}
+			if v.Clock != nil {
+				t.now = v.Clock
+			}
+		case *TracerConfig:
+			if v != nil {
+				if v.Exporter != nil {
+					t.exporter = v.Exporter
+				}
+				if v.ServiceName != "" {
+					t.serviceName = v.ServiceName
+				}
+				if v.Clock != nil {
+					t.now = v.Clock
+				}
+			}
+		case string:
+			if v != "" {
+				t.serviceName = v
+			}
+		}
+	}
+	return t
+}
+
+// SetExporter replaces the tracer's exporter.
+func (t *Tracer) SetExporter(exporter SpanExporter) {
+	if t == nil {
+		return
+	}
+	t.exporter = exporter
+}
+
+// Exporter returns the configured exporter.
+func (t *Tracer) Exporter() SpanExporter {
+	if t == nil {
+		return nil
+	}
+	return t.exporter
+}
+
+// ServiceName returns the configured service name.
+func (t *Tracer) ServiceName() string {
+	if t == nil {
+		return ""
+	}
+	if t.serviceName == "" {
+		return "cosi-driver-qumulo"
+	}
+	return t.serviceName
+}
+
+// Shutdown shuts down the tracer's exporter, if any.
+func (t *Tracer) Shutdown(ctx context.Context) error {
+	if t == nil || t.exporter == nil {
+		return nil
+	}
+	return t.exporter.Shutdown(ctx)
+}
+
+// StartSpan starts a new span. The parent is resolved from opts, then the
+// current span or remote trace context in ctx, otherwise a new trace is
+// started. The span is returned and should be attached with ContextWithSpan
+// and ended with End.
+func (t *Tracer) StartSpan(ctx context.Context, name string, opts ...SpanOption) *Span {
+	if t == nil {
+		t = defaultTracer
+	}
+	cfg := spanConfig{kind: SpanKindInternal}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	parentTraceID := ""
+	parentSpanID := ""
+	flags := "01"
+	if cfg.parent != nil {
+		parentTraceID = cfg.parent.TraceID
+		parentSpanID = cfg.parent.SpanID
+		if parentSpanID == "" {
+			parentSpanID = cfg.parent.ParentID
+		}
+		flags = cfg.parent.Flags
+		if flags == "" {
+			flags = "00"
+		}
+	} else if parentSpan := SpanFromContext(ctx); parentSpan != nil {
+		pc := parentSpan.SpanContext()
+		parentTraceID = pc.TraceID
+		parentSpanID = pc.SpanID
+		if pc.Flags != "" {
+			flags = pc.Flags
+		}
+	} else if tc, ok := TraceContextFromContext(ctx); ok {
+		parentTraceID = tc.TraceID
+		parentSpanID = tc.SpanID
+		if parentSpanID == "" {
+			parentSpanID = tc.ParentID
+		}
+		if parentSpanID == "" {
+			parentSpanID = tc.ParentSpanID
+		}
+		flags = tc.Flags
+		if flags == "" {
+			flags = tc.TraceFlags
+		}
+		if flags == "" {
+			flags = "00"
+		}
+	}
+	if !isValidTraceID(parentTraceID) {
+		parentTraceID = ""
+		parentSpanID = ""
+		flags = "01"
+	}
+	if parentTraceID == "" {
+		parentTraceID = newTraceID()
+	}
+	spanID := newSpanID()
+	start := time.Now()
+	if t.now != nil {
+		start = t.now()
+	}
+	if cfg.start != nil {
+		start = *cfg.start
+	}
+	span := &Span{
+		tracer:     t,
+		tc:         TraceContext{TraceID: parentTraceID, SpanID: spanID, Flags: flags},
+		name:       name,
+		kind:       cfg.kind,
+		start:      start,
+		attributes: make(map[string]any),
+		status:     StatusUnset,
+	}
+	for k, v := range cfg.attributes {
+		span.attributes[k] = RedactAttribute(k, v)
+	}
+	// Store the parent ID separately from the span's own context so children
+	// created from this span inherit the right trace ID and parent span ID.
+	span.parentSpanID = parentSpanID
+	return span
+}
+
+func isValidTraceID(id string) bool {
+	return len(id) == 32 && isLowerHex(id) && !isAllZero(id)
+}
+
+func isValidSpanID(id string) bool {
+	return len(id) == 16 && isLowerHex(id) && !isAllZero(id)
+}
+
+var fallbackCounter atomic.Uint64
+
+func randomHex(bytesLen int) string {
+	b := make([]byte, bytesLen)
+	if _, err := rand.Read(b); err == nil {
+		// Ensure the generated ID is not all zero.
+		allZero := true
+		for _, x := range b {
+			if x != 0 {
+				allZero = false
+				break
+			}
+		}
+		if !allZero {
+			return hex.EncodeToString(b)
+		}
+	}
+	n := fallbackCounter.Add(1)
+	s := fmt.Sprintf("%016x%016x", uint64(time.Now().UnixNano()), n)
+	if bytesLen == 8 {
+		return s[len(s)-16:]
+	}
+	return s
+}
+
+func newTraceID() string { return randomHex(16) }
+func newSpanID() string  { return randomHex(8) }
+
+// Package-level helpers use a process-default tracer with no exporter.
+
+var defaultTracer = NewTracer()
+
+// StartSpan starts a span on the default tracer.
+func StartSpan(ctx context.Context, name string, opts ...SpanOption) *Span {
+	return defaultTracer.StartSpan(ctx, name, opts...)
+}
+
+// DefaultTracer returns the package-default tracer.
+func DefaultTracer() *Tracer { return defaultTracer }
+
+// OTLPHTTPExporterConfig configures the OTLP/HTTP JSON exporter.
+type OTLPHTTPExporterConfig struct {
+	Endpoint           string
+	ServiceName        string
+	Headers            map[string]string
+	Timeout            time.Duration
+	BatchSize          int
+	FlushInterval      time.Duration
+	QueueSize          int
+	MaxQueueSize       int
+	TLSConfig          *tls.Config
+	HTTPClient         *http.Client
+	InsecureSkipVerify bool
+	CABundlePEM        []byte
+	CAFile             string
+}
+
+// Aliases for callers that use shorter config type names.
+type OTLPHTTPConfig = OTLPHTTPExporterConfig
+type OTLPConfig = OTLPHTTPExporterConfig
+
+// OTLPHTTPOption customizes OTLPHTTPExporterConfig.
+type OTLPHTTPOption func(*OTLPHTTPExporterConfig)
+
+// WithOTLPEndpoint sets the collector endpoint.
+func WithOTLPEndpoint(endpoint string) OTLPHTTPOption {
+	return func(c *OTLPHTTPExporterConfig) { c.Endpoint = endpoint }
+}
+
+// WithOTLPHeaders sets additional HTTP headers sent with OTLP exports.
+func WithOTLPHeaders(headers map[string]string) OTLPHTTPOption {
+	return func(c *OTLPHTTPExporterConfig) { c.Headers = headers }
+}
+
+// WithOTLPBatchSize sets the maximum spans per batch.
+func WithOTLPBatchSize(n int) OTLPHTTPOption {
+	return func(c *OTLPHTTPExporterConfig) { c.BatchSize = n }
+}
+
+// WithOTLPQueueSize sets the bounded span queue capacity.
+func WithOTLPQueueSize(n int) OTLPHTTPOption {
+	return func(c *OTLPHTTPExporterConfig) { c.QueueSize = n }
+}
+
+// WithOTLPFlushInterval sets the periodic batch flush interval.
+func WithOTLPFlushInterval(d time.Duration) OTLPHTTPOption {
+	return func(c *OTLPHTTPExporterConfig) { c.FlushInterval = d }
+}
+
+// OTLPHTTPExporter exports spans as OTLP/HTTP JSON to a collector.
+type OTLPHTTPExporter struct {
+	cfg      OTLPHTTPExporterConfig
+	endpoint string
+	client   *http.Client
+
+	mu     sync.RWMutex
+	closed bool
+	queue  chan SpanData
+	flush  chan flushRequest
+	done   chan struct{}
+
+	dropped   atomic.Uint64
+	exported  atomic.Uint64
+	failed    atomic.Uint64
+	closeOnce sync.Once
+}
+
+type flushRequest struct {
+	ctx  context.Context
+	resp chan error
+}
+
+// NewOTLPHTTPExporter constructs a bounded-queue OTLP/HTTP exporter. It
+// accepts an OTLPHTTPExporterConfig value/pointer, an endpoint string, and/or
+// OTLPHTTPOption values.
+func NewOTLPHTTPExporter(args ...any) (*OTLPHTTPExporter, error) {
+	cfg := OTLPHTTPExporterConfig{}
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case nil:
+		case OTLPHTTPExporterConfig:
+			cfg = mergeOTLPConfig(cfg, v)
+		case *OTLPHTTPExporterConfig:
+			if v != nil {
+				cfg = mergeOTLPConfig(cfg, *v)
+			}
+		case OTLPHTTPOption:
+			if v != nil {
+				v(&cfg)
+			}
+		case string:
+			if v != "" {
+				cfg.Endpoint = v
+			}
+		default:
+			return nil, fmt.Errorf("observability: unsupported OTLP exporter argument %T", arg)
+		}
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 10 * time.Second
+	}
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = 64
+	}
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = 500 * time.Millisecond
+	}
+	if cfg.QueueSize <= 0 {
+		cfg.QueueSize = cfg.MaxQueueSize
+	}
+	if cfg.QueueSize <= 0 {
+		cfg.QueueSize = 512
+	}
+	if cfg.ServiceName == "" {
+		cfg.ServiceName = "cosi-driver-qumulo"
+	}
+
+	rawEndpoint := strings.TrimSpace(cfg.Endpoint)
+	if rawEndpoint == "" {
+		return nil, fmt.Errorf("observability: OTLP endpoint is required")
+	}
+	if !strings.Contains(rawEndpoint, "://") {
+		rawEndpoint = "https://" + rawEndpoint
+	}
+	u, err := url.Parse(rawEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("observability: invalid OTLP endpoint: %w", err)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("observability: OTLP endpoint has no hostname")
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("observability: OTLP endpoint must not contain credentials")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(u.Hostname()) {
+			return nil, fmt.Errorf("observability: OTLP endpoint must use HTTPS (plain HTTP is allowed only for loopback tests)")
+		}
+	default:
+		return nil, fmt.Errorf("observability: OTLP endpoint must use HTTPS")
+	}
+	if u.Fragment != "" {
+		return nil, fmt.Errorf("observability: OTLP endpoint must not contain a fragment")
+	}
+	basePath := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(basePath, "/v1/traces") {
+		basePath += "/v1/traces"
+	}
+	u.Path = basePath
+	u.RawPath = ""
+	exporter := &OTLPHTTPExporter{
+		cfg:      cfg,
+		endpoint: u.String(),
+		queue:    make(chan SpanData, cfg.QueueSize),
+		flush:    make(chan flushRequest, 1),
+		done:     make(chan struct{}),
+	}
+	if cfg.HTTPClient != nil {
+		exporter.client = cfg.HTTPClient
+	} else {
+		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		if cfg.TLSConfig != nil {
+			tlsCfg = cfg.TLSConfig.Clone()
+			if tlsCfg.MinVersion < tls.VersionTLS12 {
+				tlsCfg.MinVersion = tls.VersionTLS12
+			}
+		}
+		if cfg.InsecureSkipVerify {
+			tlsCfg.InsecureSkipVerify = true //nolint:gosec // explicit opt-in
+		}
+		var caPEM []byte
+		if len(cfg.CABundlePEM) > 0 {
+			caPEM = append(caPEM, cfg.CABundlePEM...)
+		}
+		if strings.TrimSpace(cfg.CAFile) != "" {
+			filePEM, readErr := os.ReadFile(cfg.CAFile)
+			if readErr != nil {
+				return nil, fmt.Errorf("observability: read OTLP CA file: %w", readErr)
+			}
+			caPEM = append(caPEM, filePEM...)
+		}
+		if len(caPEM) > 0 {
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return nil, fmt.Errorf("observability: parse OTLP CA bundle PEM")
+			}
+			tlsCfg.RootCAs = pool
+		}
+		transport := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			TLSClientConfig:       tlsCfg,
+		}
+		exporter.client = &http.Client{Transport: transport, Timeout: cfg.Timeout}
+	}
+	go exporter.run()
+	return exporter, nil
+}
+
+func mergeOTLPConfig(base, overlay OTLPHTTPExporterConfig) OTLPHTTPExporterConfig {
+	if overlay.Endpoint != "" {
+		base.Endpoint = overlay.Endpoint
+	}
+	if overlay.ServiceName != "" {
+		base.ServiceName = overlay.ServiceName
+	}
+	if overlay.Headers != nil {
+		base.Headers = overlay.Headers
+	}
+	if overlay.Timeout != 0 {
+		base.Timeout = overlay.Timeout
+	}
+	if overlay.BatchSize != 0 {
+		base.BatchSize = overlay.BatchSize
+	}
+	if overlay.FlushInterval != 0 {
+		base.FlushInterval = overlay.FlushInterval
+	}
+	if overlay.QueueSize != 0 {
+		base.QueueSize = overlay.QueueSize
+	}
+	if overlay.MaxQueueSize != 0 {
+		base.MaxQueueSize = overlay.MaxQueueSize
+	}
+	if overlay.TLSConfig != nil {
+		base.TLSConfig = overlay.TLSConfig
+	}
+	if overlay.HTTPClient != nil {
+		base.HTTPClient = overlay.HTTPClient
+	}
+	if overlay.InsecureSkipVerify {
+		base.InsecureSkipVerify = true
+	}
+	if overlay.CABundlePEM != nil {
+		base.CABundlePEM = overlay.CABundlePEM
+	}
+	if overlay.CAFile != "" {
+		base.CAFile = overlay.CAFile
+	}
+	return base
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ExportSpans enqueues spans for asynchronous batched export. When the bounded
+// queue is full the spans are dropped and the drop counter is incremented.
+func (e *OTLPHTTPExporter) ExportSpans(ctx context.Context, spans []SpanData) error {
+	if e == nil {
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	e.mu.RLock()
+	if e.closed {
+		e.mu.RUnlock()
+		return ErrExporterShutdown
+	}
+	for _, span := range spans {
+		select {
+		case e.queue <- span.clone():
+		default:
+			e.dropped.Add(1)
+		}
+	}
+	e.mu.RUnlock()
+	return nil
+}
+
+// Flush waits for queued and pending spans to be exported.
+func (e *OTLPHTTPExporter) Flush(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.mu.RLock()
+	if e.closed {
+		e.mu.RUnlock()
+		return ErrExporterShutdown
+	}
+	req := flushRequest{ctx: ctx, resp: make(chan error, 1)}
+	select {
+	case e.flush <- req:
+	case <-e.done:
+		e.mu.RUnlock()
+		return ErrExporterShutdown
+	case <-ctx.Done():
+		e.mu.RUnlock()
+		return ctx.Err()
+	}
+	e.mu.RUnlock()
+	select {
+	case err := <-req.resp:
+		return err
+	case <-e.done:
+		return ErrExporterShutdown
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Shutdown flushes pending spans and stops the exporter gracefully, respecting
+// ctx for the shutdown wait.
+func (e *OTLPHTTPExporter) Shutdown(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.mu.Lock()
+	if !e.closed {
+		e.closed = true
+		close(e.queue)
+	}
+	e.mu.Unlock()
+	select {
+	case <-e.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// DroppedSpans returns the number of spans dropped because the queue was full.
+func (e *OTLPHTTPExporter) DroppedSpans() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.dropped.Load()
+}
+
+// Dropped is an alias for DroppedSpans.
+func (e *OTLPHTTPExporter) Dropped() uint64 { return e.DroppedSpans() }
+
+// DropCount is an alias for DroppedSpans.
+func (e *OTLPHTTPExporter) DropCount() uint64 { return e.DroppedSpans() }
+
+// DroppedCount is an alias for DroppedSpans.
+func (e *OTLPHTTPExporter) DroppedCount() uint64 { return e.DroppedSpans() }
+
+// ExportedSpans returns the number of spans successfully posted.
+func (e *OTLPHTTPExporter) ExportedSpans() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.exported.Load()
+}
+
+// FailedExports returns the number of failed batch POSTs.
+func (e *OTLPHTTPExporter) FailedExports() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.failed.Load()
+}
+
+func (e *OTLPHTTPExporter) run() {
+	defer close(e.done)
+	ticker := time.NewTicker(e.cfg.FlushInterval)
+	defer ticker.Stop()
+	pending := make([]SpanData, 0, e.cfg.BatchSize)
+
+	flush := func(ctx context.Context) error {
+		if len(pending) == 0 {
+			return nil
+		}
+		batch := append([]SpanData(nil), pending...)
+		pending = pending[:0]
+		if err := e.sendBatch(ctx, batch); err != nil {
+			e.failed.Add(1)
+			return err
+		}
+		e.exported.Add(uint64(len(batch)))
+		return nil
+	}
+
+	for {
+		select {
+		case span, ok := <-e.queue:
+			if !ok {
+				ctx, cancel := context.WithTimeout(context.Background(), e.cfg.Timeout)
+				_ = flush(ctx)
+				cancel()
+				return
+			}
+			pending = append(pending, span)
+			if len(pending) >= e.cfg.BatchSize {
+				ctx, cancel := context.WithTimeout(context.Background(), e.cfg.Timeout)
+				_ = flush(ctx)
+				cancel()
+			}
+		case <-ticker.C:
+			if len(pending) > 0 {
+				ctx, cancel := context.WithTimeout(context.Background(), e.cfg.Timeout)
+				_ = flush(ctx)
+				cancel()
+			}
+		case req := <-e.flush:
+			ctx := req.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			// Drain any spans already queued so Flush has a clear boundary.
+		drain:
+			for {
+				select {
+				case span, ok := <-e.queue:
+					if !ok {
+						break drain
+					}
+					pending = append(pending, span)
+				default:
+					break drain
+				}
+			}
+			req.resp <- flush(ctx)
+		}
+	}
+}
+
+func (e *OTLPHTTPExporter) sendBatch(ctx context.Context, spans []SpanData) error {
+	payload := buildOTLPPayload(e.cfg.ServiceName, spans)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "cosi-driver-qumulo-observability/1")
+	for k, v := range e.cfg.Headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("observability: OTLP export returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// OTLP JSON wire structures (see opentelemetry-proto
+// opentelemetry/proto/collector/trace/v1/trace_service.proto).
+type otlpExportRequest struct {
+	ResourceSpans []otlpResourceSpans `json:"resourceSpans"`
+}
+
+type otlpResourceSpans struct {
+	Resource   otlpResource     `json:"resource"`
+	ScopeSpans []otlpScopeSpans `json:"scopeSpans"`
+}
+
+type otlpResource struct {
+	Attributes []otlpKeyValue `json:"attributes,omitempty"`
+}
+
+type otlpScopeSpans struct {
+	Scope otlpScope  `json:"scope"`
+	Spans []otlpSpan `json:"spans"`
+}
+
+type otlpScope struct {
+	Name string `json:"name"`
+}
+
+type otlpSpan struct {
+	TraceID           string         `json:"traceId"`
+	SpanID            string         `json:"spanId"`
+	ParentSpanID      string         `json:"parentSpanId,omitempty"`
+	Name              string         `json:"name"`
+	Kind              string         `json:"kind,omitempty"`
+	StartTimeUnixNano string         `json:"startTimeUnixNano"`
+	EndTimeUnixNano   string         `json:"endTimeUnixNano"`
+	Attributes        []otlpKeyValue `json:"attributes,omitempty"`
+	Events            []otlpEvent    `json:"events,omitempty"`
+	Status            otlpStatus     `json:"status,omitempty"`
+}
+
+type otlpEvent struct {
+	TimeUnixNano string         `json:"timeUnixNano"`
+	Name         string         `json:"name"`
+	Attributes   []otlpKeyValue `json:"attributes,omitempty"`
+}
+
+type otlpStatus struct {
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+type otlpKeyValue struct {
+	Key   string    `json:"key"`
+	Value otlpValue `json:"value"`
+}
+
+type otlpValue struct {
+	StringValue *string    `json:"stringValue,omitempty"`
+	BoolValue   *bool      `json:"boolValue,omitempty"`
+	IntValue    *string    `json:"intValue,omitempty"`
+	DoubleValue *float64   `json:"doubleValue,omitempty"`
+	ArrayValue  *otlpArray `json:"arrayValue,omitempty"`
+}
+
+type otlpArray struct {
+	Values []otlpValue `json:"values"`
+}
+
+func buildOTLPPayload(serviceName string, spans []SpanData) otlpExportRequest {
+	resourceAttrs := []otlpKeyValue{otlpAttribute("service.name", serviceName)}
+	outSpans := make([]otlpSpan, 0, len(spans))
+	for _, span := range spans {
+		attrs := RedactAttributes(span.Attributes)
+		kv := make([]otlpKeyValue, 0, len(attrs))
+		for _, key := range sortedMapKeys(attrs) {
+			kv = append(kv, otlpAttribute(key, attrs[key]))
+		}
+		events := make([]otlpEvent, 0, len(span.Events)+len(span.Errors))
+		seenException := false
+		for _, ev := range span.Events {
+			if ev.Name == "exception" {
+				seenException = true
+			}
+			evAttrs := RedactAttributes(ev.Attributes)
+			evKV := make([]otlpKeyValue, 0, len(evAttrs))
+			for _, key := range sortedMapKeys(evAttrs) {
+				evKV = append(evKV, otlpAttribute(key, evAttrs[key]))
+			}
+			events = append(events, otlpEvent{
+				TimeUnixNano: strconv.FormatInt(ev.Time.UnixNano(), 10),
+				Name:         ev.Name,
+				Attributes:   evKV,
+			})
+		}
+		if !seenException {
+			for _, recorded := range span.Errors {
+				attrsMap := map[string]any{
+					"exception.type":    recorded.Type,
+					"exception.message": recorded.Message,
+				}
+				for k, v := range recorded.Attributes {
+					attrsMap[k] = v
+				}
+				attrsMap = RedactAttributes(attrsMap)
+				evKV := make([]otlpKeyValue, 0, len(attrsMap))
+				for _, key := range sortedMapKeys(attrsMap) {
+					evKV = append(evKV, otlpAttribute(key, attrsMap[key]))
+				}
+				events = append(events, otlpEvent{
+					TimeUnixNano: strconv.FormatInt(recorded.Time.UnixNano(), 10),
+					Name:         "exception",
+					Attributes:   evKV,
+				})
+			}
+		}
+		start := span.StartTime
+		end := span.EndTime
+		outSpans = append(outSpans, otlpSpan{
+			TraceID:           span.TraceID,
+			SpanID:            span.SpanID,
+			ParentSpanID:      span.ParentSpanID,
+			Name:              span.Name,
+			Kind:              otlpSpanKind(span.Kind),
+			StartTimeUnixNano: strconv.FormatInt(start.UnixNano(), 10),
+			EndTimeUnixNano:   strconv.FormatInt(end.UnixNano(), 10),
+			Attributes:        kv,
+			Events:            events,
+			Status:            otlpSpanStatus(span),
+		})
+	}
+	return otlpExportRequest{
+		ResourceSpans: []otlpResourceSpans{{
+			Resource: otlpResource{Attributes: resourceAttrs},
+			ScopeSpans: []otlpScopeSpans{{
+				Scope: otlpScope{Name: "cosi-driver-qumulo/observability"},
+				Spans: outSpans,
+			}},
+		}},
+	}
+}
+
+func otlpSpanStatus(span SpanData) otlpStatus {
+	switch normalizeStatusCode(span.Status) {
+	case StatusOK:
+		return otlpStatus{Code: "STATUS_CODE_OK", Message: span.StatusDescription}
+	case StatusError:
+		return otlpStatus{Code: "STATUS_CODE_ERROR", Message: span.StatusDescription}
+	default:
+		return otlpStatus{Code: "STATUS_CODE_UNSET", Message: span.StatusDescription}
+	}
+}
+
+func otlpSpanKind(kind SpanKind) string {
+	switch strings.ToLower(string(kind)) {
+	case "server", "span_kind_server":
+		return "SPAN_KIND_SERVER"
+	case "client", "span_kind_client":
+		return "SPAN_KIND_CLIENT"
+	case "producer", "span_kind_producer":
+		return "SPAN_KIND_PRODUCER"
+	case "consumer", "span_kind_consumer":
+		return "SPAN_KIND_CONSUMER"
+	case "internal", "span_kind_internal":
+		return "SPAN_KIND_INTERNAL"
+	default:
+		return "SPAN_KIND_INTERNAL"
+	}
+}
+
+func otlpAttribute(key string, value any) otlpKeyValue {
+	return otlpKeyValue{Key: key, Value: otlpAnyValue(value)}
+}
+
+func otlpAnyValue(value any) otlpValue {
+	switch v := value.(type) {
+	case nil:
+		s := ""
+		return otlpValue{StringValue: &s}
+	case string:
+		return otlpValue{StringValue: &v}
+	case []byte:
+		s := string(v)
+		return otlpValue{StringValue: &s}
+	case bool:
+		return otlpValue{BoolValue: &v}
+	case int:
+		s := strconv.FormatInt(int64(v), 10)
+		return otlpValue{IntValue: &s}
+	case int8:
+		s := strconv.FormatInt(int64(v), 10)
+		return otlpValue{IntValue: &s}
+	case int16:
+		s := strconv.FormatInt(int64(v), 10)
+		return otlpValue{IntValue: &s}
+	case int32:
+		s := strconv.FormatInt(int64(v), 10)
+		return otlpValue{IntValue: &s}
+	case int64:
+		s := strconv.FormatInt(v, 10)
+		return otlpValue{IntValue: &s}
+	case uint:
+		s := strconv.FormatUint(uint64(v), 10)
+		return otlpValue{IntValue: &s}
+	case uint8:
+		s := strconv.FormatUint(uint64(v), 10)
+		return otlpValue{IntValue: &s}
+	case uint16:
+		s := strconv.FormatUint(uint64(v), 10)
+		return otlpValue{IntValue: &s}
+	case uint32:
+		s := strconv.FormatUint(uint64(v), 10)
+		return otlpValue{IntValue: &s}
+	case uint64:
+		s := strconv.FormatUint(v, 10)
+		return otlpValue{IntValue: &s}
+	case float32:
+		f := float64(v)
+		return otlpValue{DoubleValue: &f}
+	case float64:
+		return otlpValue{DoubleValue: &v}
+	case []string:
+		vals := make([]otlpValue, len(v))
+		for i := range v {
+			vals[i] = otlpAnyValue(v[i])
+		}
+		return otlpValue{ArrayValue: &otlpArray{Values: vals}}
+	case []any:
+		vals := make([]otlpValue, len(v))
+		for i := range v {
+			vals[i] = otlpAnyValue(v[i])
+		}
+		return otlpValue{ArrayValue: &otlpArray{Values: vals}}
+	default:
+		s := fmt.Sprintf("%v", v)
+		return otlpValue{StringValue: &s}
+	}
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	// Small insertion sort avoids pulling in another import and keeps output
+	// deterministic.
+	for i := 1; i < len(keys); i++ {
+		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
+			keys[j], keys[j-1] = keys[j-1], keys[j]
+		}
+	}
+	return keys
+}
+
+// UnaryServerTracingInterceptor returns a gRPC unary server interceptor that
+// extracts an incoming W3C traceparent, starts a server span with rpc.method
+// and rpc.grpc.status_code attributes, records handler errors, and ends the
+// span after the handler completes.
+func UnaryServerTracingInterceptor(tracer *Tracer) grpc.UnaryServerInterceptor {
+	if tracer == nil {
+		tracer = defaultTracer
+	}
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		parentCtx := ctx
+		if md, ok := metadata.FromIncomingContext(ctx); ok {
+			if values := md.Get("traceparent"); len(values) > 0 {
+				if tc, err := ParseTraceparent(values[0]); err == nil {
+					parentCtx = ContextWithTraceContext(ctx, tc)
+				}
+			}
+		}
+		method := ""
+		if info != nil {
+			method = info.FullMethod
+		}
+		spanName := method
+		if spanName == "" {
+			spanName = "grpc.server"
+		}
+		span := tracer.StartSpan(parentCtx, spanName,
+			WithKind(SpanKindServer),
+			WithAttribute("rpc.method", method),
+			WithAttribute("rpc.system", "grpc"),
+		)
+		handlerCtx := ContextWithSpan(parentCtx, span)
+		resp, err := handler(handlerCtx, req)
+		code := status.Code(err)
+		span.SetAttribute("rpc.grpc.status_code", code.String())
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(StatusError, err.Error())
+		} else {
+			span.SetStatus(StatusOK)
+		}
+		span.End()
+		return resp, err
+	}
+}
