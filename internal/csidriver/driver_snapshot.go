@@ -293,6 +293,19 @@ func (d *Driver) createSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if d.cfg.MultiArrayEnabled {
+		array, ok := d.cfg.trustedArrayByID(h.ArrayID)
+		if !ok || !tenantAuthorized(array, h.TenantID) {
+			return nil, status.Error(codes.FailedPrecondition, "snapshot source array or tenant is not trusted")
+		}
+		explicitTenant := false
+		for _, registered := range array.Tenants {
+			explicitTenant = explicitTenant || registered == h.TenantID
+		}
+		if !explicitTenant {
+			return nil, status.Error(codes.FailedPrecondition, "multi-array snapshots require an explicit tenant in the trusted array registry so qs3 IDs remain recoverable after restart")
+		}
+	}
 	unlock := d.lockCreateName("snapshot\x00" + req.GetName())
 	defer unlock()
 	// Serialize with DeleteVolume of the same volume in this controller.
@@ -361,6 +374,8 @@ func (d *Driver) createSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 		SnapshotID:      snap.IDString(),
 		SourceDirectory: h.DirectoryID,
 		NameSuffix:      suffix,
+		ArrayID:         h.ArrayID,
+		TenantID:        h.TenantID,
 	}.encode(d.cfg.HandleKey)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -405,7 +420,7 @@ func (d *Driver) deleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 		// signature; silently accepting those would conceal tampering. Unknown
 		// IDs cannot name a snapshot owned by this driver and require no Core
 		// mutation.
-		if strings.HasPrefix(req.GetSnapshotId(), snapshotHandlePrefix) || strings.HasPrefix(req.GetSnapshotId(), snapshotHandleV2Prefix) {
+		if strings.HasPrefix(req.GetSnapshotId(), snapshotHandlePrefix) || strings.HasPrefix(req.GetSnapshotId(), snapshotHandleV2Prefix) || strings.HasPrefix(req.GetSnapshotId(), snapshotHandleV3Prefix) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		return &csi.DeleteSnapshotResponse{}, nil

@@ -225,6 +225,10 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if sourceSnap != nil {
+		if !sameEndpoint(sourceSnap.Endpoint, opts.Endpoint) || sourceSnap.RESTPort != opts.RESTPort ||
+			sourceSnap.ArrayID != opts.ArrayID || sourceSnap.TenantID != opts.TenantID {
+			return nil, status.Error(codes.InvalidArgument, "snapshot source and destination must name the same trusted array and tenant")
+		}
 		// Bind the canonical source identity into the immutable specification
 		// before any lookup or mutation: a retry naming a different snapshot,
 		// or no snapshot, now conflicts with the existing claim.

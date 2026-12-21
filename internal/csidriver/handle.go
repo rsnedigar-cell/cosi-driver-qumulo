@@ -426,13 +426,80 @@ func decodeSnapshotHandle(raw string, cfg Config) (snapshotHandle, error) {
 		return snapshotHandle{}, fmt.Errorf("CSI handle signing key is unavailable")
 	}
 	switch {
+	case strings.HasPrefix(raw, snapshotHandleV3Prefix):
+		return decodeSnapshotHandleV3(raw, cfg)
 	case strings.HasPrefix(raw, snapshotHandleV2Prefix):
+		if cfg.MultiArrayEnabled {
+			return snapshotHandle{}, fmt.Errorf("unscoped snapshot IDs are not valid in multi-array mode")
+		}
 		return decodeSnapshotHandleV2(raw, cfg)
 	case strings.HasPrefix(raw, snapshotHandlePrefix):
+		if cfg.MultiArrayEnabled {
+			return snapshotHandle{}, fmt.Errorf("unscoped snapshot IDs are not valid in multi-array mode")
+		}
 		return decodeSnapshotHandleV1(raw, cfg)
 	default:
 		return snapshotHandle{}, fmt.Errorf("invalid snapshot ID format")
 	}
+}
+
+// decodeSnapshotHandleV3 authenticates both the snapshot and its trusted array
+// before returning any routable endpoint. Array and tenant digests make IDs
+// compact; the endpoint itself is always taken from the trusted registry, never
+// from caller-controlled text in the ID.
+func decodeSnapshotHandleV3(raw string, cfg Config) (snapshotHandle, error) {
+	if len(raw) > maxCSIIdentifierBytes || !cfg.MultiArrayEnabled {
+		return snapshotHandle{}, fmt.Errorf("invalid snapshot ID format")
+	}
+	parts := strings.Split(strings.TrimPrefix(raw, snapshotHandleV3Prefix), ".")
+	if len(parts) != 6 {
+		return snapshotHandle{}, fmt.Errorf("invalid snapshot ID format")
+	}
+	arrayDigest, tenantDigest, snapshotID, sourceDirectory, nameDigest, suppliedMAC := parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+	if !isLowerHex(arrayDigest, 16) || !isLowerHex(tenantDigest, 8) || !isLowerHex(nameDigest, snapshotNameDigestHex) {
+		return snapshotHandle{}, fmt.Errorf("invalid snapshot ID format")
+	}
+	body := arrayDigest + "." + tenantDigest + "." + snapshotID + "." + sourceDirectory + "." + nameDigest
+	var matched *snapshotHandle
+	for _, array := range cfg.TrustedArrays {
+		if snapshotArrayDigest(array.ArrayID) != arrayDigest {
+			continue
+		}
+		for _, tenant := range array.Tenants {
+			if tenant != "*" && snapshotTenantDigest(tenant) != tenantDigest {
+				continue
+			}
+			// A wildcard tenant cannot be reconstructed from its digest. Such
+			// registries are useful for volumes, but snapshot restore/delete needs
+			// an authenticated concrete tenant and is therefore rejected below
+			// unless the request carries an exact tenant match.
+			if tenant == "*" {
+				continue
+			}
+			h := snapshotHandle{
+				Endpoint: array.Endpoint, RESTPort: array.RESTPort,
+				SnapshotID: snapshotID, SourceDirectory: sourceDirectory,
+				NameSuffix: qumuloSnapshotPrefix + nameDigest,
+				ArrayID:    array.ArrayID, TenantID: tenant,
+			}
+			for _, candidate := range configuredHandleKeys(cfg) {
+				if hmac.Equal([]byte(suppliedMAC), []byte(signSnapshotV3(h, body, candidate.key))) {
+					if err := h.validateCommon(); err != nil {
+						return snapshotHandle{}, err
+					}
+					if matched != nil && *matched != h {
+						return snapshotHandle{}, fmt.Errorf("snapshot array identity is ambiguous")
+					}
+					copy := h
+					matched = &copy
+				}
+			}
+		}
+	}
+	if matched == nil {
+		return snapshotHandle{}, fmt.Errorf("snapshot ID signature or trusted array identity is invalid")
+	}
+	return *matched, nil
 }
 
 func decodeSnapshotHandleV2(raw string, cfg Config) (snapshotHandle, error) {
@@ -593,6 +660,8 @@ func (h snapshotHandle) sourceSpec() *contentSourceSpec {
 		SnapshotID:        h.SnapshotID,
 		SourceDirectoryID: h.SourceDirectory,
 		NameSuffix:        h.NameSuffix,
+		ArrayID:           h.ArrayID,
+		TenantID:          h.TenantID,
 	}
 }
 

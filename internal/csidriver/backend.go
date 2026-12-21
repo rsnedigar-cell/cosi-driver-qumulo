@@ -1046,6 +1046,8 @@ type contentSourceSpec struct {
 	SnapshotID        string `json:"snapshotID"`
 	SourceDirectoryID string `json:"sourceDirectoryID"`
 	NameSuffix        string `json:"nameSuffix"`
+	ArrayID           string `json:"arrayID,omitempty"`
+	TenantID          string `json:"tenantID,omitempty"`
 }
 
 type immutableVolumeSpec struct {

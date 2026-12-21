@@ -471,6 +471,15 @@ func (c *Config) Validate() error {
 		if err := validateTrustedArrays(c.TrustedArrays); err != nil {
 			return err
 		}
+		if c.SnapshotsEnabled {
+			for _, array := range c.TrustedArrays {
+				for _, tenant := range array.Tenants {
+					if tenant == "*" {
+						return fmt.Errorf("multi-array snapshots require explicit tenant namespaces in QUMULO_CSI_TRUSTED_ARRAYS; wildcard tenants cannot be recovered from compact qs3 IDs")
+					}
+				}
+			}
+		}
 	}
 	if c.RestoreTimeout == 0 {
 		c.RestoreTimeout = DefaultRestoreTimeout
