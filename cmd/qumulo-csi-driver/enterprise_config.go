@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/csidriver"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/observability"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/policy"
 )
@@ -25,6 +26,7 @@ const (
 	envCSIEnableGuardrails    = "QUMULO_CSI_ENABLE_GUARDRAILS"
 	envCSIGuardrailProfile    = "QUMULO_CSI_GUARDRAIL_PROFILE"
 	envCSIEnableAudit         = "QUMULO_CSI_ENABLE_AUDIT"
+	envCSIAuditDir            = "QUMULO_CSI_AUDIT_DIR"
 	envCSIAuditFile           = "QUMULO_CSI_AUDIT_FILE"
 	envCSIAuditSigningKeyFile = "QUMULO_CSI_AUDIT_SIGNING_KEY_FILE"
 	envCSIEnableTracing       = "QUMULO_CSI_ENABLE_TRACING"
@@ -91,7 +93,15 @@ func csiEnterpriseConfigFromEnv() csiEnterpriseConfig {
 	}
 	cfg.journalRemoteDir = strings.TrimSpace(os.Getenv(envCSIJournalRemoteDir))
 	cfg.guardrailProfile = strings.TrimSpace(os.Getenv(envCSIGuardrailProfile))
-	cfg.auditFile = strings.TrimSpace(os.Getenv(envCSIAuditFile))
+	auditDirEnv := strings.TrimSpace(os.Getenv(envCSIAuditDir))
+	auditFileEnv := strings.TrimSpace(os.Getenv(envCSIAuditFile))
+	if auditDirEnv != "" && auditFileEnv != "" && path.Clean(auditDirEnv) != path.Clean(auditFileEnv) {
+		cfg.configErrors = append(cfg.configErrors, fmt.Errorf("%s and %s are conflicting; set one or identical paths", envCSIAuditDir, envCSIAuditFile))
+	}
+	cfg.auditFile = auditDirEnv
+	if cfg.auditFile == "" {
+		cfg.auditFile = auditFileEnv
+	}
 	cfg.auditSigningKeyFile = strings.TrimSpace(os.Getenv(envCSIAuditSigningKeyFile))
 	cfg.traceExporter = strings.ToLower(strings.TrimSpace(os.Getenv(envCSITraceExporter)))
 	cfg.otlpEndpoint = firstNonemptyEnvironment(observability.EnvOTLPTracesEndpoint, observability.EnvOTLPEndpoint)
@@ -116,7 +126,8 @@ func (c *csiEnterpriseConfig) bindFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&c.enableGuardrails, "enable-guardrails", c.enableGuardrails, "enable CSI policy guardrails ("+envCSIEnableGuardrails+")")
 	fs.StringVar(&c.guardrailProfile, "guardrail-profile", c.guardrailProfile, "CSI guardrail compliance profile ("+envCSIGuardrailProfile+")")
 	fs.BoolVar(&c.enableAudit, "enable-audit", c.enableAudit, "enable signed CSI audit events ("+envCSIEnableAudit+")")
-	fs.StringVar(&c.auditFile, "audit-file", c.auditFile, "signed CSI audit log path ("+envCSIAuditFile+")")
+	fs.StringVar(&c.auditFile, "audit-dir", c.auditFile, "signed CSI audit log directory ("+envCSIAuditDir+")")
+	fs.StringVar(&c.auditFile, "audit-file", c.auditFile, "alias for --audit-dir ("+envCSIAuditFile+")")
 	fs.StringVar(&c.auditSigningKeyFile, "audit-signing-key-file", c.auditSigningKeyFile, "CSI audit signing key file ("+envCSIAuditSigningKeyFile+")")
 	fs.BoolVar(&c.enableTracing, "enable-tracing", c.enableTracing, "enable CSI tracing ("+envCSIEnableTracing+")")
 	fs.StringVar(&c.traceExporter, "trace-exporter", c.traceExporter, "CSI trace exporter: none, memory, or otlp ("+envCSITraceExporter+")")
@@ -171,8 +182,8 @@ func (c *csiEnterpriseConfig) validate(allowUnverifiedNodeHandles bool) error {
 		}
 	}
 	if c.enableAudit {
-		if err := validCSIProcessPath(envCSIAuditFile, c.auditFile, false); err != nil {
-			errs = append(errs, fmt.Errorf("%s is required when audit is enabled: %w", envCSIAuditFile, err))
+		if err := validCSIProcessPath(envCSIAuditDir+"/"+envCSIAuditFile, c.auditFile, false); err != nil {
+			errs = append(errs, fmt.Errorf("%s (or %s) is required when audit is enabled: %w", envCSIAuditDir, envCSIAuditFile, err))
 		}
 		if err := validCSIProcessPath(envCSIAuditSigningKeyFile, c.auditSigningKeyFile, false); err != nil {
 			errs = append(errs, fmt.Errorf("%s is required when audit is enabled: %w", envCSIAuditSigningKeyFile, err))
@@ -193,4 +204,33 @@ func (c *csiEnterpriseConfig) validate(allowUnverifiedNodeHandles bool) error {
 		errs = append(errs, fmt.Errorf("%s cannot be combined with QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES: multi-array nodes require verified endpoint-bound handles", envCSIEnableMultiArray))
 	}
 	return errors.Join(errs...)
+}
+
+func (c *csiEnterpriseConfig) applyTo(cfg *csidriver.Config) {
+	if cfg == nil {
+		return
+	}
+	cfg.JournalEnabled = c.enableJournal
+	if c.journalRemoteDir != "" {
+		cfg.JournalRemoteDir = c.journalRemoteDir
+	}
+	cfg.DatasetEnabled = c.enableDataset
+	cfg.GuardrailsEnabled = c.enableGuardrails
+	if c.guardrailProfile != "" {
+		cfg.GuardrailProfile = c.guardrailProfile
+	}
+	cfg.AuditEnabled = c.enableAudit
+	if c.auditFile != "" {
+		cfg.AuditDir = c.auditFile
+	}
+	if c.auditSigningKeyFile != "" {
+		cfg.AuditSigningKeyFile = c.auditSigningKeyFile
+	}
+	cfg.TracingEnabled = c.enableTracing
+	if c.traceExporter != "" {
+		cfg.TraceExporter = c.traceExporter
+	}
+	cfg.ShowbackEnabled = c.enableShowback
+	cfg.MultiArrayEnabled = c.enableMultiArray
+	cfg.PolicyIfMatchVerified = c.policyIfMatchVerified
 }

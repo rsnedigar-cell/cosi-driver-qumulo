@@ -18,6 +18,7 @@ func clearCSIEnterpriseEnv(t *testing.T) {
 		envCSIEnableGuardrails,
 		envCSIGuardrailProfile,
 		envCSIEnableAudit,
+		envCSIAuditDir,
 		envCSIAuditFile,
 		envCSIAuditSigningKeyFile,
 		envCSIEnableTracing,
@@ -140,5 +141,26 @@ func TestCSIEnterpriseConfigRejectsUnsafeOrMalformedSettings(t *testing.T) {
 				t.Fatalf("validate error = %v, want mention of %s", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestCSIEnterpriseConfigAuditDirAndFileAlias(t *testing.T) {
+	clearCSIEnterpriseEnv(t)
+	t.Setenv(envCSIEnableAudit, "true")
+	t.Setenv(envCSIAuditDir, "/var/lib/qumulo-csi/audit")
+	t.Setenv(envCSIAuditSigningKeyFile, "/etc/qumulo/audit.key")
+	cfg := csiEnterpriseConfigFromEnv()
+	if err := cfg.validate(false); err != nil {
+		t.Fatalf("QUMULO_CSI_AUDIT_DIR should validate: %v", err)
+	}
+	if cfg.auditFile != "/var/lib/qumulo-csi/audit" {
+		t.Fatalf("auditFile = %q", cfg.auditFile)
+	}
+
+	// Conflicting AUDIT_DIR and AUDIT_FILE must fail closed.
+	t.Setenv(envCSIAuditFile, "/var/lib/qumulo-csi/other-audit")
+	conflict := csiEnterpriseConfigFromEnv()
+	if err := conflict.validate(false); err == nil || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected conflict error, got %v", err)
 	}
 }

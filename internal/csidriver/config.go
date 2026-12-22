@@ -206,7 +206,7 @@ func ConfigFromEnv(version string) Config {
 		GuardrailsEnabled:          envBool("QUMULO_CSI_ENABLE_GUARDRAILS", false),
 		GuardrailProfile:           firstEnv("QUMULO_CSI_GUARDRAIL_PROFILE", "standard"),
 		AuditEnabled:               envBool("QUMULO_CSI_ENABLE_AUDIT", false),
-		AuditDir:                   strings.TrimSpace(os.Getenv("QUMULO_CSI_AUDIT_DIR")),
+		AuditDir:                   firstEnv("QUMULO_CSI_AUDIT_DIR", strings.TrimSpace(os.Getenv("QUMULO_CSI_AUDIT_FILE"))),
 		AuditSigningKeyFile:        strings.TrimSpace(os.Getenv("QUMULO_CSI_AUDIT_SIGNING_KEY_FILE")),
 		TracingEnabled:             envBool("QUMULO_CSI_ENABLE_TRACING", false),
 		TraceExporter:              firstEnv("QUMULO_CSI_TRACE_EXPORTER", "otlp"),
@@ -214,6 +214,9 @@ func ConfigFromEnv(version string) Config {
 		CapacityProbeEnabled:       envBool("QUMULO_CSI_ENABLE_CAPACITY", true),
 		PolicyIfMatchVerified:      envBool("QUMULO_POLICY_IF_MATCH_VERIFIED", false),
 		RestoreTimeout:             DefaultRestoreTimeout,
+	}
+	if auditDirEnv, auditFileEnv := strings.TrimSpace(os.Getenv("QUMULO_CSI_AUDIT_DIR")), strings.TrimSpace(os.Getenv("QUMULO_CSI_AUDIT_FILE")); auditDirEnv != "" && auditFileEnv != "" && path.Clean(auditDirEnv) != path.Clean(auditFileEnv) {
+		cfg.configErrors = append(cfg.configErrors, "QUMULO_CSI_AUDIT_DIR and QUMULO_CSI_AUDIT_FILE are conflicting; set one or identical paths")
 	}
 	registryJSON := strings.TrimSpace(os.Getenv("QUMULO_CSI_TRUSTED_ARRAYS"))
 	registryFile := strings.TrimSpace(os.Getenv("QUMULO_CSI_TRUSTED_ARRAYS_FILE"))

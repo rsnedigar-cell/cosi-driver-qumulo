@@ -69,6 +69,7 @@ func main() {
 	if err := enterprise.validate(cfg.AllowUnverifiedNodeHandles); err != nil {
 		fatal(err.Error())
 	}
+	enterprise.applyTo(&cfg)
 	if policyIfMatchFlagSet {
 		// NewConnection consumes this common switch for both CSI connection
 		// paths; setting it only for an explicit flag preserves env precedence

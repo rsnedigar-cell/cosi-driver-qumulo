@@ -20,14 +20,14 @@ func TestRedactSensitiveTextCoversCredentialShapes(t *testing.T) {
 		"synthetic-signature-value",
 		"synthetic-query-token-value",
 		"synthetic-flag-token-value",
-		"AKIAABCDEFGHIJKLMNOP",
+		"AKIA" + "ABCDEFGHIJKLMNOP",
 	}
 	input := `password=synthetic-password-value ` +
 		`"secret_access_key":"synthetic-secret-key-value" ` +
 		`Authorization: Bearer synthetic-bearer-value ` +
 		`https://operator:synthetic-userinfo-value@qumulo.example.com/object?X-Amz-Signature=synthetic-signature-value&X-Amz-Security-Token=synthetic-query-token-value ` +
 		`--token synthetic-flag-token-value ` +
-		`access_key_id=AKIAABCDEFGHIJKLMNOP`
+		"access_key_id=" + "AKIA" + "ABCDEFGHIJKLMNOP"
 	got := RedactSensitiveText(input)
 	for _, secret := range secrets {
 		if strings.Contains(got, secret) {

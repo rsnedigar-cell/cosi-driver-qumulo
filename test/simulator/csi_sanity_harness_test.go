@@ -348,8 +348,11 @@ func TestCSISanityDeleteVolumeAndValidateCapabilities(t *testing.T) {
 	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("missing volume id code=%s err=%v", status.Code(err), err)
 	}
-	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "not-a-volume-id"}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("malformed volume id code=%s err=%v", status.Code(err), err)
+	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "not-a-volume-id"}); err != nil {
+		t.Fatalf("foreign volume id should be idempotent, got code=%s err=%v", status.Code(err), err)
+	}
+	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "qv1:not-a-valid-handle"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("malformed driver volume handle code=%s err=%v", status.Code(err), err)
 	}
 	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: vol.GetVolumeId()}); err != nil {
 		t.Fatalf("DeleteVolume: %v", err)
@@ -372,8 +375,8 @@ func TestCSISanityDeleteVolumeAndValidateCapabilities(t *testing.T) {
 	}); status.Code(err) != codes.NotFound {
 		t.Fatalf("ValidateVolumeCapabilities on deleted driver-issued ID code=%s err=%v, want NotFound", status.Code(err), err)
 	}
-	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "not-a-volume-id"}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("DeleteVolume malformed ID code=%s err=%v, want InvalidArgument", status.Code(err), err)
+	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "qv1:not-a-valid-handle"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("DeleteVolume malformed driver handle code=%s err=%v, want InvalidArgument", status.Code(err), err)
 	}
 	// Repeat delete is idempotent.
 	if _, err := h.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: vol.GetVolumeId()}); err != nil {
@@ -481,8 +484,11 @@ func TestCSISanitySnapshots(t *testing.T) {
 	if _, err := h.controller.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("missing snapshot id code=%s err=%v", status.Code(err), err)
 	}
-	if _, err := h.controller.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "not-a-snapshot"}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("malformed snapshot id code=%s err=%v", status.Code(err), err)
+	if _, err := h.controller.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "not-a-snapshot"}); err != nil {
+		t.Fatalf("foreign snapshot id should be idempotent, got code=%s err=%v", status.Code(err), err)
+	}
+	if _, err := h.controller.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "qs1:not-a-valid-snapshot"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("malformed driver snapshot handle code=%s err=%v", status.Code(err), err)
 	}
 	if _, err := h.controller.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: snap.GetSnapshotId()}); err != nil {
 		t.Fatalf("DeleteSnapshot: %v", err)
