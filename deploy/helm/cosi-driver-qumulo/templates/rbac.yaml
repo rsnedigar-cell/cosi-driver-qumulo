@@ -1,3 +1,7 @@
+{{- if .Values.cosi.enabled }}
+{{- if and .Values.leaderElection.namespace (ne .Values.leaderElection.namespace .Release.Namespace) }}
+{{- fail (printf "leaderElection.namespace %q must be empty or equal .Release.Namespace %q: the COSI v0.2.2 sidecar always elects its Lease in the pod namespace and the driver shares that same Lease; a cross-namespace Lease would create two independent elections" .Values.leaderElection.namespace .Release.Namespace) }}
+{{- end }}
 {{- if .Values.serviceAccount.create }}
 apiVersion: v1
 kind: ServiceAccount
@@ -19,9 +23,12 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "cosi-driver-qumulo.fullname" . }}
+  namespace: {{ default .Release.Namespace .Values.leaderElection.namespace }}
   labels:
     {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
 rules:
+  # Shared by the objectstorage sidecar and the COSI driver's optional
+  # single-writer leader election (QUMULO_LEADER_ELECTION_*).
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
@@ -30,6 +37,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "cosi-driver-qumulo.fullname" . }}
+  namespace: {{ default .Release.Namespace .Values.leaderElection.namespace }}
   labels:
     {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
 roleRef:
@@ -57,9 +65,11 @@ rules:
   - apiGroups: ["objectstorage.k8s.io"]
     resources: ["buckets/status", "bucketaccesses/status", "bucketclaims/status"]
     verbs: ["get", "update", "patch"]
+  # Least privilege for BucketInfo Secrets: the tagged v0.2.2 sidecar needs
+  # get/create/update/delete only. No list/watch/patch cluster-wide.
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "create", "update", "delete"]
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch", "update"]
@@ -78,4 +88,6 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "cosi-driver-qumulo.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
+
 {{- end }}

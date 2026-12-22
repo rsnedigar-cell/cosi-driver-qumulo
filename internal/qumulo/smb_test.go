@@ -3,6 +3,7 @@ package qumulo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -314,5 +315,47 @@ func TestSMBV3PreviewTenantShapes(t *testing.T) {
 	got, err := conn.GetSMBShareV3Preview(context.Background(), "90")
 	if err != nil || got.ETag != `"tenant-smb"` {
 		t.Fatalf("GetSMBShareV3Preview() = %+v, %v", got, err)
+	}
+}
+
+func TestSMBConditionalMutationsRequireStrongETag(t *testing.T) {
+	for _, op := range []string{"ensure", "claim", "delete", "v3"} {
+		for _, etag := range []string{"", `W/"weak"`} {
+			t.Run(op+etag, func(t *testing.T) {
+				mutations := 0
+				desired := SMBShareRequest{ShareName: "claim", FSPath: "/data/claim", Description: "marker", RequireEncryption: true}
+				if op == "v3" {
+					desired.TenantID = 1
+				}
+				conn := newProtocolTestConnection(t, func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet {
+						mutations++
+						t.Errorf("unexpected mutation %s", r.Method)
+						return
+					}
+					if etag != "" {
+						w.Header().Set(headerETag, etag)
+					}
+					share := SMBShare{ID: "1", ShareName: "claim", FSPath: "/data/claim", Description: "marker", TenantID: desired.TenantID}
+					if op == "v3" && r.URL.Path == smbSharesV3PreviewPath {
+						writeProtocolJSON(t, w, http.StatusOK, map[string]any{"entries": []SMBShare{share}})
+						return
+					}
+					writeProtocolJSON(t, w, http.StatusOK, share)
+				})
+				var err error
+				switch op {
+				case "ensure", "v3":
+					_, _, err = conn.EnsureSMBShare(context.Background(), desired, false)
+				case "claim":
+					_, _, err = conn.ClaimSMBShare(context.Background(), desired, false)
+				case "delete":
+					_, err = conn.DeleteSMBShareIfExists(context.Background(), "1")
+				}
+				if !errors.Is(err, ErrConditionalWriteUnavailable) || mutations != 0 {
+					t.Fatalf("error=%v mutations=%d", err, mutations)
+				}
+			})
+		}
 	}
 }

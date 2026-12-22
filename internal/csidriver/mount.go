@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -23,46 +24,6 @@ type mounter interface {
 	Lookup(context.Context, string) (mountRecord, bool, error)
 	Mount(context.Context, string, string, string, []string) error
 	Unmount(context.Context, string) error
-}
-
-// reservedMountOptionKeys contains options that can redirect the mount source,
-// inject credentials, weaken driver-selected transport security, or change the
-// mount operation itself. mount.nfs and mount.cifs both have historical aliases
-// for several of these options, so this boundary deliberately blocks every
-// known spelling rather than relying on a short prefix list.
-var reservedMountOptionKeys = map[string]struct{}{
-	// Source, address, path, and service redirection.
-	"addr": {}, "ip": {}, "mountaddr": {}, "mounthost": {}, "clientaddr": {},
-	"unc": {}, "source": {}, "device": {}, "prefixpath": {}, "prepath": {},
-	"port": {}, "mountport": {}, "nfsprog": {}, "mountprog": {},
-	"servern": {}, "servernetbiosname": {},
-
-	// CIFS credentials and authentication identity aliases.
-	"cred": {}, "creds": {}, "credential": {}, "credentials": {},
-	"credfile": {}, "credentialsfile": {},
-	"user": {}, "username": {},
-	"pass": {}, "password": {}, "pass2": {}, "password2": {},
-	"domain": {}, "dom": {}, "workgroup": {}, "domainauto": {},
-	"guest": {}, "nullauth": {}, "multiuser": {}, "cruid": {}, "upcall_target": {},
-	"backupuid": {}, "backupgid": {}, "backup_uid": {}, "backup_gid": {},
-	"snapshot": {},
-
-	// Driver-controlled protocol, authentication, and transport security.
-	"vers": {}, "version": {}, "nfsvers": {}, "mountvers": {}, "minorversion": {},
-	"sec": {}, "security": {}, "seal": {}, "noseal": {}, "sign": {}, "nosign": {},
-	"proto": {}, "protocol": {}, "mountproto": {},
-	"tcp": {}, "tcp6": {}, "udp": {}, "udp6": {}, "rdma": {}, "rdma6": {},
-	"xprtsec": {}, "soft": {}, "softerr": {}, "softreval": {}, "nosoftreval": {},
-	"sharesock": {}, "nosharesock": {},
-
-	// Options that change mount(8) control flow or rebind another filesystem.
-	"bind": {}, "rbind": {}, "move": {}, "remount": {}, "defaults": {},
-	"loop": {}, "offset": {}, "sizelimit": {}, "sloppy": {},
-	"bg": {}, "background": {}, "nofail": {}, "auto": {}, "noauto": {},
-	"dev": {}, "suid": {}, "users": {}, "owner": {}, "group": {},
-	// The CSI readonly field is authoritative. Accepting ro/rw here and then
-	// overriding it would silently ignore an incompatible caller request.
-	"ro": {}, "rw": {},
 }
 
 func sanitizedMountFlags(flags []string) ([]string, error) {
@@ -87,17 +48,10 @@ func sanitizedMountFlags(flags []string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			// X-mount.* options are interpreted by util-linux itself rather
-			// than by the filesystem helper. They can select a subtree, turn
-			// off path canonicalization, change ownership/mode after mounting,
-			// or create an idmapped mount, so none are caller-controlled here.
-			if strings.HasPrefix(key, "x-mount.") || strings.HasPrefix(key, "x-mount-") {
-				return nil, fmt.Errorf("mount option %q is controlled by the Qumulo CSI driver", key)
-			}
-			if _, blocked := reservedMountOptionKeys[key]; blocked {
-				return nil, fmt.Errorf("mount option %q is controlled by the Qumulo CSI driver", key)
-			}
 			_, value, hasValue := strings.Cut(item, "=")
+			if err := validateAllowedMountOption(key, value, hasValue); err != nil {
+				return nil, err
+			}
 			normalized := key
 			if hasValue {
 				normalized += "=" + value
@@ -123,6 +77,70 @@ func sanitizedMountFlags(flags []string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// validateAllowedMountOption is a deliberately closed set of helper options.
+// Protocol-specific checks below narrow this union before a mount is attempted.
+func validateAllowedMountOption(key, value string, hasValue bool) error {
+	// mfsymlinks is an SMB/CIFS boolean flag (protocol check below).
+	flags := map[string]bool{"mfsymlinks": true, "noexec": true, "exec": true, "noatime": true, "atime": true, "nodiratime": true, "sync": true, "async": true, "nodev": true, "nosuid": true, "hard": true, "noserverino": true}
+	if flags[key] && !hasValue {
+		return nil
+	}
+	switch key {
+	case "rsize", "wsize", "actimeo", "timeo", "retrans", "uid", "gid":
+		if hasValue && value != "" {
+			if _, err := strconv.ParseUint(value, 10, 32); err == nil {
+				return nil
+			}
+		}
+	case "file_mode", "dir_mode":
+		if hasValue && len(value) == 4 && value[0] == '0' {
+			if _, err := strconv.ParseUint(value, 8, 12); err == nil {
+				return nil
+			}
+		}
+	case "nconnect":
+		// Linux NFS accepts nconnect=1..16 only. Require plain decimal
+		// digits so signs, spaces and exponents are rejected.
+		if hasValue && value != "" && len(value) <= 2 && (len(value) == 1 || value[0] != '0') && strings.Trim(value, "0123456789") == "" {
+			if n, err := strconv.Atoi(value); err == nil && n >= 1 && n <= 16 {
+				return nil
+			}
+		}
+	case "lookupcache":
+		if hasValue && (value == "all" || value == "positive" || value == "none") {
+			return nil
+		}
+	case "cache":
+		if hasValue && (value == "strict" || value == "none" || value == "loose") {
+			return nil
+		}
+	}
+	return fmt.Errorf("mount option %q is not permitted or has an invalid value", key)
+}
+
+func validateProtocolMountFlags(proto protocol, flags []string) error {
+	clean, err := sanitizedMountFlags(flags)
+	if err != nil {
+		return err
+	}
+	for _, option := range clean {
+		key, _ := mountOptionKey(option)
+		switch key {
+		case "lookupcache", "hard", "nconnect":
+			if proto != protocolNFS {
+				return fmt.Errorf("mount option %q requires NFS", key)
+			}
+		case "cache", "uid", "gid", "file_mode", "dir_mode", "noserverino", "mfsymlinks":
+			if proto != protocolSMB {
+				return fmt.Errorf("mount option %q requires SMB", key)
+			}
+		case "timeo", "retrans":
+			return fmt.Errorf("mount option %q is controlled by the Qumulo CSI driver", key)
+		}
+	}
+	return nil
 }
 
 func mountOptionKey(option string) (string, error) {
@@ -184,16 +202,25 @@ func validateMountedVolumeIdentity(h volumeHandle, record mountRecord) error {
 	if !strings.EqualFold(strings.TrimSpace(record.FSType), expectedMountFSType(h)) {
 		return fmt.Errorf("existing mount has an incompatible filesystem type")
 	}
-	// This driver always mounts the root of the signed NFS export or SMB
-	// share directly. A different mountinfo root identifies a bind mount or
-	// X-mount.subdir view whose source and filesystem type may still match.
-	if record.Root != "/" {
+	// Per-volume exports mount at root. A shared-subdirectory NFS mount must
+	// expose exactly the signed PVC child, never the common parent or a bind /
+	// X-mount alias. CIFS reports the share root even for a UNC subdirectory;
+	// its exact per-PVC UNC is checked by sameMountSource above.
+	expectedRoot := "/"
+	if h.Protocol == protocolNFS && h.MountPath != "" {
+		expectedRoot += h.MountPath
+	}
+	if record.Root != expectedRoot {
 		return fmt.Errorf("existing mount exposes an incompatible filesystem subtree")
 	}
 	return nil
 }
 
 func validateExistingMount(h volumeHandle, record mountRecord, readOnly bool, requestedFlags []string) error {
+	return validateExistingMountWithIdentity(h, record, readOnly, requestedFlags, nil)
+}
+
+func validateExistingMountWithIdentity(h volumeHandle, record mountRecord, readOnly bool, requestedFlags []string, plan *MountIdentityPlan) error {
 	if err := validateMountedVolumeIdentity(h, record); err != nil {
 		return err
 	}
@@ -228,6 +255,11 @@ func validateExistingMount(h volumeHandle, record mountRecord, readOnly bool, re
 		if h.SMBEncrypted && !state.flags["seal"] {
 			return fmt.Errorf("existing SMB mount is missing required encryption")
 		}
+		if plan != nil {
+			if err := validateRecordedMountOptions(record, plan.SMBMountOptions); err != nil {
+				return fmt.Errorf("existing mount does not match the namespace identity: %w", err)
+			}
+		}
 		return validateRequestedMountOptions(record, requestedFlags, readOnly)
 	}
 
@@ -238,7 +270,11 @@ func validateExistingMount(h volumeHandle, record mountRecord, readOnly bool, re
 	if !requireValue(version, "vers", "nfsvers") {
 		return fmt.Errorf("existing NFS mount has an incompatible protocol version")
 	}
-	if !requireValue("sys", "sec", "security") {
+	securityFlavor := "sys"
+	if plan != nil {
+		securityFlavor = plan.NFSSecFlavor
+	}
+	if !requireValue(securityFlavor, "sec", "security") {
 		return fmt.Errorf("existing NFS mount has an incompatible security flavor")
 	}
 	if !state.flags["hard"] || state.flags["soft"] || state.flags["softerr"] {
@@ -255,6 +291,13 @@ func validateRequestedMountOptions(record mountRecord, requested []string, readO
 	if err != nil {
 		return err
 	}
+	return validateRecordedMountOptions(record, effective)
+}
+
+// validateRecordedMountOptions checks trusted, driver-generated base options
+// as well as sanitized caller options. Base options such as vers=3.1.1 are
+// intentionally not passed through the caller allowlist a second time.
+func validateRecordedMountOptions(record mountRecord, effective []string) error {
 	state := newRecordedMountOptions(record.Options)
 	for _, option := range effective {
 		key, err := mountOptionKey(option)
@@ -268,8 +311,50 @@ func validateRequestedMountOptions(record mountRecord, requested []string, readO
 			continue
 		}
 		if _, value, found := strings.Cut(option, "="); found {
-			if got, ok := state.values[key]; !ok || got != value {
+			got, ok := state.values[key]
+			matched := ok && got == value
+			switch key {
+			case "actimeo":
+				wanted, wantErr := strconv.ParseUint(value, 10, 32)
+				actual, actualErr := strconv.ParseUint(got, 10, 32)
+				matched = ok && wantErr == nil && actualErr == nil && actual == wanted
+				if !matched && (record.FSType == "nfs" || record.FSType == "nfs4") {
+					matched = wantErr == nil
+					// NFS omits cache timers whose values equal their defaults,
+					// which mountinfo reports in seconds.
+					for component, defaultValue := range map[string]string{"acregmin": "3", "acregmax": "60", "acdirmin": "30", "acdirmax": "60"} {
+						actual, present := state.values[component]
+						if !present {
+							actual = defaultValue
+						}
+						seconds, err := strconv.ParseUint(actual, 10, 32)
+						if err != nil || seconds != wanted {
+							matched = false
+						}
+					}
+				}
+			case "lookupcache":
+				matched = matched || (value == "positive" && got == "pos") || (value == "all" && !ok)
+			case "rsize", "wsize":
+				requested, reqErr := strconv.ParseUint(value, 10, 32)
+				actual, gotErr := strconv.ParseUint(got, 10, 32)
+				matched = ok && reqErr == nil && gotErr == nil && actual > 0 && actual <= requested
+			}
+			if !matched {
 				return fmt.Errorf("existing mount does not contain requested option %q", key)
+			}
+			continue
+		}
+		opposites := map[string]string{"exec": "noexec", "atime": "noatime", "async": "sync"}
+		if opposite, isDefault := opposites[key]; isDefault {
+			if state.flags[opposite] {
+				return fmt.Errorf("existing mount contradicts requested option %q", key)
+			}
+			continue
+		}
+		if key == "noserverino" && record.FSType == "cifs" {
+			if state.flags["serverino"] {
+				return fmt.Errorf("existing mount contradicts requested option %q", key)
 			}
 			continue
 		}
@@ -326,6 +411,9 @@ func validateTargetPath(root, target string) error {
 	if !filepath.IsAbs(root) || !filepath.IsAbs(target) {
 		return fmt.Errorf("kubelet root and target path must be absolute")
 	}
+	if strings.ContainsAny(root+target, "\x00\r\n") || filepath.Clean(root) != root || filepath.Clean(target) != target {
+		return fmt.Errorf("kubelet root and target must be clean paths without control characters")
+	}
 	absRoot, err := filepath.Abs(filepath.Clean(root))
 	if err != nil {
 		return err
@@ -338,7 +426,47 @@ func validateTargetPath(root, target string) error {
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("target path %q is outside kubelet root %q", target, root)
 	}
+	if err := rejectExistingSymlinkComponents(string(filepath.Separator), strings.TrimPrefix(absRoot, string(filepath.Separator))); err != nil {
+		return err
+	}
 	return rejectExistingSymlinkComponents(absRoot, rel)
+}
+
+// validateUnpublishTargetPath validates the structural trust boundary for
+// NodeUnpublishVolume without lstat-ing the leaf mount point. Lstat of a path
+// inside a dead hard NFS mount can block in the kernel; parent components are
+// still rejected if they are symlinks and the leaf is verified through
+// mountinfo (or removed as an empty directory/symlink) instead.
+func validateUnpublishTargetPath(root, target string) error {
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(target) == "" {
+		return fmt.Errorf("kubelet root and target path are required")
+	}
+	if !filepath.IsAbs(root) || !filepath.IsAbs(target) {
+		return fmt.Errorf("kubelet root and target path must be absolute")
+	}
+	if strings.ContainsAny(root+target, "\x00\r\n") || filepath.Clean(root) != root || filepath.Clean(target) != target {
+		return fmt.Errorf("kubelet root and target must be clean paths without control characters")
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(root))
+	if err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(target))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("target path %q is outside kubelet root %q", target, root)
+	}
+	if err := rejectExistingSymlinkComponents(string(filepath.Separator), strings.TrimPrefix(absRoot, string(filepath.Separator))); err != nil {
+		return err
+	}
+	parent := filepath.Dir(rel)
+	if parent == "." {
+		return nil
+	}
+	return rejectExistingSymlinkComponents(absRoot, parent)
 }
 
 func rejectExistingSymlinkComponents(root, rel string) error {
@@ -359,6 +487,39 @@ func rejectExistingSymlinkComponents(root, rel string) error {
 	return nil
 }
 
+func ensurePrivateStateDirectory(stateDir string) error {
+	if !filepath.IsAbs(stateDir) || filepath.Clean(stateDir) != stateDir || stateDir == "/" {
+		return fmt.Errorf("CSI state directory must be a clean absolute non-root path")
+	}
+	if err := rejectExistingSymlinkComponents(string(filepath.Separator), strings.TrimPrefix(stateDir, string(filepath.Separator))); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return fmt.Errorf("create CSI state directory: %w", err)
+	}
+	info, err := os.Lstat(stateDir)
+	if err != nil {
+		return fmt.Errorf("inspect CSI state directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("CSI state path must be a real directory")
+	}
+	if err := validateStateOwner(info); err != nil {
+		return err
+	}
+	if err := os.Chmod(stateDir, 0o700); err != nil {
+		return fmt.Errorf("secure CSI state directory: %w", err)
+	}
+	info, err = os.Lstat(stateDir)
+	if err != nil {
+		return fmt.Errorf("verify CSI state directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeSetuid|os.ModeSetgid|os.ModeSticky|os.ModePerm) != 0o700 {
+		return fmt.Errorf("CSI state directory %q must have mode 0700", stateDir)
+	}
+	return validateStateOwner(info)
+}
+
 func writeSMBCredentials(stateDir string, secrets map[string]string) (string, func(), error) {
 	username := strings.TrimSpace(secrets["username"])
 	password := secrets["password"]
@@ -371,18 +532,8 @@ func writeSMBCredentials(stateDir string, secrets map[string]string) (string, fu
 			return "", func() {}, fmt.Errorf("SMB %s contains a control character", key)
 		}
 	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return "", func() {}, fmt.Errorf("create CSI state directory: %w", err)
-	}
-	info, err := os.Lstat(stateDir)
-	if err != nil {
-		return "", func() {}, fmt.Errorf("inspect CSI state directory: %w", err)
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return "", func() {}, fmt.Errorf("CSI state path must be a real directory")
-	}
-	if err := os.Chmod(stateDir, 0o700); err != nil {
-		return "", func() {}, fmt.Errorf("secure CSI state directory: %w", err)
+	if err := ensurePrivateStateDirectory(stateDir); err != nil {
+		return "", func() {}, err
 	}
 	file, err := os.CreateTemp(stateDir, "smb-credentials-*")
 	if err != nil {

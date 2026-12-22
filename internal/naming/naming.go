@@ -310,16 +310,32 @@ func AccessKeyPrefix(accessKeyID string) string {
 //
 // Algorithm (deterministic, idempotent):
 //
-//	name = clamp63(prefix + sanitize(input))
+//	name = clamp63(sanitize(prefix) + sanitize(input))
 //
-// If sanitization changed anything or clamping truncated, append "-" + first
+// Both the prefix and the input are sanitized: the prefix is not trusted to
+// be lowercase or hyphen-clean merely because it came from class parameters.
+// A single trailing separator hyphen on the prefix is preserved ("team-"
+// stays "team-") so a clean prefix keeps its historical spelling.
+//
+// If sanitization changed anything (including the prefix), the result would
+// be formatted as an IP address, or clamping truncated, append "-" + first
 // 32 hex chars of SHA-256(original input) so retries and collisions stay
-// deterministic. Amazon S3 rules minus periods: 3–63 chars, lowercase
-// letters/digits/hyphens, must start and end with a letter or digit.
+// deterministic: distinct inputs that share the retained base after
+// truncation still differ in the hash suffix. Amazon S3 rules minus periods:
+// 3–63 chars, lowercase letters/digits/hyphens, must start and end with a
+// letter or digit, and must not be formatted as an IP address.
 func BucketName(prefix, input string) (string, error) {
 	sanitized := Sanitize(input)
-	combined := prefix + sanitized
-	changed := sanitized != strings.ToLower(input) || strings.Contains(input, ".")
+	sanitizedPrefix := sanitizeBucketPrefix(prefix)
+	combined := sanitizedPrefix + sanitized
+	// Compare against the raw input, not its lowercase form: Sanitize
+	// lowercases, so "PHOTOS" would otherwise look unchanged and silently
+	// collide with the clean name "photos". Any difference — case,
+	// periods, underscores, collapsed or trimmed hyphens — earns the hash.
+	changed := sanitizedPrefix != prefix || sanitized != input
+	if !changed && isIPLikeBucketName(combined) {
+		changed = true
+	}
 	truncated := false
 	if len(combined) > maxBucketLen {
 		truncated = true
@@ -343,6 +359,9 @@ func BucketName(prefix, input string) (string, error) {
 	}
 	if len(combined) > maxBucketLen {
 		return "", fmt.Errorf("bucket name %q exceeds %d characters", combined, maxBucketLen)
+	}
+	if isIPLikeBucketName(combined) {
+		return "", fmt.Errorf("bucket name %q must not be formatted as an IP address", combined)
 	}
 	if err := ValidateBucketName(combined); err != nil {
 		return "", err
@@ -373,10 +392,67 @@ func Sanitize(input string) string {
 	return strings.Trim(b.String(), "-")
 }
 
+// sanitizeBucketPrefix sanitizes a class bucket prefix like an input name,
+// but preserves a single trailing separator hyphen. Without that, a clean
+// historical prefix such as "team-" would collapse to "team" and silently
+// rename every bucket in the class. Leading hyphens and runs of hyphens are
+// collapsed by Sanitize; a prefix that ends in any separator-like character
+// (hyphen, underscore, dot, slash, space, ...) yields exactly one trailing
+// hyphen. A prefix with no letters or digits at all yields "".
+func sanitizeBucketPrefix(prefix string) string {
+	s := Sanitize(prefix)
+	if s == "" {
+		return ""
+	}
+	var last rune
+	for _, r := range prefix {
+		last = r
+	}
+	if (last >= 'a' && last <= 'z') || (last >= 'A' && last <= 'Z') || (last >= '0' && last <= '9') {
+		return s
+	}
+	return s + "-"
+}
+
+// isIPLikeBucketName reports whether name is formatted as an IP address: a
+// dotted quad parseable by net.ParseIP, or the same four decimal octets
+// joined by hyphens. The hyphen spelling matters here because periods are
+// already forbidden in Qumulo bucket names, so "192-168-0-1" is the only
+// spelling an IP-like name could take after sanitization. Octets must be in
+// canonical form (no leading zeros, each at most 255), matching net.ParseIP.
+func isIPLikeBucketName(name string) bool {
+	if net.ParseIP(name) != nil {
+		return true
+	}
+	parts := strings.Split(name, "-")
+	if len(parts) != 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || len(part) > 3 || (len(part) > 1 && part[0] == '0') {
+			return false
+		}
+		value := 0
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return false
+			}
+			value = value*10 + int(r-'0')
+		}
+		if value > 255 {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateBucketName enforces Qumulo's S3 naming rules (Amazon S3 minus periods).
 func ValidateBucketName(name string) error {
 	if len(name) < minBucketLen || len(name) > maxBucketLen {
 		return fmt.Errorf("bucket name %q must be %d–%d characters", name, minBucketLen, maxBucketLen)
+	}
+	if isIPLikeBucketName(name) {
+		return fmt.Errorf("bucket name %q must not be formatted as an IP address", name)
 	}
 	if strings.Contains(name, ".") {
 		return fmt.Errorf("bucket name %q must not contain periods (Qumulo S3 restriction)", name)
@@ -438,15 +514,68 @@ func RootPath(basePath, bucketName string) string {
 }
 
 // HostPort splits a host[:port] pair, defaulting the port.
+//
+// The endpoint may be a bare host ("q.example", "192.0.2.10"), a bare IPv6
+// literal without a port ("2001:db8::1"), a bracketed IPv6 literal with or
+// without a port ("[2001:db8::1]", "[2001:db8::1]:8443"), or any of those
+// behind an http(s) scheme with an optional trailing path. The returned
+// host is always the bare form — brackets stripped, a "%25" URL-encoded
+// IPv6 zone separator normalized to "%" — so equivalent spellings of the
+// same endpoint compare equal. A port can only be carried by the bracketed
+// IPv6 spelling: a bare IPv6 literal has no room for one (the colons are
+// ambiguous), so "[2001:db8::1]:8443" is the way to write host+port and a
+// bare "2001:db8::1" always takes defaultPort. Callers must format the pair
+// with net.JoinHostPort (see NormalizeEndpoint) rather than string surgery,
+// which is what keeps IPv6 hosts bracketed in URLs.
 func HostPort(endpoint, defaultPort string) (host, port string) {
 	endpoint = strings.TrimSpace(endpoint)
-	endpoint = strings.TrimPrefix(endpoint, "https://")
-	endpoint = strings.TrimPrefix(endpoint, "http://")
-	endpoint = strings.TrimRight(endpoint, "/")
-	if host, p, err := net.SplitHostPort(endpoint); err == nil {
-		return host, p
+	if lower := strings.ToLower(endpoint); strings.HasPrefix(lower, "https://") {
+		endpoint = endpoint[len("https://"):]
+	} else if strings.HasPrefix(lower, "http://") {
+		endpoint = endpoint[len("http://"):]
 	}
-	return endpoint, defaultPort
+	// Only the authority is a host[:port]; drop any path/query/fragment.
+	if i := strings.IndexAny(endpoint, "/?#"); i >= 0 {
+		endpoint = endpoint[:i]
+	}
+	// Drop any userinfo; class endpoints must not carry credentials, and
+	// leaving them in would corrupt both the host and SplitHostPort.
+	if i := strings.LastIndex(endpoint, "@"); i >= 0 {
+		endpoint = endpoint[i+1:]
+	}
+	if endpoint == "" {
+		return "", defaultPort
+	}
+	if host, p, err := net.SplitHostPort(endpoint); err == nil {
+		return normalizeHostZone(host), p
+	}
+	// No port: a bracketed IPv6 literal keeps its brackets only in URL
+	// spelling. Strip them so "[2001:db8::1]" and "2001:db8::1" agree.
+	if len(endpoint) >= 2 && endpoint[0] == '[' && endpoint[len(endpoint)-1] == ']' {
+		endpoint = endpoint[1 : len(endpoint)-1]
+	}
+	return normalizeHostZone(endpoint), defaultPort
+}
+
+// normalizeHostZone rewrites the URL-encoded "%25" separator of an IPv6 zone
+// ("fe80::1%25eth0") to the host form ("%eth0"). Only a "%25" that follows a
+// parseable IP literal is rewritten; a bare "%" zone separator is kept.
+func normalizeHostZone(host string) string {
+	i := strings.Index(host, "%25")
+	if i > 0 && net.ParseIP(host[:i]) != nil {
+		return host[:i] + "%" + host[i+len("%25"):]
+	}
+	return host
+}
+
+// NormalizeEndpoint returns the canonical host:port spelling of endpoint,
+// applying defaultPort when the endpoint carries no port. The result is
+// built with net.JoinHostPort, so IPv6 hosts are always bracketed:
+// NormalizeEndpoint("2001:db8::1", "8000") is "[2001:db8::1]:8000", never
+// the malformed unbracketed pair.
+func NormalizeEndpoint(endpoint, defaultPort string) string {
+	host, port := HostPort(endpoint, defaultPort)
+	return net.JoinHostPort(host, port)
 }
 
 // RESTBaseURL builds https://host:restPort from a class/driver endpoint.

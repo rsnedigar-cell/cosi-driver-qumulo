@@ -43,9 +43,10 @@ q3:qumulo:<endpoint>:<username>:<accessKeyPrefix>:<authID>:<restoreMode> (legacy
 ```
 
 Fields that can contain separators are URL-encoded. New buckets carry the
-root path, immutable filesystem ID, and a driver-ownership bit so purge
-retries remain safe after the S3 bucket registration is gone and normal
-deletion never infers ownership from a user-controlled path name. New access
+root path, immutable filesystem ID and a driver-ownership bit. A separate
+receipt bound to that handle authorizes purge after unregister. The driver
+writes it only for a purge permitted by the ownership marker and the
+request. A conflicting request always selects the less destructive action. New access
 grants carry the immutable Qumulo authentication ID so revoke cannot mistake
 a deleted-and-recreated same-named user for the original identity. New grants reject
 `aclFallbackChmod`; the decoder retains `q3` support so an older grant can
@@ -71,16 +72,17 @@ The sidecar retries every non-OK status. Managed roots live at
 path and file ID at create time, and every later destructive operation
 verifies both against the live cluster before acting. Create requests are
 not blindly replayed after an ambiguous result; the client performs an
-authoritative lookup and reconciles only a bucket whose name and path match.
+authoritative lookup and requires a matching ownership marker or an
+acknowledged registration receipt tied to the spec, file ID and creation time.
 
 | Situation | Result |
 |---|---|
 | Create, same name + exact parameters | success, existing bucket |
-| Create, same name + changed class parameters | success; the bucket is reconciled to the requested properties |
-| Delete, 404 | success |
+| Create, same name + changed class parameters | `ALREADY_EXISTS`, no mutation |
+| Delete, 404 | resume only a recorded purge, otherwise retain |
 | Delete, root not empty, no purge | `FAILED_PRECONDITION` |
 | Delete, MPUs in progress | abort, retry once, else `FAILED_PRECONDITION` |
-| Grant, user/keys exist | rotate keys, return fresh secret and immutable auth ID |
+| Grant, user/keys exist | verify ownership and replay the encrypted credential or fail closed |
 | Revoke, already gone | success; tombstoned or replacement identities are not deleted |
 | 5xx / network | `UNAVAILABLE` |
 | Auth failure | `UNAUTHENTICATED` |
@@ -93,19 +95,31 @@ destructive cleanup is reserved for roots the driver provably created.
 ## COSI access model
 
 1. `username = "cosi-" + first32hex(sha256(bucket_id + ":" + access_name))`
-2. Create the local user if missing (unusable random password;
-   `primary_group` = local Users).
-3. Delete existing keys for that user and mint a new pair (2-key limit).
-4. Read-modify-write the bucket policy with `If-Match` ETag. Core 7.9.2+
-   rejects `Resource`; statements are Principal + Action only.
-5. Grant an inheritable ACE on the bucket directory. This fails closed if the
-   ACL cannot be written; the former world-writable chmod fallback is
-   rejected. Policy alone is not enough to PUT.
-6. Return a `q2` `account_id` containing the immutable `auth_id`, plus `s3`
-   credentials.
+2. Create a local user with a random password and bind the returned auth
+   ID to the deterministic username under the driver-controlled base path.
+   A name conflict without a matching creation record fails closed.
+3. Reconcile the policy under the [qualified writer rules](install.md#qualify-policy-writes).
+   Protect restricted or duplicate SIDs. Verify the complete proposed JSON
+   and response envelope after each write.
+4. Install the inheritable directory ACE. A failed policy or ACL update
+   prevents key issuance.
+5. Verify the saved key against the live account and return the same pair.
+   On first issue, exclusively create an encrypted credential file on the
+   Qumulo filesystem and read it back before returning success. AES-GCM binds
+   the record to the bucket, username and auth ID. The wrapping key uses
+   HKDF-SHA256 with the required `grant.key`. Core never needs to return an
+   existing secret.
+6. By default v1.0 issues one S3 access key per account without automatic
+   rotation. A retried Grant replays the saved encrypted record and returns the
+   same credential pair. A lost Core key response can leave an unrecorded extra
+   active key; it requires operator recovery. The v0.2.2 sidecar can keep its
+   create-only Secret. Two-key rotation and the off-filesystem grant store are
+   opt-in preview integrations, not this default flow and not live-qualified;
+   their local state requires the single-replica COSI PVC documented in
+   [known-issues.md](known-issues.md#enterprise-preview-persistence-and-ha).
 
 Revoke uses the account's immutable identity: delete keys → remove policy Sid
-→ drop the ACE → delete the original `cosi-*` user. A missing original
+→ drop the ACE → delete the original `cosi-*` user and its replay record. A missing original
 identity is success. A different identity that later acquired the same name
 or bucket path is preserved. Revoking a `q3` grant also restores the recorded
 pre-grant directory mode after removing access.
@@ -114,6 +128,9 @@ pre-grant directory mode after removing access.
 
 The CSI controller is bound to one configured Qumulo REST endpoint and one
 data server. StorageClass parameters cannot redirect it to another cluster.
+Two opt-in previews replace that single target with a list the operator
+configures: [multi-array mode](csi.md#multi-array-mode) and the
+[floating-IP pool](csi.md#floating-ip-pool).
 For each request it creates or reconciles:
 
 ```
@@ -132,9 +149,12 @@ enforcement was disabled at volume creation.
 The returned `qv1` volume handle is an HMAC-SHA256-authenticated opaque
 record. It binds the endpoint, data server, protocol resource, immutable
 directory ID, capacity, quota setting, and deletion behavior. A dedicated
-key of at least 32 bytes is mounted in controller and node pods; Qumulo
-administrative credentials remain controller-only. Handles that are tampered
-with or belong to another configured endpoint/data server are rejected.
+signing key of at least 32 bytes (`qumulo-csi-handle-key`) is mounted only in
+the CSI controller; CSI node pods receive only the derived Ed25519 public key
+(`qumulo-csi-handle-verify-pubkey`) at
+`/etc/qumulo/handle-verify-pubkey/pubkey`. Qumulo administrative credentials
+remain controller-only. Handles that are tampered with or belong to another
+configured endpoint/data server are rejected.
 
 The node accepts targets only below its configured kubelet root, rejects
 existing symlink components, and blocks mount options that could inject

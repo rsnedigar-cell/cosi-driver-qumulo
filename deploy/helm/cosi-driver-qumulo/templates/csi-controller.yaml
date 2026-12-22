@@ -1,4 +1,42 @@
+{{- if and .Values.csi.snapshots.enabled (not .Values.csi.enabled) }}
+{{- fail "csi.snapshots.enabled=true requires csi.enabled=true: snapshots render the CSI controller, snapshotter sidecar and volumesnapshots RBAC, none of which exist while CSI is disabled; set csi.enabled=true (with qumulo.endpoint and csi.allowedNetworks) or set csi.snapshots.enabled=false" }}
+{{- end }}
 {{- if .Values.csi.enabled }}
+{{- $localCSIState := and (or .Values.csi.enterprise.journal.enabled .Values.csi.enterprise.dataset.enabled) (not (and .Values.csi.enterprise.journal.remoteDir (not .Values.csi.enterprise.dataset.enabled))) }}
+{{- if and $localCSIState (not .Values.csi.controller.persistence.enabled) }}
+{{- fail "local CSI journal/dataset state requires durable state: set csi.controller.persistence.enabled=true and csi.controller.replicaCount=1, or use a remote-journal-only configuration; emptyDir is not permitted" }}
+{{- end }}
+{{- if and .Values.csi.controller.persistence.enabled (ne (.Values.csi.controller.replicaCount | int) 1) }}
+{{- fail "csi.controller.persistence.enabled uses the single-writer PVC/Recreate design and requires csi.controller.replicaCount=1; for HA use remote journal without local dataset/persistence" }}
+{{- end }}
+{{- if and .Values.csi.enterprise.dataset.enabled (ne (.Values.csi.controller.replicaCount | int) 1) }}
+{{- fail "csi.enterprise.dataset.enabled has a local durable writer and requires csi.controller.replicaCount=1" }}
+{{- end }}
+{{- if and .Values.csi.enterprise.journal.remoteDir (not .Values.csi.enterprise.journal.enabled) }}
+{{- fail "csi.enterprise.journal.remoteDir requires csi.enterprise.journal.enabled=true" }}
+{{- end }}
+{{- if and .Values.csi.enterprise.journal.remoteDir (not .Values.qumulo.policyIfMatchVerified) }}
+{{- fail "array-backed remote journal conditional writes require qumulo.policyIfMatchVerified=true after qualifying stale If-Match rejection on the target Core build" }}
+{{- end }}
+{{- include "cosi-driver-qumulo.validateMultiArray" . }}
+{{- include "cosi-driver-qumulo.validateFloatingIPs" . }}
+{{- if and .Values.csi.tracing.enabled (eq .Values.csi.tracing.exporter "otlp") (not (or .Values.telemetry.otlpEndpoint .Values.telemetry.otlpTracesEndpoint)) }}
+{{- fail "csi.tracing.exporter=otlp requires telemetry.otlpEndpoint or telemetry.otlpTracesEndpoint" }}
+{{- end }}
+{{- if .Values.csi.caFile }}
+{{- if not (or .Values.csi.caConfigMapName .Values.csi.caSecretName) }}
+{{- fail "csi.caFile requires csi.caConfigMapName or csi.caSecretName; CSI pods never mount the controller admin credentials Secret as a CA source" }}
+{{- end }}
+{{- if and .Values.csi.caConfigMapName .Values.csi.caSecretName }}
+{{- fail "set only one of csi.caConfigMapName or csi.caSecretName" }}
+{{- end }}
+{{- end }}
+{{- if and .Values.csi.previousHandleKeyId (not .Values.csi.previousHandleKeySecret) }}
+{{- fail "csi.previousHandleKeyId requires csi.previousHandleKeySecret" }}
+{{- end }}
+{{- if and .Values.csi.nextHandleKeyId (not .Values.csi.nextHandleKeySecret) }}
+{{- fail "csi.nextHandleKeyId requires csi.nextHandleKeySecret" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,10 +47,14 @@ metadata:
 spec:
   replicas: {{ .Values.csi.controller.replicaCount }}
   strategy:
+    {{- if .Values.csi.controller.persistence.enabled }}
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+    {{- end }}
   selector:
     matchLabels:
       {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 6 }}
@@ -22,6 +64,11 @@ spec:
       labels:
         {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: csi-controller
+      {{- if .Values.csi.enterprise.multiArray.enabled }}
+      annotations:
+        # The registry is read once at startup, so a change must roll the pods.
+        checksum/trusted-arrays: {{ .Values.csi.enterprise.multiArray.trustedArrays | toJson | sha256sum }}
+      {{- end }}
     spec:
       serviceAccountName: {{ include "cosi-driver-qumulo.csiControllerServiceAccountName" . }}
       automountServiceAccountToken: false
@@ -39,8 +86,10 @@ spec:
                     {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 20 }}
                     app.kubernetes.io/component: csi-controller
       securityContext:
+        {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
         fsGroup: 65532
         fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.imagePullSecrets }}
@@ -57,7 +106,8 @@ spec:
             - --leader-election-namespace=$(POD_NAMESPACE)
             - --extra-create-metadata=true
             - --feature-gates=VolumeAttributesClass=false
-            - --timeout=120s
+            - {{ printf "--enable-capacity=%t" .Values.csi.storageCapacity }}
+            - {{ printf "--timeout=%s" .Values.csi.controller.provisionerTimeout }}
             - --worker-threads=10
           env:
             - name: POD_NAMESPACE
@@ -72,14 +122,49 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi
             - name: kube-api-access
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
+        {{- if .Values.csi.snapshots.enabled }}
+        - name: csi-snapshotter
+          image: {{ .Values.csi.snapshots.image }}
+          args:
+            - --v=2
+            - --csi-address=/csi/csi.sock
+            - --leader-election=true
+            - --leader-election-namespace=$(POD_NAMESPACE)
+            - {{ printf "--timeout=%s" .Values.csi.controller.snapshotterTimeout }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            {{- toYaml .Values.csi.controller.sidecarResources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
+            runAsUser: 65532
+            runAsGroup: 65532
+            {{- end }}
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        {{- end }}
         - name: csi-resizer
           image: {{ .Values.csi.controller.resizerImage }}
           args:
@@ -102,8 +187,10 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi
@@ -129,15 +216,16 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi
         - name: qumulo-csi-controller
           image: {{ include "cosi-driver-qumulo.csiImage" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/qumulo-csi-driver"]
           args:
             - --mode=controller
             - --driver-address=unix:///csi/csi.sock
@@ -153,10 +241,99 @@ spec:
           env:
             - name: QUMULO_CSI_DRIVER_NAME
               value: {{ .Values.csi.driverName | quote }}
+            - name: QUMULO_CSI_STATE_DIR
+              value: /var/lib/qumulo-csi
+            {{- if .Values.qumulo.policyIfMatchVerified }}
+            - name: QUMULO_POLICY_IF_MATCH_VERIFIED
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.debugReflection }}
+            - name: QUMULO_CSI_DEBUG_REFLECTION
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.enterprise.journal.enabled }}
+            - name: QUMULO_CSI_ENABLE_JOURNAL
+              value: "true"
+            {{- with .Values.csi.enterprise.journal.remoteDir }}
+            - name: QUMULO_CSI_JOURNAL_REMOTE_DIR
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.csi.enterprise.dataset.enabled }}
+            - name: QUMULO_CSI_ENABLE_DATASET
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.enterprise.multiArray.enabled }}
+            - name: QUMULO_CSI_ENABLE_MULTI_ARRAY
+              value: "true"
+            - name: QUMULO_CSI_TRUSTED_ARRAYS_FILE
+              value: /etc/qumulo/trusted-arrays/trusted-arrays.json
+            {{- end }}
+            {{- with .Values.csi.floatingIPs }}
+            # The controller signs one of these addresses into each new volume
+            # handle. Nodes get the same list and refuse any other address except
+            # the static data server, which volumes older than the pool use.
+            - name: QUMULO_CSI_FLOATING_IPS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if .Values.metrics.showback.enabled }}
+            - name: QUMULO_CSI_ENABLE_SHOWBACK
+              value: "true"
+            {{- end }}
             - name: QUMULO_CA_FILE
               value: {{ .Values.csi.caFile | quote }}
             - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
               value: {{ .Values.csi.insecureSkipTLSVerify | quote }}
+            - name: QUMULO_CSI_HANDLE_KEY_ID
+              value: {{ .Values.csi.handleKeyId | quote }}
+            # Controller HTTP metrics/readiness listener. Bind non-loopback so
+            # kubelet's httpGet /readyz readinessProbe can reach it.
+            - name: QUMULO_CSI_METRICS_ADDRESS
+              value: {{ printf ":%v" .Values.csi.controller.metricsPort | quote }}
+            {{- if .Values.csi.previousHandleKeySecret }}
+            - name: QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE
+              value: /etc/qumulo/handle-key-previous/key
+            {{- if .Values.csi.previousHandleKeyId }}
+            - name: QUMULO_CSI_HANDLE_PREVIOUS_KEY_ID
+              value: {{ .Values.csi.previousHandleKeyId | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.csi.nextHandleKeySecret }}
+            - name: QUMULO_CSI_HANDLE_NEXT_KEY_FILE
+              value: /etc/qumulo/handle-key-next/key
+            {{- if .Values.csi.nextHandleKeyId }}
+            - name: QUMULO_CSI_HANDLE_NEXT_KEY_ID
+              value: {{ .Values.csi.nextHandleKeyId | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.csi.handleVerificationKeySecrets }}
+            - name: QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES
+              value: {{ include "cosi-driver-qumulo.handleVerificationKeyFiles" $ | quote }}
+            {{- end }}
+            {{- if .Values.csi.tracing.enabled }}
+            - name: QUMULO_CSI_ENABLE_TRACING
+              value: "true"
+            - name: QUMULO_CSI_TRACE_EXPORTER
+              value: {{ .Values.csi.tracing.exporter | quote }}
+            {{- include "cosi-driver-qumulo.telemetryEnv" . | nindent 12 }}
+            {{- end }}
+            {{- include "cosi-driver-qumulo.restResilienceEnv" . | nindent 12 }}
+            # Gate driver snapshot capability to match the sidecar:
+            # rendered always ("false" by default) so disabling the
+            # snapshotter also stops advertising/creating snapshots.
+            - name: QUMULO_CSI_SNAPSHOTS_ENABLED
+              value: {{ ternary "true" "false" .Values.csi.snapshots.enabled | quote }}
+            {{- if .Values.csi.snapshots.enabled }}
+            # Bound for the detached background restore copy (provisioner
+            # retries join it). Rendered only with snapshots enabled so
+            # the snapshots-off render is unchanged.
+            - name: QUMULO_CSI_RESTORE_TIMEOUT
+              value: {{ .Values.csi.snapshots.restoreTimeout | quote }}
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.csi.controller.metricsPort }}
+              protocol: TCP
           livenessProbe:
             exec:
               command:
@@ -172,15 +349,9 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 5
           readinessProbe:
-            exec:
-              command:
-                - wget
-                - -q
-                - -T
-                - "3"
-                - -O
-                - /dev/null
-                - http://127.0.0.1:9808/healthz
+            httpGet:
+              path: /readyz
+              port: {{ .Values.csi.controller.metricsPort }}
             initialDelaySeconds: 3
             periodSeconds: 10
             timeoutSeconds: 3
@@ -192,8 +363,10 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi
@@ -203,6 +376,34 @@ spec:
             - name: handle-key
               mountPath: /etc/qumulo/handle-key
               readOnly: true
+            - name: state
+              mountPath: /var/lib/qumulo-csi
+            {{- if .Values.csi.enterprise.multiArray.enabled }}
+            - name: trusted-arrays
+              mountPath: /etc/qumulo/trusted-arrays
+              readOnly: true
+            {{- end }}
+            {{- if .Values.csi.nextHandleKeySecret }}
+            - name: next-handle-key
+              mountPath: /etc/qumulo/handle-key-next
+              readOnly: true
+            {{- end }}
+            {{- range $index, $secret := .Values.csi.handleVerificationKeySecrets }}
+            - name: verification-key-{{ $index }}
+              mountPath: /etc/qumulo/handle-verification-keys/{{ $index }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.csi.previousHandleKeySecret }}
+            - name: previous-handle-key
+              mountPath: /etc/qumulo/handle-key-previous
+              readOnly: true
+            {{- end }}
+            {{- if .Values.csi.caFile }}
+            - name: qumulo-ca
+              mountPath: {{ .Values.csi.caFile }}
+              subPath: ca.crt
+              readOnly: true
+            {{- end }}
       volumes:
         - name: socket
           emptyDir: {}
@@ -214,6 +415,59 @@ spec:
           secret:
             secretName: {{ .Values.csi.handleKeySecret }}
             defaultMode: 0440
+        - name: state
+          {{- if .Values.csi.controller.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (include "cosi-driver-qumulo.csiStateClaimName" .) .Values.csi.controller.persistence.existingClaim }}
+          {{- else }}
+          # Private to each pod. Local journal/dataset state cannot reach this
+          # branch. Snapshot fence records can: the driver checks them against
+          # the array before they block a volume deletion.
+          emptyDir:
+            sizeLimit: 64Mi
+          {{- end }}
+        {{- if .Values.csi.enterprise.multiArray.enabled }}
+        - name: trusted-arrays
+          configMap:
+            name: {{ include "cosi-driver-qumulo.csiTrustedArraysName" . }}
+        {{- end }}
+        {{- if .Values.csi.nextHandleKeySecret }}
+        - name: next-handle-key
+          secret:
+            secretName: {{ .Values.csi.nextHandleKeySecret }}
+            defaultMode: 0440
+        {{- end }}
+        {{- range $index, $secret := .Values.csi.handleVerificationKeySecrets }}
+        - name: verification-key-{{ $index }}
+          secret:
+            secretName: {{ $secret | quote }}
+            defaultMode: 0440
+            items:
+              - key: key
+                path: key
+        {{- end }}
+        {{- if .Values.csi.previousHandleKeySecret }}
+        - name: previous-handle-key
+          secret:
+            secretName: {{ .Values.csi.previousHandleKeySecret }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.csi.caFile }}
+        - name: qumulo-ca
+          {{- if .Values.csi.caConfigMapName }}
+          configMap:
+            name: {{ .Values.csi.caConfigMapName }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+          {{- else }}
+          secret:
+            secretName: {{ .Values.csi.caSecretName }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+          {{- end }}
+        {{- end }}
         - name: kube-api-access
           projected:
             defaultMode: 0444

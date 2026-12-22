@@ -97,8 +97,20 @@ func (c *Connection) ListAccessKeys(ctx context.Context, user string) ([]AccessK
 // tombstoned identity.
 func (c *Connection) ListAccessKeysByOwner(ctx context.Context, username, authID string) ([]AccessKey, error) {
 	if authID != "" {
-		keys, err := c.ListAccessKeys(ctx, authID)
+		// Core 7.11 resolves ?user= as an identity reference, so the bare
+		// auth_id returns 404 while ?user=auth_id:<id> selects the identity.
+		// Older releases accept the bare auth_id; fall back to it, then to
+		// the full listing, on any 4xx.
+		keys, err := c.ListAccessKeys(ctx, "auth_id:"+authID)
+		if api, ok := AsAPIError(err); ok && api.StatusCode >= 400 && api.StatusCode < 500 {
+			keys, err = c.ListAccessKeys(ctx, authID)
+		}
 		if err == nil {
+			for _, k := range keys {
+				if k.Owner.AuthID != authID || k.AccessKeyID == "" {
+					return nil, fmt.Errorf("%w: key listing did not confirm the requested owner", ErrGrantRecord)
+				}
+			}
 			return keys, nil
 		}
 		if api, ok := AsAPIError(err); !ok || api.StatusCode < 400 || api.StatusCode >= 500 {

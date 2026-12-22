@@ -1,3 +1,26 @@
+{{- if and .Values.qumulo.allowUnconditionalPolicyWrites (ne (.Values.replicaCount | int) 1) }}
+{{- fail "qumulo.allowUnconditionalPolicyWrites=true performs bucket-policy writes without an ETag and requires exactly one COSI driver replica; set replicaCount=1 (or disable the opt-in)" }}
+{{- end }}
+{{- $cosiState := or .Values.cosi.grantRotation.enabled .Values.cosi.grantSecretStore.enabled .Values.cosi.audit.enabled }}
+{{- if and (not .Values.cosi.enabled) $cosiState }}
+{{- fail "COSI grant rotation, grant secret storage, and audit require cosi.enabled=true" }}
+{{- end }}
+{{- if and $cosiState (not .Values.cosi.persistence.enabled) }}
+{{- fail "COSI grant rotation, grant secret storage, and audit require durable state: set cosi.persistence.enabled=true (a PVC); emptyDir is not permitted" }}
+{{- end }}
+{{- if and .Values.cosi.audit.enabled (not .Values.cosi.audit.signingKeySecret) }}
+{{- fail "cosi.audit.enabled=true requires cosi.audit.signingKeySecret naming an existing Secret with a `key` entry" }}
+{{- end }}
+{{- if and .Values.cosi.tracing.enabled (eq .Values.cosi.tracing.exporter "otlp") (not (or .Values.telemetry.otlpEndpoint .Values.telemetry.otlpTracesEndpoint)) }}
+{{- fail "cosi.tracing.exporter=otlp requires telemetry.otlpEndpoint or telemetry.otlpTracesEndpoint" }}
+{{- end }}
+{{- if .Values.cosi.enabled }}
+{{- if ne (.Values.replicaCount | int) 1 }}
+{{- fail "the COSI Deployment must run exactly one replica with strategy Recreate: the v0.2.2 objectstorage-sidecar unconditionally elects its own Lease and the driver shares that single Lease; set replicaCount=1" }}
+{{- end }}
+{{- if and .Values.leaderElection.enabled (ne .Values.leaderElection.leaseName (include "cosi-driver-qumulo.sidecarLeaseName" .)) }}
+{{- fail (printf "leaderElection.leaseName %q must match the v0.2.2 sidecar Lease %q (derived from driverName) so the sidecar and driver share one Lease instead of two independent Leases" .Values.leaderElection.leaseName (include "cosi-driver-qumulo.sidecarLeaseName" .)) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,6 +29,8 @@ metadata:
     {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "cosi-driver-qumulo.selectorLabels" . | nindent 6 }}
@@ -15,10 +40,16 @@ spec:
         {{- include "cosi-driver-qumulo.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "cosi-driver-qumulo.serviceAccountName" . }}
+      # Both containers need an explicitly projected API token: the sidecar
+      # always elects its fixed single Lease, and the driver shares that Lease
+      # when leaderElection.enabled=true (mounting kube-api-access into the
+      # driver below). Automatic token automount stays disabled.
       automountServiceAccountToken: false
       securityContext:
+        {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
         fsGroup: 65532
         fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.imagePullSecrets }}
@@ -39,8 +70,10 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /var/lib/cosi
@@ -64,6 +97,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Holder identity shared with the sidecar (os.Hostname = pod name)
+            # so both electors participate in the same single Lease.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: QUMULO_ENDPOINT
               value: {{ .Values.qumulo.endpoint | quote }}
             - name: QUMULO_REST_PORT
@@ -76,6 +115,96 @@ spec:
               value: {{ .Values.qumulo.basePath | quote }}
             - name: QUMULO_VERSION_FLOOR
               value: {{ .Values.qumulo.versionFloor | quote }}
+            {{- if .Values.qumulo.caFile }}
+            - name: QUMULO_CA_FILE
+              value: {{ .Values.qumulo.caFile | quote }}
+            {{- end }}
+            - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
+              value: {{ .Values.qumulo.insecureSkipTLSVerify | quote }}
+            - name: QUMULO_POLICY_IF_MATCH_VERIFIED
+              value: {{ .Values.qumulo.policyIfMatchVerified | quote }}
+            - name: QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES
+              value: {{ .Values.qumulo.allowUnconditionalPolicyWrites | quote }}
+            - name: QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP
+              value: {{ .Values.qumulo.allowTokenPasswordOverlap | quote }}
+            - name: QUMULO_LEADER_ELECTION
+              value: {{ .Values.leaderElection.enabled | quote }}
+            - name: QUMULO_LEADER_ELECTION_LEASE_NAME
+              value: {{ .Values.leaderElection.leaseName | quote }}
+            - name: QUMULO_LEADER_ELECTION_NAMESPACE
+              value: {{ default .Release.Namespace .Values.leaderElection.namespace | quote }}
+            {{- with .Values.leaderElection.identity }}
+            - name: QUMULO_LEADER_ELECTION_IDENTITY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.leaderElection.leaseDuration }}
+            - name: QUMULO_LEADER_ELECTION_LEASE_DURATION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.leaderElection.renewDeadline }}
+            - name: QUMULO_LEADER_ELECTION_RENEW_DEADLINE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.leaderElection.retryPeriod }}
+            - name: QUMULO_LEADER_ELECTION_RETRY_PERIOD
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.qumulo.credentialsSecretName }}
+            - name: QUMULO_CREDENTIALS_SECRET_NAME
+              value: {{ .Values.qumulo.credentialsSecretName | quote }}
+            {{- end }}
+            {{- if .Values.qumulo.credentialsSecretNamespace }}
+            - name: QUMULO_CREDENTIALS_SECRET_NAMESPACE
+              value: {{ .Values.qumulo.credentialsSecretNamespace | quote }}
+            {{- end }}
+            {{- if .Values.cosi.requireGrantKey }}
+            - name: QUMULO_COSI_REQUIRE_GRANT_KEY
+              value: "true"
+            {{- end }}
+            {{- if .Values.cosi.grpcReflection }}
+            - name: QUMULO_COSI_ENABLE_GRPC_REFLECTION
+              value: "true"
+            {{- end }}
+            {{- with .Values.cosi.legacyBucketBindings }}
+            - name: QUMULO_LEGACY_BUCKET_BINDINGS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.qumulo.secretNamespaces }}
+            - name: QUMULO_SECRET_NAMESPACES
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if .Values.cosi.grantRotation.enabled }}
+            - name: QUMULO_COSI_ENABLE_GRANT_ROTATION
+              value: "true"
+            - name: QUMULO_COSI_GRANT_ROTATION_STATE_DIR
+              value: /var/lib/qumulo-cosi/grant-rotation
+            {{- end }}
+            {{- if .Values.cosi.grantSecretStore.enabled }}
+            - name: QUMULO_COSI_GRANT_SECRET_FILE_DIR
+              value: /var/lib/qumulo-cosi/grants
+            {{- end }}
+            {{- if .Values.cosi.guardrails.enabled }}
+            - name: QUMULO_COSI_ENABLE_GUARDRAILS
+              value: "true"
+            - name: QUMULO_COSI_GUARDRAIL_PROFILE
+              value: {{ .Values.cosi.guardrails.profile | quote }}
+            {{- end }}
+            {{- if .Values.cosi.audit.enabled }}
+            - name: QUMULO_COSI_ENABLE_AUDIT
+              value: "true"
+            - name: QUMULO_COSI_AUDIT_FILE
+              value: /var/lib/qumulo-cosi/audit
+            - name: QUMULO_COSI_AUDIT_SIGNING_KEY_FILE
+              value: /etc/qumulo/audit-signing-key/key
+            {{- end }}
+            {{- if .Values.cosi.tracing.enabled }}
+            - name: QUMULO_COSI_ENABLE_TRACING
+              value: "true"
+            - name: QUMULO_COSI_TRACE_EXPORTER
+              value: {{ .Values.cosi.tracing.exporter | quote }}
+            {{- include "cosi-driver-qumulo.telemetryEnv" . | nindent 12 }}
+            {{- end }}
+            {{- include "cosi-driver-qumulo.restResilienceEnv" . | nindent 12 }}
           {{- if .Values.metrics.enabled }}
           ports:
             - name: metrics
@@ -89,7 +218,7 @@ spec:
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: metrics
             initialDelaySeconds: 2
             periodSeconds: 10
@@ -102,14 +231,32 @@ spec:
             - name: credentials
               mountPath: /etc/qumulo/credentials
               readOnly: true
+            {{- if .Values.cosi.persistence.enabled }}
+            - name: cosi-state
+              mountPath: /var/lib/qumulo-cosi
+            {{- end }}
+            {{- if .Values.cosi.audit.enabled }}
+            - name: audit-signing-key
+              mountPath: /etc/qumulo/audit-signing-key
+              readOnly: true
+            {{- end }}
+            {{- if .Values.leaderElection.enabled }}
+            # Required for the driver's shared Lease election (the pod disables
+            # automatic service-account token mounts).
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            {{- if not (eq (include "cosi-driver-qumulo.omitFixedIDs" .) "true") }}
             runAsUser: 65532
             runAsGroup: 65532
+            {{- end }}
       volumes:
         - name: socket
           emptyDir: {}
@@ -117,6 +264,20 @@ spec:
           secret:
             secretName: {{ .Values.qumulo.existingSecret }}
             defaultMode: 0440
+        {{- if .Values.cosi.persistence.enabled }}
+        - name: cosi-state
+          persistentVolumeClaim:
+            claimName: {{ default (include "cosi-driver-qumulo.cosiStateClaimName" .) .Values.cosi.persistence.existingClaim }}
+        {{- end }}
+        {{- if .Values.cosi.audit.enabled }}
+        - name: audit-signing-key
+          secret:
+            secretName: {{ .Values.cosi.audit.signingKeySecret }}
+            defaultMode: 0440
+            items:
+              - key: key
+                path: key
+        {{- end }}
         - name: kube-api-access
           projected:
             defaultMode: 0444
@@ -148,3 +309,4 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}

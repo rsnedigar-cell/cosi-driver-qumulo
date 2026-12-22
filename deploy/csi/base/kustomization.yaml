@@ -1,0 +1,53 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: qumulo-cosi
+# Shared CSI base for deploy/csi (default, snapshots off) and
+# deploy/csi/snapshots (../base + snapshot RBAC + sidecar patch). This file
+# owns the CSI release image tag (newTag below): `kustomize edit set image`
+# run in deploy/csi/base rewrites it, and the release-tag check in
+# .github/workflows/ci.yaml reads it here. Renders 13 objects; the
+# snapshots overlay adds 2 RBAC objects (15 total, sidecar is a patch).
+# Namespace ownership lives in deploy/namespace.yaml (separate bootstrap):
+# deleting this overlay must not erase COSI or the handle-signing Secret.
+resources:
+  - configmap.yaml
+  - rbac.yaml
+  - csidriver.yaml
+  - controller.yaml
+  - controller-pdb.yaml
+  - node.yaml
+  - storageclasses.yaml
+images:
+  - name: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
+    newTag: "1.0.0-csi"
+replacements:
+  - source:
+      kind: ConfigMap
+      name: qumulo-csi-config
+      fieldPath: data.QUMULO_CSI_ALLOWED_NETWORKS
+    targets:
+      - select:
+          kind: StorageClass
+          name: qumulo-nfs
+        fieldPaths:
+          - parameters.allowedNetworks
+      - select:
+          kind: StorageClass
+          name: qumulo-smb
+        fieldPaths:
+          - parameters.allowedNetworks
+  - source:
+      kind: ConfigMap
+      name: qumulo-csi-config
+      fieldPath: data.QUMULO_CSI_BASE_PATH
+    targets:
+      - select:
+          kind: StorageClass
+          name: qumulo-nfs
+        fieldPaths:
+          - parameters.basePath
+      - select:
+          kind: StorageClass
+          name: qumulo-smb
+        fieldPaths:
+          - parameters.basePath

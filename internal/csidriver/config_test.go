@@ -1,6 +1,10 @@
 package csidriver
 
 import (
+	"bytes"
+	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -63,6 +67,8 @@ func TestParseVolumeOptionsRejectsUnknownAndUnsafePathParameters(t *testing.T) {
 	tests := []map[string]string{
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "deleteDat": "false"},
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "basePath": "/safe/../other"},
+		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "basePath": "/safe/.CSI-restore-a/private"},
+		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "basePath": "/safe/.csi-snapshot-1-2"},
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "basePath": "/safe\n"},
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "nfsExportPrefix": "relative"},
 		{"protocol": "nfs", "allowedNetworks": "10.0.0.0/8", "nfsExportPrefix": "/safe/../other"},
@@ -213,5 +219,295 @@ func TestVolumeResourceNameDeterministicAndBounded(t *testing.T) {
 	right := volumeResourceName("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa106464")
 	if left == right {
 		t.Fatalf("distinct CSI names collapsed to backend resource %q", left)
+	}
+}
+
+func TestNodeConfigOmitsControllerSettings(t *testing.T) {
+	t.Setenv("QUMULO_CSI_MODE", "node")
+	t.Setenv("QUMULO_ENDPOINT", "q.example")
+	t.Setenv("NODE_ID", "node-a")
+	t.Setenv("QUMULO_CSI_BASE_PATH", "invalid")
+	t.Setenv("QUMULO_CSI_ALLOWED_NETWORKS", "not-a-network")
+	t.Setenv("QUMULO_CREDENTIALS_DIR", "/controller-only")
+	t.Setenv("QUMULO_CA_FILE", "/controller-ca")
+	t.Setenv("QUMULO_INSECURE_SKIP_TLS_VERIFY", "true")
+	cfg := ConfigFromEnv("test")
+	cfg.HandleKey = testHandleKey
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BasePath != "" || cfg.VersionFloor != "" || cfg.CredentialsDir != "" || cfg.CAFile != "" || cfg.InsecureSkipTLSVerify || len(cfg.DefaultAllowedNetworks) != 0 {
+		t.Fatalf("node retained controller settings: %#v", cfg)
+	}
+	if cfg.Endpoint != "q.example" || cfg.DataServer != "q.example" || cfg.RESTPort != "8000" {
+		t.Fatalf("node lost signed-handle trust boundary: %#v", cfg)
+	}
+}
+
+func TestNodeConfigStartsCleanlyWithoutHandleKey(t *testing.T) {
+	t.Setenv("QUMULO_CSI_MODE", "node")
+	t.Setenv("QUMULO_ENDPOINT", "q.example")
+	t.Setenv("NODE_ID", "node-a")
+	t.Setenv("QUMULO_CSI_HANDLE_KEY", "")
+	t.Setenv("QUMULO_CSI_HANDLE_KEY_FILE", filepath.Join(t.TempDir(), "missing-key"))
+	t.Setenv("QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE", filepath.Join(t.TempDir(), "missing-previous-key"))
+	cfg := ConfigFromEnv("test")
+	if len(cfg.HandleKey) != 0 || len(cfg.PreviousHandleKey) != 0 {
+		t.Fatalf("node config unexpectedly loaded keys: %#v", cfg)
+	}
+	if err := cfg.LoadHandleKey(); err != nil {
+		t.Fatalf("node mode required a missing handle key: %v", err)
+	}
+	if len(cfg.HandleKey) != 0 {
+		t.Fatalf("node mode loaded a key from a missing file: %q", cfg.HandleKey)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("keyless node config rejected: %v", err)
+	}
+	// An empty key file is also treated as absent in node mode.
+	emptyFile := filepath.Join(t.TempDir(), "empty-key")
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.HandleKeyFile = emptyFile
+	if err := cfg.LoadHandleKey(); err != nil {
+		t.Fatalf("node mode rejected empty key file: %v", err)
+	}
+	if len(cfg.HandleKey) != 0 {
+		t.Fatal("node mode invented a key from an empty file")
+	}
+}
+
+func TestControllerConfigStillRequiresActiveHandleKey(t *testing.T) {
+	t.Setenv("QUMULO_CSI_MODE", "controller")
+	t.Setenv("QUMULO_ENDPOINT", "q.example")
+	t.Setenv("QUMULO_CSI_HANDLE_KEY_FILE", filepath.Join(t.TempDir(), "missing-key"))
+	cfg := ConfigFromEnv("test")
+	if err := cfg.LoadHandleKey(); err == nil {
+		t.Fatal("controller accepted a missing handle key file")
+	}
+	cfg = validControllerConfig()
+	cfg.HandleKey = nil
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("controller without an active handle key validated")
+	}
+}
+
+func TestNodeConfigLoadsLegacyKeyForVerificationWhenPresent(t *testing.T) {
+	key := []byte(strings.Repeat("k", 32))
+	dir := t.TempDir()
+	keyFile := filepath.Join(dir, "key")
+	if err := os.WriteFile(keyFile, key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUMULO_CSI_MODE", "node")
+	t.Setenv("QUMULO_ENDPOINT", "q.example")
+	t.Setenv("NODE_ID", "node-a")
+	t.Setenv("QUMULO_CSI_HANDLE_KEY", "")
+	t.Setenv("QUMULO_CSI_HANDLE_KEY_FILE", keyFile)
+	cfg := ConfigFromEnv("test")
+	if err := cfg.LoadHandleKey(); err != nil {
+		t.Fatal(err)
+	}
+	if string(cfg.HandleKey) != string(key) {
+		t.Fatalf("legacy node key not loaded: %q", cfg.HandleKey)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfigFromEnvLoadsDualKeysAndIDs(t *testing.T) {
+	clearHandleKeyIDHints()
+	t.Cleanup(clearHandleKeyIDHints)
+	active := strings.Repeat("a", 32)
+	previous := strings.Repeat("p", 32)
+	previousFileKey := strings.Repeat("f", 32)
+	dir := t.TempDir()
+	previousFile := filepath.Join(dir, "previous-key")
+	if err := os.WriteFile(previousFile, []byte(previousFileKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUMULO_CSI_MODE", "controller")
+	t.Setenv("QUMULO_ENDPOINT", "q.example")
+	t.Setenv("QUMULO_CSI_HANDLE_KEY", active)
+	t.Setenv("QUMULO_CSI_HANDLE_KEY_ID", "active-2026")
+	t.Setenv("QUMULO_CSI_HANDLE_PREVIOUS_KEY", previous)
+	t.Setenv("QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE", previousFile)
+	t.Setenv("QUMULO_CSI_HANDLE_PREVIOUS_KEY_ID", "previous-2025")
+	cfg := ConfigFromEnv("test")
+	if string(cfg.HandleKey) != active || cfg.HandleKeyID != "active-2026" {
+		t.Fatalf("active key env parsing: %#v", cfg)
+	}
+	if string(cfg.PreviousHandleKey) != previous || cfg.PreviousHandleKeyID != "previous-2025" {
+		t.Fatalf("previous key env parsing: %#v", cfg)
+	}
+	if cfg.PreviousHandleKeyFile != previousFile || len(cfg.PreviousHandleKeyFiles) != 1 || cfg.PreviousHandleKeyFiles[0] != previousFile {
+		t.Fatalf("previous key file env parsing: %#v", cfg)
+	}
+	if err := cfg.LoadHandleKey(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// Both direct and file-backed previous keys verify.
+	foundDirect, foundFile := false, false
+	for _, key := range configuredHandleKeys(cfg) {
+		if string(key.key) == previous {
+			foundDirect = true
+		}
+		if string(key.key) == previousFileKey {
+			foundFile = true
+		}
+	}
+	if !foundDirect || !foundFile {
+		t.Fatalf("previous keys missing from verification set: direct=%t file=%t", foundDirect, foundFile)
+	}
+	// New handles use the active key ID; old handles with no key ID remain
+	// verifiable after rotation.
+	h := volumeHandle{Protocol: protocolNFS, Endpoint: "q.example", RESTPort: "8000", Server: "q.example", FSPath: "/vol/a", DirectoryID: "d", ResourceID: "r", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}
+	id, err := h.encode(cfg.HandleKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(id, "qv1:active-2026.") {
+		t.Fatalf("active key ID not applied to new handle: %q", id)
+	}
+	if _, err := decodeVolumeHandle(id, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfigRejectsInvalidHandleKeyIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{"active", Config{Name: DefaultDriverName, Mode: "controller", Address: DefaultControllerAddr, Endpoint: "q.example", BasePath: "/k8s", HandleKey: testHandleKey, HandleKeyID: "bad id!"}},
+		{"previous", Config{Name: DefaultDriverName, Mode: "controller", Address: DefaultControllerAddr, Endpoint: "q.example", BasePath: "/k8s", HandleKey: testHandleKey, PreviousHandleKey: []byte(strings.Repeat("o", 32)), PreviousHandleKeyID: strings.Repeat("x", 33)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatal("invalid handle key ID accepted")
+			}
+		})
+	}
+	if _, err := (volumeHandle{Protocol: protocolNFS, Endpoint: "q.example", RESTPort: "8000", Server: "q.example", FSPath: "/vol/a", DirectoryID: "d", ResourceID: "r", ResourceName: "/exports/a", SpecFingerprint: testSpecFingerprint, NFSVersion: "4.1"}).encode(testHandleKey, "bad id"); err == nil {
+		t.Fatal("invalid key ID was encoded")
+	}
+}
+
+func TestEndpointHostAndRESTPortHandleIPv6(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint string
+		wantHost string
+		wantPort string
+	}{
+		{"2001:db8::1", "2001:db8::1", "8000"},
+		{"2001:db8::1", "2001:db8::1", "9443"},
+		{"[2001:db8::1]", "2001:db8::1", "8000"},
+		{"https://[2001:db8::1]:8000", "2001:db8::1", "8000"},
+		{"https://[2001:db8::1]:8443", "2001:db8::1", "8443"},
+		{"https://2001:db8::1", "2001:db8::1", "8000"},
+	} {
+		if got := endpointHost(tc.endpoint); got != tc.wantHost {
+			t.Fatalf("endpointHost(%q)=%q want %q", tc.endpoint, got, tc.wantHost)
+		}
+		fallback := "8000"
+		if strings.HasSuffix(tc.endpoint, "2001:db8::1") && tc.wantPort == "9443" {
+			fallback = tc.wantPort
+		}
+		port, err := configuredRESTPort(tc.endpoint, fallback)
+		if err != nil {
+			t.Fatalf("configuredRESTPort(%q, %q): %v", tc.endpoint, fallback, err)
+		}
+		if port != tc.wantPort {
+			t.Fatalf("configuredRESTPort(%q, %q)=%q want %q", tc.endpoint, fallback, port, tc.wantPort)
+		}
+	}
+	cfg := Config{
+		Name: DefaultDriverName, Mode: "controller", Address: DefaultControllerAddr,
+		Endpoint: "2001:db8::1", BasePath: "/k8s", HandleKey: testHandleKey,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("bare IPv6 endpoint rejected: %v", err)
+	}
+	if cfg.DataServer != "2001:db8::1" || cfg.RESTPort != "8000" {
+		t.Fatalf("bare IPv6 endpoint normalized wrongly: server=%q port=%q", cfg.DataServer, cfg.RESTPort)
+	}
+}
+
+func TestConfigFromEnvLoadsEd25519VerifyKeyNextKeyAndLegacyOptIn(t *testing.T) {
+	clearHandleKeyIDHints()
+	t.Cleanup(clearHandleKeyIDHints)
+	activeKey := []byte(strings.Repeat("a", 32))
+	nextKey := strings.Repeat("n", 32)
+	publicKey := deriveHandleVerifyPublicKey(activeKey)
+	dir := t.TempDir()
+	nextKeyFile := filepath.Join(dir, "next-key")
+	if err := os.WriteFile(nextKeyFile, []byte(nextKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUMULO_CSI_MODE", "node")
+	t.Setenv("QUMULO_CSI_ENDPOINT_FOR_TEST", "")
+	t.Setenv("QUMULO_ENDPOINT", "q.example")
+	t.Setenv("NODE_ID", "node-a")
+	t.Setenv("QUMULO_CSI_HANDLE_KEY", "")
+	t.Setenv("QUMULO_CSI_HANDLE_KEY_FILE", "")
+	t.Setenv("QUMULO_CSI_HANDLE_VERIFY_PUBKEY", base64.StdEncoding.EncodeToString(publicKey))
+	t.Setenv("QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE", "")
+	t.Setenv("QUMULO_CSI_HANDLE_NEXT_KEY", "")
+	t.Setenv("QUMULO_CSI_HANDLE_NEXT_KEY_FILE", nextKeyFile)
+	t.Setenv("QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES", "true")
+	cfg := ConfigFromEnv("test")
+	if err := cfg.LoadHandleKey(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cfg.HandleVerifyPubKey, publicKey) {
+		t.Fatalf("pubkey env not decoded: %x want %x", cfg.HandleVerifyPubKey, publicKey)
+	}
+	if string(cfg.NextHandleKey) != nextKey {
+		t.Fatalf("next key file not loaded: %q", cfg.NextHandleKey)
+	}
+	if !cfg.AllowUnverifiedNodeHandles {
+		t.Fatal("explicit legacy unverified-handle opt-in was not parsed")
+	}
+	if len(cfg.HandleKey) != 0 {
+		t.Fatalf("keyless node unexpectedly loaded HMAC key: %q", cfg.HandleKey)
+	}
+	// A pubkey file is also accepted (hex encoding here).
+	pubKeyFile := filepath.Join(dir, "verify-pub")
+	if err := os.WriteFile(pubKeyFile, []byte(base64.RawStdEncoding.EncodeToString(publicKey)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUMULO_CSI_HANDLE_VERIFY_PUBKEY", "")
+	t.Setenv("QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE", pubKeyFile)
+	cfg = ConfigFromEnv("test")
+	if err := cfg.LoadHandleKey(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cfg.HandleVerifyPubKey, publicKey) {
+		t.Fatalf("pubkey file not decoded: %x want %x", cfg.HandleVerifyPubKey, publicKey)
+	}
+	// Malformed public keys and short next keys are rejected.
+	short := Config{
+		Name: DefaultDriverName, Mode: "node", Address: DefaultControllerAddr,
+		Endpoint: "q.example", NodeID: "node-a", KubeletRoot: "/var/lib/kubelet",
+		StateDir: "/var/lib/qumulo-csi", HandleVerifyPubKey: []byte("not-a-key"),
+	}
+	if err := short.Validate(); err == nil {
+		t.Fatal("malformed verification public key accepted")
+	}
+	short.HandleVerifyPubKey = nil
+	short.NextHandleKey = []byte("short")
+	if err := short.Validate(); err == nil {
+		t.Fatal("short next handle key accepted")
 	}
 }

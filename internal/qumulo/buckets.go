@@ -73,8 +73,17 @@ func (c *Connection) CreateBucket(ctx context.Context, req CreateBucketRequest) 
 }
 
 func (c *Connection) ListBuckets(ctx context.Context) ([]Bucket, error) {
+	return c.listBuckets(ctx, true)
+}
+
+func (c *Connection) listBuckets(ctx context.Context, allowCache bool) ([]Bucket, error) {
 	var out bucketList
-	_, err := c.DoJSON(ctx, http.MethodGet, "/v1/s3/buckets/", nil, nil, nil, &out)
+	var err error
+	if allowCache {
+		_, err = c.DoJSON(ctx, http.MethodGet, "/v1/s3/buckets/", nil, nil, nil, &out)
+	} else {
+		_, err = c.doJSONStrict(ctx, http.MethodGet, "/v1/s3/buckets/", nil, nil, nil, &out)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +99,11 @@ func (c *Connection) GetBucket(ctx context.Context, name string) (*Bucket, error
 	if err == nil && out.Name != "" {
 		return &out, nil
 	}
-	all, lerr := c.ListBuckets(ctx)
+	// A bucket lookup is an ownership/adoption decision. Even though an
+	// informational ListBuckets call may use the inventory cache, this
+	// fallback must observe a concurrent delete/recreate and must never adopt a
+	// replacement from a stale cached listing.
+	all, lerr := c.listBuckets(ctx, false)
 	if lerr != nil {
 		// Listing is the authoritative lookup on Core versions whose direct
 		// GET always returns 405. Surface the listing failure (for example a

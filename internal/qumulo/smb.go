@@ -255,6 +255,9 @@ func (c *Connection) DeleteSMBShareIfExists(ctx context.Context, ref string) (bo
 			return false, err
 		}
 		target := current.IDOrName()
+		if !usableETag(current.ETag) {
+			return false, fmt.Errorf("%w: SMB share %q has no usable ETag", ErrConditionalWriteUnavailable, ref)
+		}
 		if err := c.DeleteSMBShare(ctx, target, current.ETag); err != nil {
 			if isAPINotFound(err) {
 				return false, nil
@@ -332,6 +335,9 @@ func (c *Connection) ensureSMBShare(ctx context.Context, desired SMBShareRequest
 		patch, changed := smbSharePatch(*current, desired)
 		if !changed {
 			return current, false, nil
+		}
+		if !usableETag(current.ETag) {
+			return nil, false, fmt.Errorf("%w: SMB share %q has no usable ETag", ErrConditionalWriteUnavailable, desired.ShareName)
 		}
 		updated, patchErr := c.PatchSMBShare(ctx, current.IDOrName(), patch, SMBShareWriteOptions{
 			AllowFSPathCreate: allowFSPathCreate,
@@ -545,6 +551,9 @@ func (c *Connection) ensureSMBShareV3Preview(ctx context.Context, desired SMBSha
 		patch, changed := smbShareV3Patch(*current, desired, allowFSPathCreate)
 		if !changed {
 			return current, false, nil
+		}
+		if !usableETag(current.ETag) {
+			return nil, false, fmt.Errorf("%w: SMB share %q has no usable ETag", ErrConditionalWriteUnavailable, desired.ShareName)
 		}
 		updated, patchErr := c.PatchSMBShareV3Preview(ctx, current.ID, patch, SMBShareWriteOptions{IfMatch: current.ETag})
 		if patchErr == nil {

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,12 +35,50 @@ const (
 	headerETag        = "ETag"
 )
 
+// DriverVersion overrides the version component of the default REST
+// User-Agent. Shipped entrypoints set it from their injected build version;
+// when empty it is derived from the module build info.
+var DriverVersion = ""
+
+// defaultUserAgent derives the REST User-Agent from the build version so it
+// does not drift from the shipped binary.
+func defaultUserAgent() string {
+	version := strings.TrimSpace(DriverVersion)
+	if version == "" {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			if v := strings.TrimSpace(info.Main.Version); v != "" && v != "(devel)" {
+				version = strings.TrimPrefix(v, "v")
+			}
+		}
+	}
+	if version == "" {
+		version = "dev"
+	}
+	return "cosi-driver-qumulo/" + version
+}
+
 // Credentials authenticates the driver to the Qumulo REST API.
 type Credentials struct {
-	Token    string
-	Username string
-	Password string
+	Token    string `json:"-"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"-"`
+	GrantKey string `json:"-"` // optional, independent COSI replay encryption material
 }
+
+// String deliberately exposes only credential presence, never secret bytes.
+// It also protects accidental structured-log formatting of a Credentials value.
+func (c Credentials) String() string {
+	redact := func(value string) string {
+		if value == "" {
+			return ""
+		}
+		return redactedCredential
+	}
+	return fmt.Sprintf("{Token:%s Username:%q Password:%s GrantKey:%s}", redact(c.Token), c.Username, redact(c.Password), redact(c.GrantKey))
+}
+
+// GoString protects %#v formatting as well as %v/%s formatting.
+func (c Credentials) GoString() string { return c.String() }
 
 func (c Credentials) HasToken() bool { return strings.TrimSpace(c.Token) != "" }
 func (c Credentials) HasPassword() bool {
@@ -62,6 +101,27 @@ type DialConfig struct {
 	UserAgent   string
 	Timeout     time.Duration
 	Logger      *slog.Logger
+	// PolicyIfMatchVerified means the operator tested stale-write rejection
+	// on this Core build. An ETag alone does not establish enforcement. When
+	// false, NewConnection also honors QUMULO_POLICY_IF_MATCH_VERIFIED so CSI
+	// and COSI connection paths share the same opt-in and journal CAS gate.
+	PolicyIfMatchVerified bool
+	// AllowUnconditionalPolicyWrites permits bucket-policy mutations when Core
+	// supplies no ETag or ignores If-Match. It is safe only when this process
+	// is the single coordinated writer of driver-managed bucket policies (one
+	// leader-elected replica and no external policy editors). Leave false to
+	// fail closed.
+	AllowUnconditionalPolicyWrites bool
+
+	// Optional REST resilience. Every field defaults to disabled so existing
+	// DialConfig literals keep the historical behaviour. When left zero,
+	// NewConnection also reads the QUMULO_REST_* environment switches.
+	EnableCache     bool
+	Cache           CacheConfig
+	EnableBreaker   bool
+	Breaker         BreakerConfig
+	EnableAdmission bool
+	Admission       AdmissionConfig
 }
 
 // Connection is a concurrent-safe Qumulo REST client.
@@ -77,9 +137,19 @@ type Connection struct {
 	loginFlight *loginCall
 	version     string
 	s3settings  *S3Settings
-	// aclMu serializes filesystem-ACL read-modify-write cycles so
-	// concurrent grants/revokes cannot drop each other's ACEs.
-	aclMu sync.Mutex
+
+	// allowUnconditionalPolicyWrites mirrors DialConfig; see there.
+	policyIfMatchVerified          bool
+	allowUnconditionalPolicyWrites bool
+	// policyValidatorsIneffective is set once Core is observed accepting a
+	// conditional policy write without changing the ETag, i.e. If-Match cannot
+	// detect concurrent writers. Later mutations then require the opt-in.
+	policyValidatorsIneffective bool
+
+	// Optional REST resilience components; nil means disabled.
+	cache     *InventoryCache[cachedGETResponse]
+	breaker   *CircuitBreaker
+	admission *AdmissionController
 }
 
 type loginCall struct {
@@ -88,24 +158,36 @@ type loginCall struct {
 }
 
 // NewConnection dials a cluster. TLS is verified by default.
-func NewConnection(cfg DialConfig) (*Connection, error) {
+func NewConnection(cfg DialConfig) (result *Connection, err error) {
+	// Endpoint parser, trust, and environment errors are outward-facing too.
+	// Keep one final scrub at the constructor boundary so an uncommon error
+	// branch cannot echo a credential-bearing endpoint or malformed secret.
+	defer func() { err = RedactError(err) }()
 	if strings.TrimSpace(cfg.Endpoint) == "" {
 		return nil, fmt.Errorf("qumulo endpoint is required")
 	}
 	if !cfg.Credentials.HasToken() && !cfg.Credentials.HasPassword() {
 		return nil, fmt.Errorf("qumulo credentials: provide an access token or username/password")
 	}
+	cfg, err = applyRESTResilienceEnv(cfg)
+	if err != nil {
+		return nil, err
+	}
+	resilience, err := newRESTResilience(cfg)
+	if err != nil {
+		return nil, err
+	}
 	port := cfg.RESTPort
 	if port == "" {
 		port = defaultRESTPort
 	}
-	raw := cfg.Endpoint
+	raw := bracketBareIPv6Endpoint(strings.TrimSpace(cfg.Endpoint))
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("parse endpoint: %w", err)
+		return nil, fmt.Errorf("parse endpoint: %w", RedactError(err))
 	}
 	if u.Hostname() == "" {
 		return nil, fmt.Errorf("qumulo endpoint has no hostname")
@@ -120,14 +202,21 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 			return nil, fmt.Errorf("qumulo endpoint must use HTTPS (HTTP is allowed only for loopback tests)")
 		}
 	}
-	if u.Port() == "" {
-		u.Host = net.JoinHostPort(u.Hostname(), port)
-	}
 	effectivePort := u.Port()
+	if effectivePort == "" {
+		effectivePort = port
+	}
 	portNumber, err := strconv.ParseUint(effectivePort, 10, 16)
 	if err != nil || portNumber == 0 {
 		return nil, fmt.Errorf("invalid Qumulo REST port %q", effectivePort)
 	}
+	// Always rebuild the authority with JoinHostPort from the bare hostname,
+	// whether or not the endpoint spelled out a port. u.Hostname() strips
+	// IPv6 brackets, and JoinHostPort restores exactly one pair of them, so
+	// bare ("2001:db8::1"), bracketed ("[2001:db8::1]") and bracketed with
+	// port ("[2001:db8::1]:8443") endpoints all canonicalize to the same
+	// bracketed host:port instead of ever producing "2001:db8::1:8000".
+	u.Host = net.JoinHostPort(u.Hostname(), effectivePort)
 	u.Path = ""
 	u.RawQuery = ""
 	u.Fragment = ""
@@ -156,11 +245,15 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 	if timeout == 0 {
 		timeout = defaultTimeout
 	}
+	// Pool aggressively for concurrent provisioning: Go's default
+	// MaxIdleConnsPerHost (2) would churn a fresh TCP+TLS connection for
+	// nearly every concurrent RPC to the single Qumulo cluster.
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -168,19 +261,34 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 	}
 	ua := cfg.UserAgent
 	if ua == "" {
-		ua = "cosi-driver-qumulo/0.2.0"
+		ua = defaultUserAgent()
 	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
 	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		// Never follow redirects: every REST request carries the bearer
+		// token, and Go would replay a redirectable request (including the
+		// login body) to an arbitrary target. Treat 3xx as an error instead.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	c := &Connection{
-		baseURL: u,
-		http:    &http.Client{Transport: transport, Timeout: timeout},
-		creds:   cfg.Credentials,
-		ua:      ua,
-		log:     log,
-		timeout: timeout,
+		baseURL:                        u,
+		http:                           client,
+		creds:                          cfg.Credentials,
+		ua:                             ua,
+		log:                            log,
+		timeout:                        timeout,
+		policyIfMatchVerified:          cfg.PolicyIfMatchVerified,
+		allowUnconditionalPolicyWrites: cfg.AllowUnconditionalPolicyWrites,
+		cache:                          resilience.cache,
+		breaker:                        resilience.breaker,
+		admission:                      resilience.admission,
 	}
 	if cfg.Credentials.HasToken() {
 		c.bearer = strings.TrimSpace(cfg.Credentials.Token)
@@ -188,9 +296,68 @@ func NewConnection(cfg DialConfig) (*Connection, error) {
 	return c, nil
 }
 
+// bracketBareIPv6Endpoint brackets a bare IPv6 literal in the authority of
+// an endpoint so net/url can parse it. url.Parse rejects (or misreads) an
+// unbracketed authority with more than one colon, e.g. "2001:db8::1" or
+// "https://2001:db8::1". An authority already bracketed, a hostname, an
+// IPv4 literal, and a "host:port" pair (at most one colon) pass through
+// unchanged. A bare IPv6 literal cannot carry a port — the trailing colon
+// group is part of the address — so the whole multi-colon token is the
+// host and NewConnection supplies the port afterwards. A zone separator in
+// a bare literal is written "%25" as URL host syntax requires.
+func bracketBareIPv6Endpoint(raw string) string {
+	prefix, rest := "", raw
+	if i := strings.Index(raw, "://"); i >= 0 {
+		// Keep the scheme spelling, separator included, untouched.
+		prefix, rest = raw[:i+len("://")], raw[i+len("://"):]
+	}
+	authority, suffix := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority, suffix = rest[:i], rest[i:]
+	}
+	userinfo, hostport := "", authority
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		userinfo, hostport = authority[:i+1], authority[i+1:]
+	}
+	if strings.HasPrefix(hostport, "[") || strings.Count(hostport, ":") <= 1 {
+		return raw
+	}
+	if i := strings.Index(hostport, "%"); i >= 0 && !strings.HasPrefix(hostport[i:], "%25") {
+		hostport = hostport[:i] + "%25" + hostport[i+1:]
+	}
+	return prefix + userinfo + "[" + hostport + "]" + suffix
+}
+
 func (c *Connection) EndpointHost() string { return c.baseURL.Hostname() }
 func (c *Connection) RESTPort() string     { return c.baseURL.Port() }
 func (c *Connection) BaseURL() string      { return c.baseURL.String() }
+
+// HasDedicatedGrantKey reports whether the connection was configured with a
+// grant.key independent of the Qumulo REST credential.
+func (c *Connection) HasDedicatedGrantKey() bool {
+	return c != nil && strings.TrimSpace(c.creds.GrantKey) != ""
+}
+
+// ValidateDedicatedGrantKey checks the dedicated grant.key used to wrap COSI
+// grant replay records without falling back to the REST credential.
+func (c *Connection) ValidateDedicatedGrantKey() error {
+	if c == nil || strings.TrimSpace(c.creds.GrantKey) == "" {
+		return fmt.Errorf("%w: dedicated grant.key is missing", ErrGrantRecord)
+	}
+	if len(c.creds.GrantKey) < 32 {
+		return fmt.Errorf("%w: grant.key must contain at least 32 bytes", ErrGrantRecord)
+	}
+	return nil
+}
+
+// DedicatedGrantKey returns a defensive copy of the validated dedicated
+// grant.key material for hardened grant stores and rotation records.
+func (c *Connection) DedicatedGrantKey() ([]byte, error) {
+	if err := c.ValidateDedicatedGrantKey(); err != nil {
+		return nil, err
+	}
+	return []byte(c.creds.GrantKey), nil
+}
 
 // DoJSON performs a JSON REST call with retry, context, and 401 re-login.
 //
@@ -204,14 +371,67 @@ func (c *Connection) BaseURL() string      { return c.baseURL.String() }
 // rejected request was not authorized; one replay after refreshing the
 // session is safe.
 func (c *Connection) DoJSON(ctx context.Context, method, pth string, query url.Values, headers http.Header, in, out any) (http.Header, error) {
+	return c.doJSON(ctx, true, method, pth, query, headers, in, out)
+}
+
+// doJSONStrict bypasses the inventory cache for an ownership, CAS, or other
+// read-after-write decision. Mutations still invalidate the cache through the
+// same path, but no cached response can satisfy the request itself.
+func (c *Connection) doJSONStrict(ctx context.Context, method, pth string, query url.Values, headers http.Header, in, out any) (http.Header, error) {
+	return c.doJSON(ctx, false, method, pth, query, headers, in, out)
+}
+
+func (c *Connection) doJSON(ctx context.Context, allowCache bool, method, pth string, query url.Values, headers http.Header, in, out any) (result http.Header, err error) {
+	defer func() { err = RedactError(err) }()
 	var body []byte
-	var err error
 	if in != nil {
 		body, err = json.Marshal(in)
 		if err != nil {
-			return nil, fmt.Errorf("marshal request: %w", err)
+			return nil, fmt.Errorf("marshal request: %w", RedactError(err))
 		}
 	}
+	return c.doRequestWithCachePolicy(ctx, allowCache, method, pth, query, headers, body, "application/json", out)
+}
+
+// doRequest also carries opaque encrypted file data. Only the response
+// decoder and media type differ from ordinary JSON API requests. Journal file
+// reads and writes always use strict consistency.
+func (c *Connection) doRequest(ctx context.Context, method, pth string, query url.Values, headers http.Header, body []byte, mediaType string, out any) (result http.Header, err error) {
+	defer func() { err = RedactError(err) }()
+	return c.doRequestWithCachePolicy(ctx, false, method, pth, query, headers, body, mediaType, out)
+}
+
+func (c *Connection) doRequestWithCachePolicy(ctx context.Context, allowCache bool, method, pth string, query url.Values, headers http.Header, body []byte, mediaType string, out any) (http.Header, error) {
+	if c.cache != nil {
+		if allowCache && cacheableGET(method, pth, mediaType, body) {
+			key := requestCacheKey(method, pth, query, headers)
+			cached, err := c.cache.GetOrLoad(ctx, key, func(loadCtx context.Context) (cachedGETResponse, error) {
+				hdr, respBody, err := c.executeWithResilience(loadCtx, method, pth, query, headers, body, mediaType)
+				if err != nil {
+					return cachedGETResponse{}, err
+				}
+				return cachedGETResponse{header: cloneHeader(hdr), body: append([]byte(nil), respBody...)}, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			return decodeRESTResponse(cloneHeader(cached.header), cached.body, pth, mediaType, out)
+		}
+		if isMutatingMethod(method) {
+			// Invalidate before and after a write so a concurrent GET cannot
+			// leave stale data behind even if the write fails ambiguously.
+			c.cache.Clear()
+			defer c.cache.Clear()
+		}
+	}
+	hdr, respBody, err := c.executeWithResilience(ctx, method, pth, query, headers, body, mediaType)
+	if err != nil {
+		return hdr, err
+	}
+	return decodeRESTResponse(hdr, respBody, pth, mediaType, out)
+}
+
+func (c *Connection) executeRequest(ctx context.Context, method, pth string, query url.Values, headers http.Header, body []byte, mediaType string) (http.Header, []byte, error) {
 	u := *c.baseURL
 	// File refs are a single segment with slashes percent-encoded
 	// (`/v1/files/%2Fk8s-buckets%2Fname/info/attributes`). Set Path +
@@ -239,17 +459,23 @@ func (c *Connection) DoJSON(ctx context.Context, method, pth string, query url.V
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			if err := sleepBackoff(ctx, attempt); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
 		if err != nil {
-			return nil, err
+			return nil, nil, RedactError(err)
 		}
-		req.Header.Set("Accept", "application/json")
+		// Core's file data PUT consumes octets but returns JSON. Only
+		// a data GET returns the raw contents of the file.
+		accept := "application/json"
+		if method == http.MethodGet {
+			accept = mediaType
+		}
+		req.Header.Set("Accept", accept)
 		req.Header.Set("User-Agent", c.ua)
-		if in != nil {
-			req.Header.Set(headerContentType, "application/json")
+		if body != nil {
+			req.Header.Set(headerContentType, mediaType)
 		}
 		for k, vs := range headers {
 			for _, v := range vs {
@@ -257,28 +483,47 @@ func (c *Connection) DoJSON(ctx context.Context, method, pth string, query url.V
 			}
 		}
 		if err := c.authorize(ctx, req); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		resp, err := c.http.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, nil, ctx.Err()
 			}
-			lastErr = fmt.Errorf("qumulo request: %w", err)
-			c.log.Debug("qumulo transport error", "method", method, "path", pth, "err", err, "attempt", attempt)
+			lastErr = fmt.Errorf("qumulo request: %w", RedactError(err))
+			c.log.Debug("qumulo transport error", "method", method, "path", pth, "err", RedactError(err), "attempt", attempt)
 			if !retryable {
-				return nil, lastErr
+				return nil, nil, lastErr
 			}
 			continue
 		}
-		respBody := readBody(resp)
-		_ = resp.Body.Close()
+		var respBody []byte
+		if accept == "application/octet-stream" && resp.StatusCode < 400 {
+			// A transport error after a partial read must never count as
+			// verified bytes, even if the prefix has the expected length.
+			respBody, err = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+			_ = resp.Body.Close()
+			if err != nil {
+				return resp.Header, nil, fmt.Errorf("read file data: %w", RedactError(err))
+			}
+			if len(respBody) > 1<<20 || resp.StatusCode != http.StatusOK {
+				return resp.Header, nil, fmt.Errorf("invalid file data response")
+			}
+		} else {
+			var readErr error
+			respBody, readErr = readBody(resp)
+			_ = resp.Body.Close()
+			if readErr != nil && resp.StatusCode < 400 {
+				// Never decode a truncated or unreadable success body.
+				return resp.Header, nil, fmt.Errorf("qumulo response from %s: %w", RedactSensitiveText(pth), RedactError(readErr))
+			}
+		}
 
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized && c.creds.HasPassword() && !relogged:
 			if err := c.relogin(ctx); err != nil {
-				return resp.Header, err
+				return resp.Header, nil, err
 			}
 			// A 401 is known not to have committed the request, so even a POST
 			// may be replayed once after refreshing the session.
@@ -289,24 +534,21 @@ func (c *Connection) DoJSON(ctx context.Context, method, pth string, query url.V
 			lastErr = parseAPIError(resp.StatusCode, respBody)
 			c.log.Debug("qumulo retryable status", "status", resp.StatusCode, "class", lastErr.(*APIError).ErrorClass, "attempt", attempt)
 			if !retryable {
-				return resp.Header, lastErr
+				return resp.Header, nil, lastErr
 			}
 			continue
 		case resp.StatusCode >= 400:
-			return resp.Header, parseAPIError(resp.StatusCode, respBody)
+			return resp.Header, nil, parseAPIError(resp.StatusCode, respBody)
+		case resp.StatusCode >= 300:
+			return resp.Header, nil, parseAPIError(resp.StatusCode, respBody)
 		default:
-			if out != nil && len(respBody) > 0 {
-				if err := json.Unmarshal(respBody, out); err != nil {
-					return resp.Header, fmt.Errorf("decode response from %s: %w", pth, err)
-				}
-			}
-			return resp.Header, nil
+			return resp.Header, respBody, nil
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("qumulo request failed after retries")
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
 // replaySafeMethod reflects the semantics of the Qumulo calls made by this
@@ -339,20 +581,23 @@ func nextPageAfter(next *string, seen map[string]struct{}) (after string, hasNex
 		return "", false, nil
 	}
 	nextURI := strings.TrimSpace(*next)
+	if nextURI == "" {
+		return "", false, nil
+	}
 	u, err := url.Parse(nextURI)
 	if err != nil {
-		return "", false, fmt.Errorf("parse paging.next URI %q: %w", nextURI, err)
+		return "", false, fmt.Errorf("parse paging.next URI: %w", RedactError(err))
 	}
 	query, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return "", false, fmt.Errorf("parse paging.next query %q: %w", nextURI, err)
+		return "", false, fmt.Errorf("parse paging.next query: %w", RedactError(err))
 	}
 	after = query.Get("after")
 	if after == "" {
-		return "", false, fmt.Errorf("paging.next URI %q has no after cursor", nextURI)
+		return "", false, fmt.Errorf("paging.next URI has no after cursor")
 	}
 	if _, duplicate := seen[after]; duplicate {
-		return "", false, fmt.Errorf("pagination made no progress: repeated after cursor %q", after)
+		return "", false, fmt.Errorf("pagination made no progress: repeated after cursor")
 	}
 	seen[after] = struct{}{}
 	return after, true, nil
@@ -424,22 +669,25 @@ func (c *Connection) doLogin(ctx context.Context) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
 	if err != nil {
-		return err
+		return RedactError(err)
 	}
 	req.Header.Set(headerContentType, "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.ua)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("login: %w", err)
+		return fmt.Errorf("login: %w", RedactError(err))
 	}
-	b := readBody(resp)
+	b, readErr := readBody(resp)
 	_ = resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		return parseAPIError(resp.StatusCode, b)
 	}
+	if readErr != nil {
+		return fmt.Errorf("login: %w", RedactError(readErr))
+	}
 	if err := json.Unmarshal(b, &out); err != nil {
-		return fmt.Errorf("decode login: %w", err)
+		return fmt.Errorf("decode login: %w", RedactError(err))
 	}
 	if out.BearerToken == "" {
 		return fmt.Errorf("login returned empty bearer_token")
@@ -504,6 +752,7 @@ func CacheKey(endpoint, restPort string, creds Credentials, caBundle []byte, ins
 		creds.Token,
 		creds.Username,
 		creds.Password,
+		creds.GrantKey,
 		hex.EncodeToString(caSum[:]),
 		insecure,
 	}, "\x00")))
@@ -549,6 +798,3 @@ func LoadCABundle(path string) ([]byte, error) {
 	}
 	return os.ReadFile(path)
 }
-
-// Discard unused import guard: io is used via readBody in errors.go (same package).
-var _ = io.EOF

@@ -1,8 +1,85 @@
+# COSI (s3.qumulo.com) controller. Set cosi.enabled=false for a CSI-only
+# release; the COSI Deployment, ServiceAccount/RBAC and metrics Service are
+# then omitted entirely.
+cosi:
+  enabled: true
+  # Enterprise features are opt-in preview capabilities. Local grant/audit
+  # state requires cosi.persistence below; the chart refuses ephemeral state.
+  requireGrantKey: false
+  grpcReflection: false
+  legacyBucketBindings: ""
+  grantRotation:
+    enabled: false
+  grantSecretStore:
+    enabled: false
+  guardrails:
+    enabled: false
+    profile: standard
+  audit:
+    enabled: false
+    # Existing Secret containing a high-entropy `key` file. Never inline keys
+    # in values. The Secret is mounted only when audit is enabled.
+    signingKeySecret: qumulo-cosi-audit-key
+  tracing:
+    enabled: false
+    # none, otlp, or memory (memory is for local debugging only).
+    exporter: none
+  persistence:
+    # Required by grantRotation, grantSecretStore, and audit. COSI already runs
+    # as one Recreate replica, so a ReadWriteOnce claim is sufficient.
+    enabled: false
+    existingClaim: ""
+    storageClassName: ""
+    size: 1Gi
+    accessModes: [ReadWriteOnce]
+    annotations: {}
+
+# Shared OpenTelemetry settings used only by components whose tracing opt-in
+# is enabled. Endpoint values may be OTLP HTTP(S) URLs. otlpTimeout is in
+# milliseconds, matching OTEL_EXPORTER_OTLP_TIMEOUT in the driver.
+telemetry:
+  otlpEndpoint: ""
+  otlpTracesEndpoint: ""
+  otlpHeaders: ""
+  otlpTimeout: ""
+  serviceName: ""
+
 replicaCount: 1
+
+# The COSI driver is a single writer. The Deployment always uses strategy
+# Recreate, runs exactly one replica (rendering fails otherwise), and sits in
+# the same pod as the v0.2.2 objectstorage sidecar. That sidecar has no flag to
+# disable its built-in Lease election, so the driver is aligned to the SAME
+# single Lease (leaderElection.leaseName) and pod identity (POD_NAME) instead
+# of running a second independent Lease that could elect a different pod.
+# leaderElection.enabled remains configurable; when false only the sidecar's
+# Lease coordinates writers, and the driver container does not mount an API
+# token.
+leaderElection:
+  enabled: true
+  # Must match the v0.2.2 sidecar's fixed Lease name:
+  # sanitize(driverName + "/cosi") in the pod namespace. For the default
+  # driverName s3.qumulo.com this is s3-qumulo-com-cosi. Rendering fails on a
+  # mismatch while leaderElection.enabled is true so two independent Leases
+  # can never be elected.
+  leaseName: s3-qumulo-com-cosi
+  # Empty uses .Release.Namespace. A different namespace fails rendering
+  # because the sidecar always elects its Lease in the pod namespace and the
+  # driver must share that same Lease.
+  namespace: ""
+  # Optional holder-identity override. Empty uses POD_NAME, which is also the
+  # sidecar's identity and is the safe default for this single-replica design.
+  identity: ""
+  # Optional Go durations. Empty uses the driver's 15s/10s/2s defaults and
+  # preserves the default render. Keep leaseDuration > renewDeadline > 1.2 *
+  # retryPeriod when overriding these values.
+  leaseDuration: ""
+  renewDeadline: ""
+  retryPeriod: ""
 
 image:
   repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
-  tag: "0.2.0"
+  tag: "1.0.0"
   # When set, the immutable digest takes precedence over tag.
   digest: ""
   pullPolicy: IfNotPresent
@@ -11,8 +88,10 @@ image:
 imagePullSecrets: []
 
 sidecar:
-  # v0.2.2 is the last v1alpha1 sidecar. Its controller always uses a
-  # namespace-scoped Lease, so replicaCount may be increased for HA.
+  # v0.2.2 is the last v1alpha1 sidecar. Its controller unconditionally
+  # elects a namespace-scoped Lease named after the driver (there is no
+  # --leader-election flag), so COSI stays at one Recreate replica and the
+  # driver shares that single Lease rather than adding a second election.
   image: registry.k8s.io/sig-storage/objectstorage-sidecar:v0.2.2@sha256:c7166a73a303c43c8c1dca3e81aacf2fa85e98b46bcab0b64249cde19fa67979
   resources:
     requests:
@@ -23,6 +102,27 @@ sidecar:
 
 driverName: s3.qumulo.com
 
+# OpenShift restricted-v2 compatibility. The stock manifests pin the
+# non-root COSI/CSI controller workloads to UID/GID/fsGroup 65532. On OpenShift
+# that identity can fall outside the namespace-assigned
+# openshift.io/sa.scc.uid-range / supplemental-groups range. Setting this to
+# true omits the fixed runAsUser, runAsGroup, fsGroup (and fsGroupChangePolicy)
+# fields from the COSI and CSI controller pods so OpenShift's SCC admission
+# injects the namespace identity; keep runAsNonRoot and seccomp RuntimeDefault.
+# csi.openshift.omitFixedIDs is an equivalent CSI-scoped alias. Default false
+# preserves the pinned 65532 identity on vanilla Kubernetes.
+podSecurity:
+  omitFixedIDs: false
+  # Compatibility alias for podSecurity.omitFixedIDs.
+  omitRunAs: false
+
+# OpenShift runtime detection uses only the API discovery information Helm
+# already has; it does not read SCCs or require cluster-admin. force=true is
+# for offline/template pipelines where discovery is unavailable.
+openshift:
+  autoDetect: true
+  force: false
+
 metrics:
   enabled: true
   port: 8081
@@ -30,6 +130,29 @@ metrics:
     enabled: true
     type: ClusterIP
     annotations: {}
+  serviceMonitor:
+    enabled: false
+    interval: "30s"
+    scrapeTimeout: "10s"
+    additionalLabels: {}
+  prometheusRule:
+    enabled: false
+    additionalLabels: {}
+    quotaWarningRatio: 0.85
+    quotaCriticalRatio: 0.95
+  grafanaDashboard:
+    enabled: true
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}
+  # Opt-in namespace showback; needs csi.enabled=true. true sets
+  # QUMULO_CSI_ENABLE_SHOWBACK=true on the CSI controller, which then exports
+  # qumulo_namespace_* series, and renders the quota alerts and the Grafana
+  # namespace-quota panel that read them. The numbers are approximate: each
+  # controller pod counts only volumes it created or expanded since it started,
+  # and reads used bytes only then. Do not make them your only quota alarm.
+  showback:
+    enabled: false
 
 qumulo:
   endpoint: ""
@@ -38,6 +161,51 @@ qumulo:
   region: us-east-1
   basePath: /k8s-buckets
   versionFloor: "7.2.0"
+  # Process-level trust bundle for every COSI RPC (including IDs-only
+  # Revoke/Delete after restart). When set, it must point at the mounted
+  # ca.crt in the credentials Secret, e.g. /etc/qumulo/credentials/ca.crt.
+  caFile: ""
+  # Keep false outside a disposable lab. True disables REST TLS verification
+  # for the driver process only; it is never inherited from a BucketClass.
+  insecureSkipTLSVerify: false
+  # Set only after a disposable bucket rejects stale If-Match on this Core build.
+  policyIfMatchVerified: false
+  # Opt in to bucket-policy writes without a usable ETag
+  # (QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES). Only safe with a single
+  # coordinated writer: the render FAILS when this is true and
+  # replicaCount != 1. Leave false unless Core returns no usable policy
+  # ETag and you accept the lost-update risk.
+  allowUnconditionalPolicyWrites: false
+  # Transition switch (QUMULO_ALLOW_TOKEN_PASSWORD_OVERLAP): allow a
+  # credential source that combines a token with username/password. Both
+  # drivers reject such a Secret by default; with this on, COSI uses the
+  # token (with a warning). Rotate to exactly one method per Secret.
+  allowTokenPasswordOverlap: false
+  # Optional additional namespaces for COSI Secret reads. Empty preserves the
+  # release-namespace-only application configuration.
+  secretNamespaces: []
+  # Opt-in REST resilience shared by COSI and CSI controller connections.
+  # Cache TTL is a positive Go duration. Policy/ETag, session, version, and raw
+  # file reads are never cached by the driver.
+  rest:
+    cache:
+      enabled: false
+      ttl: 5s
+    breaker:
+      enabled: false
+    admission:
+      enabled: false
+  # Optional driver-level credentials Secret read by EVERY COSI RPC,
+  # including IDs-only revoke/delete (QUMULO_CREDENTIALS_SECRET_NAME /
+  # _NAMESPACE). Empty uses the mounted existingSecret below. The stock
+  # chart mounts the projected ServiceAccount token into the driver
+  # container whenever leaderElection.enabled=true (the default); with
+  # leaderElection disabled a custom deployment must supply a token or
+  # kubeconfig. A BucketClass may only repeat this same reference. No CSI
+  # equivalent exists: the CSI controller always reads its mounted
+  # csi.existingSecret.
+  credentialsSecretName: ""
+  credentialsSecretNamespace: ""
   # Create this Secret before installing. The chart does not mint credentials.
   #   kubectl create secret generic qumulo-cosi-creds -n qumulo-cosi --from-literal=token='...'
   existingSecret: qumulo-cosi-creds
@@ -65,9 +233,97 @@ csi:
   dataServer: ""
   basePath: /k8s-volumes
   allowedNetworks: []
-  existingSecret: "" # Defaults to qumulo.existingSecret.
+  # Advertise topology-aware capacity and let external-provisioner maintain
+  # CSIStorageCapacity objects. Matching RBAC and --enable-capacity are rendered
+  # from this switch. Disable only for older clusters or a custom driver build
+  # without the GET_CAPACITY capability, and for multi-array mode.
+  storageCapacity: true
+  # Legacy migration escape hatch; keep false. It cannot be combined with the
+  # multi-array preview because array/tenant verification must remain mandatory.
+  allowUnverifiedNodeHandles: false
+  debugReflection: false
+  # Dedicated CSI credentials Secret. Defaults to qumulo-csi-creds and is
+  # deliberately separate from the COSI Secret: rotate atomically with
+  # exactly one authentication method per Secret (token OR username/password).
+  # Both drivers reject a Secret combining both by default; the COSI
+  # transition switch qumulo.allowTokenPasswordOverlap has no CSI equivalent.
+  existingSecret: ""
+  # Handle-signing key Secret mounted ONLY on the CSI controller Deployment.
+  # Node pods never receive this key and cannot forge or sign handles.
   handleKeySecret: qumulo-csi-handle-key
+  # Public-key Secret mounted ONLY on CSI node pods so nodes can verify
+  # controller-signed handles without holding the signing key
+  # (QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE=/etc/qumulo/handle-verify-pubkey/pubkey).
+  # The Secret must contain the key `pubkey` and is NOT optional: create it
+  # before installing from the handle signing key with:
+  #   qumulo-csi-driver --print-handle-verify-pubkey --handle-key-file=<key-file> > pubkey
+  #   kubectl -n <namespace> create secret generic qumulo-csi-handle-verify-pubkey --from-file=pubkey=pubkey
+  # See docs/csi.md. Empty disables node-side public-key verification; node
+  # publishes then fail closed unless the explicit legacy opt-out
+  # QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES is set (never recommended).
+  handleVerifyPubKeySecret: "qumulo-csi-handle-verify-pubkey"
+  # OpenShift-compatible alias for podSecurity.omitFixedIDs scoped to CSI.
+  openshift:
+    omitFixedIDs: false
+  # Optional key ID reported with newly signed handles (QUMULO_CSI_HANDLE_KEY_ID).
+  handleKeyId: ""
+  # Optional previous verification key Secret mounted ONLY on the controller
+  # for dual-key rotation (QUMULO_CSI_HANDLE_PREVIOUS_KEY_FILE/_ID).
+  previousHandleKeySecret: ""
+  previousHandleKeyId: ""
+  # Additional existing Secrets, each containing a verify-only previous key in
+  # `key`. Mounted only on the controller and rendered as the comma-separated
+  # QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES list. Never mount these on nodes.
+  handleVerificationKeySecrets: []
+  # Optional next key used for overlapping controller-side handle rotation.
+  nextHandleKeySecret: ""
+  nextHandleKeyId: ""
+  # Enterprise CSI features are opt-in preview capabilities. Journal and dataset
+  # local state must be durable; see csi.controller.persistence safeguards.
+  enterprise:
+    journal:
+      enabled: false
+      # Array-side directory for shared conditional journal writes. This is the
+      # only journal mode allowed with multiple controller replicas. It requires
+      # qumulo.policyIfMatchVerified=true and no local dataset writer.
+      remoteDir: ""
+    dataset:
+      enabled: false
+    multiArray:
+      enabled: false
+      # Trusted array registry. Required when enabled: the driver refuses to
+      # start without it, so the render fails while this list is empty. It is
+      # rendered into a ConfigMap and mounted on the controller AND the nodes
+      # (QUMULO_CSI_TRUSTED_ARRAYS_FILE). It must include the array at
+      # qumulo.endpoint, and it never holds credentials. Each arrayID and each
+      # REST address may appear once. Also set csi.storageCapacity=false: it
+      # defaults to true and does not work in this mode. See docs/csi.md.
+      #
+      # trustedArrays:
+      #   - arrayID: primary                      # signed into volume IDs; never rename or reuse
+      #     endpoint: qumulo.example.com
+      #     restPort: "8000"                      # optional string; default "8000"
+      #     dataServers: [qumulo-data.example.com]  # new volumes mount the first entry
+      #     tenants: [team-a, team-b]             # allowed PVC namespaces; "*" = all (not with snapshots)
+      trustedArrays: []
+  # IPv4 or IPv6 addresses (no hostnames) to spread new volumes across. The controller signs one
+  # of them into each new volume ID and nodes mount it, so both workloads get
+  # the same list. Volumes created before the pool was set keep mounting the
+  # static data server (csi.dataServer, else the qumulo.endpoint host). Do not
+  # remove an address while a PV uses it: nodes refuse any other address.
+  # Empty keeps every mount on the static data server.
+  floatingIPs: []
+  tracing:
+    enabled: false
+    exporter: none
+  # Process CA bundle for controller/node TLS. When caFile is set, it must be
+  # mounted from a dedicated CA-only ConfigMap or Secret configured below;
+  # node pods never mount the controller admin credentials Secret.
   caFile: ""
+  # Dedicated CA-only source (key ca.crt). Exactly one is required whenever
+  # csi.caFile is non-empty. Defaults are empty.
+  caConfigMapName: ""
+  caSecretName: ""
   insecureSkipTLSVerify: false
   rbac:
     create: true
@@ -77,8 +333,54 @@ csi:
     nodeName: ""
     annotations: {}
 
+  snapshots:
+    # Requires the VolumeSnapshot CRDs and snapshot-controller on the cluster.
+    # Default off so a CSI install does not crashloop without those CRDs.
+    # Safe with the default two controller replicas: each keeps its own snapshot
+    # fence records, and the driver checks them against the array before one of
+    # them can block DeleteVolume. For a single durable fence, set
+    # controller.persistence.enabled=true and controller.replicaCount=1 below.
+    # See docs/known-issues.md ("Snapshot fence state").
+    enabled: false
+    image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.1@sha256:5f4bb469fec51147ce157329dab598c758da1b018bad6dad26f0ff469326d769
+    # Background restore-copy bound (QUMULO_CSI_RESTORE_TIMEOUT), rendered
+    # only when snapshots are enabled. Go duration (e.g. "2h", "1h30m");
+    # the driver refuses values under 1m at startup. Matches the driver's
+    # built-in default and the Kustomize snapshots overlay ("2h").
+    restoreTimeout: "2h"
+
   controller:
     replicaCount: 2
+    # Without this PVC, /var/lib/qumulo-csi is bounded scratch space private to
+    # each pod. It then holds only snapshot fence records, floating-IP choices and
+    # handle records (the volume ID already issued for each volume).
+    # Local journal/dataset state requires this PVC and replicaCount=1. Setting
+    # persistence.enabled always forces the single-writer Recreate design;
+    # multi-replica HA is supported only for a remote-journal-only configuration.
+    persistence:
+      enabled: false
+      existingClaim: ""
+      storageClassName: ""
+      size: 1Gi
+      accessModes: [ReadWriteOnce]
+      annotations: {}
+    # Sidecar pins are digest-pinned and must stay identical in
+    # deploy/csi/base/*.yaml. Qualified against the Kubernetes 1.37/1.38 floor;
+    # re-verify each pin on upgrade (lag alone is not a vulnerability).
+    # Provisioner RPC timeout (--timeout). A snapshot restore runs as a
+    # detached background job bounded by csi.snapshots.restoreTimeout
+    # (default 2h) that provisioner retries join; this timeout bounds
+    # only how long one CreateVolume RPC waits before the provisioner
+    # retries and joins. Same 120s default as the Kustomize base/overlay.
+    provisionerTimeout: "120s"
+    # CSI controller HTTP metrics/readiness listener (QUMULO_CSI_METRICS_ADDRESS
+    # bound on this port). The controller readinessProbe uses httpGet /readyz
+    # on this port; liveness stays on the csi-livenessprobe sidecar /healthz.
+    metricsPort: 9091
+    # Snapshotter RPC timeout (--timeout on csi-snapshotter); bounds
+    # snapshot create/delete/list RPCs. Restore copies run under
+    # csi.snapshots.restoreTimeout above, not this timeout.
+    snapshotterTimeout: "300s"
     provisionerImage: registry.k8s.io/sig-storage/csi-provisioner:v6.3.0@sha256:a4b0b1a37605b7b04a293e136edf7006ec1786a8eb3f4e5a945f81d667dcc371
     resizerImage: registry.k8s.io/sig-storage/csi-resizer:v2.2.1@sha256:ea1d25e23479000c7e8eeb92d827df66258df4e482ca054c5e7ce3fc0f5c41a5
     livenessImage: registry.k8s.io/sig-storage/livenessprobe:v2.19.0@sha256:06da0d5b8908072f2e4522692aee8dc119fba7247a9658497e1153992cd777e9
@@ -96,9 +398,19 @@ csi:
         memory: 256Mi
 
   node:
+    # Host-network liveness port (127.0.0.1). Parameterized because 9809 can
+    # collide on a shared host; the livenessprobe endpoint and both node
+    # probes follow this value. Keep deploy/csi/base/node.yaml 9809 in sync.
+    livenessPort: 9809
+    # CSI node HTTP metrics listener port exported by the node metrics
+    # ServiceMonitor/Service when metrics.serviceMonitor.enabled is true.
+    metricsPort: 9092
     registrarImage: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0@sha256:f9de845b170155199f2a2a3f9531cf13d78e31235e9db6b6582a8b0db0a50dad
     livenessImage: registry.k8s.io/sig-storage/livenessprobe:v2.19.0@sha256:06da0d5b8908072f2e4522692aee8dc119fba7247a9658497e1153992cd777e9
     kubeletPath: /var/lib/kubelet
+    # Optional explicit SELinux context for sites whose OpenShift policy
+    # requires one. Empty lets SCC admission supply the context.
+    seLinuxOptions: {}
     resources:
       requests:
         cpu: 50m
@@ -152,6 +464,8 @@ resources:
   limits:
     memory: 256Mi
 
-nodeSelector: {}
+# COSI is a Linux-only workload (distroless/static, unix socket sidecar).
+nodeSelector:
+  kubernetes.io/os: linux
 tolerations: []
 affinity: {}

@@ -1,0 +1,208 @@
+{{- /* Shared label merge: chart labels are reserved and cannot be overridden
+by custom labels; collisions and non-string values fail rendering instead of
+emitting duplicate YAML keys. */ -}}
+{{- define "cosi-driver-qumulo.renderLabels" -}}
+{{- $root := .root -}}
+{{- $reserved := fromYaml (include "cosi-driver-qumulo.labels" $root) -}}
+{{- range $k, $v := (.extra | default dict) -}}
+{{- $_ := set $reserved $k $v -}}
+{{- end -}}
+{{- $merged := dict -}}
+{{- range $k, $v := $reserved -}}
+{{- $_ := set $merged $k $v -}}
+{{- end -}}
+{{- range $k, $v := (.custom | default dict) -}}
+{{- if hasKey $reserved $k -}}
+{{- fail (printf "%s label %q collides with a reserved chart label" $.kind $k) -}}
+{{- end -}}
+{{- if not (kindIs "string" $v) -}}
+{{- fail (printf "%s label %q must be a string, got %s" $.kind $k (kindOf $v)) -}}
+{{- end -}}
+{{- $_ := set $merged $k $v -}}
+{{- end -}}
+{{- toYaml $merged -}}
+{{- end -}}
+
+{{- define "cosi-driver-qumulo.renderAnnotations" -}}
+{{- $out := dict -}}
+{{- range $k, $v := (.custom | default dict) -}}
+{{- if not (kindIs "string" $v) -}}
+{{- fail (printf "%s annotation %q must be a string, got %s" $.kind $k (kindOf $v)) -}}
+{{- end -}}
+{{- $_ := set $out $k $v -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
+{{- /* Parse a Go duration into nanoseconds; returns -1 when invalid. */ -}}
+{{- define "cosi-driver-qumulo.durationNanos" -}}
+{{- $s := . -}}
+{{- $tokens := regexFindAll "[0-9]+(?:\\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h)" $s -1 -}}
+{{- if or (eq (len $tokens) 0) (ne (join "" $tokens) $s) -}}
+{{- printf "-1" -}}
+{{- else -}}
+{{- $total := 0.0 -}}
+{{- range $tok := $tokens -}}
+{{- $num := 0.0 -}}
+{{- if hasSuffix "ns" $tok -}}
+{{- $num = float64 (trimSuffix "ns" $tok) -}}
+{{- $total = addf $total (mulf $num 1.0) -}}
+{{- else if hasSuffix "us" $tok -}}
+{{- $num = float64 (trimSuffix "us" $tok) -}}
+{{- $total = addf $total (mulf $num 1000.0) -}}
+{{- else if hasSuffix "µs" $tok -}}
+{{- $num = float64 (trimSuffix "µs" $tok) -}}
+{{- $total = addf $total (mulf $num 1000.0) -}}
+{{- else if hasSuffix "μs" $tok -}}
+{{- $num = float64 (trimSuffix "μs" $tok) -}}
+{{- $total = addf $total (mulf $num 1000.0) -}}
+{{- else if hasSuffix "ms" $tok -}}
+{{- $num = float64 (trimSuffix "ms" $tok) -}}
+{{- $total = addf $total (mulf $num 1000000.0) -}}
+{{- else if hasSuffix "s" $tok -}}
+{{- $num = float64 (trimSuffix "s" $tok) -}}
+{{- $total = addf $total (mulf $num 1000000000.0) -}}
+{{- else if hasSuffix "m" $tok -}}
+{{- $num = float64 (trimSuffix "m" $tok) -}}
+{{- $total = addf $total (mulf $num 60000000000.0) -}}
+{{- else if hasSuffix "h" $tok -}}
+{{- $num = float64 (trimSuffix "h" $tok) -}}
+{{- $total = addf $total (mulf $num 3600000000000.0) -}}
+{{- end -}}
+{{- end -}}
+{{- printf "%.0f" $total -}}
+{{- end -}}
+{{- end -}}
+
+{{- $interval := trim (toString .Values.metrics.serviceMonitor.interval) -}}
+{{- $scrapeTimeout := trim (toString .Values.metrics.serviceMonitor.scrapeTimeout) -}}
+{{- $intervalNs := include "cosi-driver-qumulo.durationNanos" $interval | float64 -}}
+{{- if le $intervalNs 0.0 -}}
+{{- fail (printf "metrics.serviceMonitor.interval %q is not a valid positive Go duration" $interval) -}}
+{{- end -}}
+{{- $timeoutNs := include "cosi-driver-qumulo.durationNanos" $scrapeTimeout | float64 -}}
+{{- if le $timeoutNs 0.0 -}}
+{{- fail (printf "metrics.serviceMonitor.scrapeTimeout %q is not a valid positive Go duration" $scrapeTimeout) -}}
+{{- end -}}
+{{- if gt $timeoutNs $intervalNs -}}
+{{- fail (printf "metrics.serviceMonitor.scrapeTimeout %q must not exceed interval %q" $scrapeTimeout $interval) -}}
+{{- end -}}
+
+{{- if and .Values.cosi.enabled .Values.metrics.enabled .Values.metrics.service.enabled .Values.metrics.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "cosi-driver-qumulo.fullname" . }}
+  labels:
+    {{- include "cosi-driver-qumulo.renderLabels" (dict "root" . "custom" .Values.metrics.serviceMonitor.additionalLabels "kind" "metrics.serviceMonitor.additionalLabels") | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  selector:
+    matchLabels:
+      {{- include "cosi-driver-qumulo.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $interval | quote }}
+      scrapeTimeout: {{ $scrapeTimeout | quote }}
+      relabelings:
+        - action: replace
+          targetLabel: release
+          replacement: {{ .Release.Name | quote }}
+{{- end }}
+
+{{- $csiMonitoring := and .Values.csi.enabled .Values.metrics.enabled .Values.metrics.serviceMonitor.enabled }}
+{{- if $csiMonitoring }}
+{{- $controllerBase := include "cosi-driver-qumulo.csiControllerName" . | trunc 55 | trimSuffix "-" }}
+{{- $nodeBase := include "cosi-driver-qumulo.csiNodeName" . | trunc 55 | trimSuffix "-" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-metrics" $controllerBase }}
+  labels:
+    {{- include "cosi-driver-qumulo.renderLabels" (dict "root" . "custom" .Values.metrics.serviceMonitor.additionalLabels "kind" "metrics.serviceMonitor.additionalLabels" "extra" (dict "app.kubernetes.io/component" "csi-controller")) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: csi-controller
+  ports:
+    - name: metrics
+      port: {{ .Values.csi.controller.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ printf "%s-metrics-sm" ($controllerBase | trunc 52 | trimSuffix "-") }}
+  labels:
+    {{- include "cosi-driver-qumulo.renderLabels" (dict "root" . "custom" .Values.metrics.serviceMonitor.additionalLabels "kind" "metrics.serviceMonitor.additionalLabels" "extra" (dict "app.kubernetes.io/component" "csi-controller")) | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  selector:
+    matchLabels:
+      {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: csi-controller
+  endpoints:
+    - port: metrics
+      path: /metrics
+      {{- if .Values.metrics.showback.enabled }}
+      # qumulo_namespace_* series name the PVC namespace in their own "namespace"
+      # label. Keep it: by default Prometheus replaces it with the namespace of
+      # the scraped pod, and the quota alerts would add up all PVC namespaces.
+      honorLabels: true
+      {{- end }}
+      interval: {{ $interval | quote }}
+      scrapeTimeout: {{ $scrapeTimeout | quote }}
+      relabelings:
+        - action: replace
+          targetLabel: release
+          replacement: {{ .Release.Name | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-metrics" $nodeBase }}
+  labels:
+    {{- include "cosi-driver-qumulo.renderLabels" (dict "root" . "custom" .Values.metrics.serviceMonitor.additionalLabels "kind" "metrics.serviceMonitor.additionalLabels" "extra" (dict "app.kubernetes.io/component" "csi-node")) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: csi-node
+  ports:
+    - name: metrics
+      port: {{ .Values.csi.node.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ printf "%s-metrics-sm" ($nodeBase | trunc 52 | trimSuffix "-") }}
+  labels:
+    {{- include "cosi-driver-qumulo.renderLabels" (dict "root" . "custom" .Values.metrics.serviceMonitor.additionalLabels "kind" "metrics.serviceMonitor.additionalLabels" "extra" (dict "app.kubernetes.io/component" "csi-node")) | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  selector:
+    matchLabels:
+      {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: csi-node
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $interval | quote }}
+      scrapeTimeout: {{ $scrapeTimeout | quote }}
+      relabelings:
+        - action: replace
+          targetLabel: release
+          replacement: {{ .Release.Name | quote }}
+{{- end }}

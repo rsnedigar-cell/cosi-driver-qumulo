@@ -22,7 +22,10 @@ certificate by default). REST stays on **8000**.
 
 The helper validates every required privilege against
 `qq auth_list_privileges` before making changes and fails closed when the Core
-version is incompatible. Do not skip a missing privilege.
+version is incompatible. It checks whole privilege values and requires a
+unique numeric local auth ID. Test both parsers from the repository root
+with `./hack/create-driver-role_test.sh` using stubbed qq responses.
+Do not skip a missing privilege.
 
 | Privilege | Why |
 |---|---|
@@ -34,13 +37,18 @@ version is incompatible. Do not skip a missing privilege.
 | `PRIVILEGE_QUOTA_READ` / `_WRITE` | Optional per-bucket quota |
 | `PRIVILEGE_FS_DELETE_TREE_READ` / `_WRITE` | Poll and submit COSI `purgeOnDelete` and CSI `deleteData` jobs. **WRITE bypasses filesystem permissions and can delete anywhere on the cluster.** |
 | `PRIVILEGE_S3_UPLOADS_READ` / `_WRITE` | List and abort multipart uploads before bucket deletion |
-| `PRIVILEGE_NFS_EXPORT_READ` / `_WRITE` | CSI NFS export reconciliation |
+| `PRIVILEGE_NFS_EXPORT_READ` / `_WRITE` | CSI NFS export reconciliation (CSI also reads both export and share inventories) |
 | `PRIVILEGE_SMB_SHARE_READ` / `_WRITE` | CSI SMB share reconciliation |
+| `PRIVILEGE_SNAPSHOT_READ` / `_WRITE` | CSI volume snapshots only (`csi.snapshots.enabled=true` / `deploy/csi/snapshots`); not granted by the role helper unless `QUMULO_SNAPSHOT_PRIVILEGES=1` is set |
 
 `PRIVILEGE_ACCESS_TOKENS_WRITE` remains admin-only. Use an administrator once
 to mint the driver's token; do not add that privilege to the driver role.
 
 Helper script: [hack/create-driver-role.sh](../hack/create-driver-role.sh).
+It takes split least-privilege profiles — `cosi` (S3 only), `csi` (file/NFS/SMB,
+includes cluster-wide tree deletion and requires `ALLOW_DESTRUCTIVE=1`), or
+`full` (union). Prefer the split profiles; use separate users/roles and
+separate Kubernetes Secrets (`qumulo-cosi-creds`, `qumulo-csi-creds`).
 
 A cluster-admin identity works for a lab. It is **not** the intended
 production identity; the least-privilege role above is.
@@ -203,6 +211,9 @@ Secret are related but distinct: the trustee defines authorization on the
 share, while the Secret authenticates the Linux CIFS client. Make sure that
 credential resolves to an identity allowed by the configured trustee.
 
-CSI also requires a dedicated HMAC handle-key Secret shared by controller
-and node replicas. It is not a Qumulo credential. Back it up and never rotate
-it while its PVs exist. Complete setup: [csi.md](csi.md).
+CSI also requires a dedicated handle-signing Secret (`qumulo-csi-handle-key`)
+mounted only on the controller. Derive the node verification public key with
+`qumulo-csi-driver --print-handle-verify-pubkey --handle-key-file=<path>` and
+create `qumulo-csi-handle-verify-pubkey` (key `pubkey`); node pods mount only
+that public key. Neither Secret is a Qumulo credential. Back up the handle key
+and never rotate it while its PVs exist. Complete setup: [csi.md](csi.md).

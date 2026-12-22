@@ -1,0 +1,15 @@
+{{- if and .Values.csi.enabled .Values.csi.enterprise.multiArray.enabled }}
+{{- include "cosi-driver-qumulo.validateMultiArray" . }}
+# Which arrays, data servers and tenant namespaces the CSI driver trusts. Not a
+# place for credentials: the values schema rejects every other key.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cosi-driver-qumulo.csiTrustedArraysName" . }}
+  labels:
+    {{- include "cosi-driver-qumulo.labels" . | nindent 4 }}
+    app.kubernetes.io/component: csi-trusted-arrays
+data:
+  trusted-arrays.json: |
+    {{- .Values.csi.enterprise.multiArray.trustedArrays | toPrettyJson | nindent 4 }}
+{{- end }}

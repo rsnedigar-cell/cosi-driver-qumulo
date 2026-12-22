@@ -1,4 +1,14 @@
 {{- if .Values.csi.enabled }}
+{{- if .Values.csi.caFile }}
+{{- if not (or .Values.csi.caConfigMapName .Values.csi.caSecretName) }}
+{{- fail "csi.caFile requires csi.caConfigMapName or csi.caSecretName; CSI node pods never mount the controller credentials Secret" }}
+{{- end }}
+{{- if and .Values.csi.caConfigMapName .Values.csi.caSecretName }}
+{{- fail "set only one of csi.caConfigMapName or csi.caSecretName" }}
+{{- end }}
+{{- end }}
+{{- include "cosi-driver-qumulo.validateMultiArray" . }}
+{{- include "cosi-driver-qumulo.validateFloatingIPs" . }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -20,6 +30,11 @@ spec:
       labels:
         {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: csi-node
+      {{- if .Values.csi.enterprise.multiArray.enabled }}
+      annotations:
+        # The registry is read once at startup, so a change must roll the pods.
+        checksum/trusted-arrays: {{ .Values.csi.enterprise.multiArray.trustedArrays | toJson | sha256sum }}
+      {{- end }}
     spec:
       serviceAccountName: {{ include "cosi-driver-qumulo.csiNodeServiceAccountName" . }}
       automountServiceAccountToken: false
@@ -57,7 +72,7 @@ spec:
           args:
             - --csi-address=/csi/csi.sock
             - --probe-timeout=3s
-            - --http-endpoint=127.0.0.1:9809
+            - {{ printf "--http-endpoint=127.0.0.1:%v" .Values.csi.node.livenessPort | quote }}
             - --v=2
           resources:
             {{- toYaml .Values.csi.node.sidecarResources | nindent 12 }}
@@ -72,7 +87,6 @@ spec:
         - name: qumulo-csi-node
           image: {{ include "cosi-driver-qumulo.csiImage" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/qumulo-csi-driver"]
           args:
             - --mode=node
             - --driver-address=unix:///csi/csi.sock
@@ -82,7 +96,6 @@ spec:
             - {{ printf "--base-path=%s" .Values.csi.basePath | quote }}
             - {{ printf "--version-floor=%s" .Values.qumulo.versionFloor | quote }}
             - {{ printf "--kubelet-root=%s" .Values.csi.node.kubeletPath | quote }}
-            - --handle-key-file=/etc/qumulo/handle-key/key
             - {{ printf "--allowed-networks=%s" (required "csi.allowedNetworks must contain at least one restricted client network" (join "," .Values.csi.allowedNetworks)) | quote }}
             {{- with .Values.csi.dataServer }}
             - {{ printf "--data-server=%s" . | quote }}
@@ -94,17 +107,58 @@ spec:
                   fieldPath: spec.nodeName
             - name: QUMULO_CSI_DRIVER_NAME
               value: {{ .Values.csi.driverName | quote }}
+            {{- if .Values.csi.enterprise.multiArray.enabled }}
+            - name: QUMULO_CSI_ENABLE_MULTI_ARRAY
+              value: "true"
+            - name: QUMULO_CSI_TRUSTED_ARRAYS_FILE
+              value: /etc/qumulo/trusted-arrays/trusted-arrays.json
+            {{- end }}
+            {{- with .Values.csi.floatingIPs }}
+            - name: QUMULO_CSI_FLOATING_IPS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if .Values.csi.allowUnverifiedNodeHandles }}
+            - name: QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.debugReflection }}
+            - name: QUMULO_CSI_DEBUG_REFLECTION
+              value: "true"
+            {{- end }}
+            {{- if .Values.csi.tracing.enabled }}
+            - name: QUMULO_CSI_ENABLE_TRACING
+              value: "true"
+            - name: QUMULO_CSI_TRACE_EXPORTER
+              value: {{ .Values.csi.tracing.exporter | quote }}
+            {{- include "cosi-driver-qumulo.telemetryEnv" . | nindent 12 }}
+            {{- end }}
             - name: QUMULO_CSI_STATE_DIR
               value: /var/lib/qumulo-csi
             - name: QUMULO_CA_FILE
               value: {{ .Values.csi.caFile | quote }}
             - name: QUMULO_INSECURE_SKIP_TLS_VERIFY
               value: {{ .Values.csi.insecureSkipTLSVerify | quote }}
+            {{- if .Values.csi.handleVerifyPubKeySecret }}
+            - name: QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILE
+              value: /etc/qumulo/handle-verify-pubkey/pubkey
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            # Node HTTP metrics/health listener. The metrics Service and
+            # ServiceMonitor target this port by name ("metrics").
+            - name: QUMULO_CSI_METRICS_ADDRESS
+              value: {{ printf ":%v" .Values.csi.node.metricsPort | quote }}
+            {{- end }}
+          {{- if .Values.metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.csi.node.metricsPort }}
+              protocol: TCP
+          {{- end }}
           livenessProbe:
             httpGet:
               host: 127.0.0.1
               path: /healthz
-              port: 9809
+              port: {{ .Values.csi.node.livenessPort }}
             initialDelaySeconds: 10
             periodSeconds: 20
             timeoutSeconds: 5
@@ -113,7 +167,7 @@ spec:
             httpGet:
               host: 127.0.0.1
               path: /healthz
-              port: 9809
+              port: {{ .Values.csi.node.livenessPort }}
             initialDelaySeconds: 3
             periodSeconds: 10
             timeoutSeconds: 3
@@ -124,6 +178,10 @@ spec:
             allowPrivilegeEscalation: true
             runAsUser: 0
             runAsGroup: 0
+            {{- with .Values.csi.node.seLinuxOptions }}
+            seLinuxOptions:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /csi
@@ -132,9 +190,22 @@ spec:
               mountPropagation: Bidirectional
             - name: state
               mountPath: /var/lib/qumulo-csi
-            - name: handle-key
-              mountPath: /etc/qumulo/handle-key
+            {{- if .Values.csi.enterprise.multiArray.enabled }}
+            - name: trusted-arrays
+              mountPath: /etc/qumulo/trusted-arrays
               readOnly: true
+            {{- end }}
+            {{- if .Values.csi.caFile }}
+            - name: qumulo-ca
+              mountPath: {{ .Values.csi.caFile }}
+              subPath: ca.crt
+              readOnly: true
+            {{- end }}
+            {{- if .Values.csi.handleVerifyPubKeySecret }}
+            - name: handle-verify-pubkey
+              mountPath: /etc/qumulo/handle-verify-pubkey
+              readOnly: true
+            {{- end }}
       volumes:
         - name: socket
           hostPath:
@@ -152,10 +223,36 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
-        - name: handle-key
+        {{- if .Values.csi.enterprise.multiArray.enabled }}
+        - name: trusted-arrays
+          configMap:
+            name: {{ include "cosi-driver-qumulo.csiTrustedArraysName" . }}
+        {{- end }}
+        {{- if .Values.csi.caFile }}
+        - name: qumulo-ca
+          {{- if .Values.csi.caConfigMapName }}
+          configMap:
+            name: {{ .Values.csi.caConfigMapName }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+          {{- else }}
           secret:
-            secretName: {{ .Values.csi.handleKeySecret }}
-            defaultMode: 0400
+            secretName: {{ .Values.csi.caSecretName }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+          {{- end }}
+        {{- end }}
+        {{- if .Values.csi.handleVerifyPubKeySecret }}
+        - name: handle-verify-pubkey
+          secret:
+            secretName: {{ .Values.csi.handleVerifyPubKeySecret }}
+            defaultMode: 0440
+            items:
+              - key: pubkey
+                path: pubkey
+        {{- end }}
       {{- with .Values.csi.node.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

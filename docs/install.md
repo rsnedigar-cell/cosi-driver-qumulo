@@ -24,7 +24,7 @@ follow [csi.md](csi.md) for that stack.
 
 Workstation tools for the AWS path: [AWS CLI v2](https://docs.aws.amazon.com/cli/), Docker, and `kubectl`. Helm 3 is optional.
 
-CI publishes the 0.2.0 multi-architecture image (**`linux/amd64` and
+CI publishes the 1.0.0 multi-architecture image (**`linux/amd64` and
 `linux/arm64`**). The
 arm64 build is cross-compiled and has not yet been exercised on ARM
 hardware; treat Graviton as untested rather than unsupported.
@@ -93,24 +93,36 @@ token. Full privilege list: [qumulo-setup.md](qumulo-setup.md). Helper:
 
 ```bash
 # from a host that can run qq against the cluster
-./hack/create-driver-role.sh cosi-driver cosi-driver-role
+./hack/create-driver-role.sh cosi cosi-driver cosi-driver-role   # COSI S3 profile
+# CSI/file profile (includes cluster-wide tree deletion — see script header):
+# ALLOW_DESTRUCTIVE=1 ./hack/create-driver-role.sh csi csi-driver csi-driver-role
 qq auth_create_access_token local:cosi-driver
 ```
 
 Keep the token. You will put it in a Kubernetes Secret in step 6.
 
-A self-signed management certificate is the factory default. For a first
-bring-up you can set `insecureSkipTLSVerify: "true"` on the `BucketClass`.
-For production, install a real certificate (or mount `ca.crt` in the
-credentials Secret) and leave TLS verification on.
+A self-signed management certificate is the factory default. Mount `ca.crt`
+in the credentials Secret (step 6): a mounted `ca.crt` is **auto-detected**
+by both the Helm and Kustomize packages, so no `QUMULO_CA_FILE` is needed —
+and the stock Kustomize Deployment deliberately does not hard-code one, so
+a token-only Secret (no `ca.crt`) also starts when the certificate is
+publicly trusted. Set `QUMULO_CA_FILE` (Helm `qumulo.caFile`) only when the
+CA bundle lives outside the credentials Secret; if both are present they
+must be identical. Verification then applies on every RPC — including
+BucketAccess revoke and bucket delete after a restart, which carry no
+BucketClass parameters. Keep `QUMULO_INSECURE_SKIP_TLS_VERIFY` /
+`qumulo.insecureSkipTLSVerify` `false`. A BucketClass
+`insecureSkipTLSVerify: "true"` that differs from the driver-level setting
+is **rejected** (it cannot cover revoke/delete); for a disposable lab set
+the driver-level value instead and keep the class value matching or unset.
 
 ## 4. Get the image
 
 The published images are the default:
 
 ```bash
-docker pull ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0        # COSI (distroless)
-docker pull ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0-csi    # CSI (Alpine + mount helpers)
+docker pull ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0        # COSI (distroless)
+docker pull ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-csi    # CSI (Alpine + mount helpers)
 ```
 
 For air-gapped clusters, private registries, or source-verified builds,
@@ -127,8 +139,10 @@ aws ecr describe-repositories --repository-names cosi-driver-qumulo --region "$A
 aws ecr get-login-password --region "$AWS_REGION" \
   | docker login --username AWS --password-stdin "${ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
-docker build --platform linux/amd64 --build-arg VERSION=0.2.0 -t "${REPO}:0.2.0" .
-docker push "${REPO}:0.2.0"
+docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=1.0.0 -t "${REPO}:1.0.0" .
+docker push "${REPO}:1.0.0"
+docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=1.0.0 -t "${REPO}:1.0.0-csi" .
+docker push "${REPO}:1.0.0-csi"
 ```
 
 Same-account EKS node roles can pull this image with the usual
@@ -173,7 +187,9 @@ kubectl create secret generic qumulo-cosi-creds \
   --from-file=ca.crt=./qumulo-ca.crt
 ```
 
-If the Qumulo REST certificate is already trusted by the image, omit the CA:
+If the Qumulo REST certificate is already trusted by the image, omit the CA
+(the stock manifests set no `QUMULO_CA_FILE`, and a mounted `ca.crt` is
+auto-detected when present):
 
 ```bash
 kubectl create secret generic qumulo-cosi-creds \
@@ -182,7 +198,80 @@ kubectl create secret generic qumulo-cosi-creds \
 ```
 
 Username and password are accepted as a fallback (`username` + `password`
-keys). Prefer a token.
+keys). Prefer a token. **Upgrading:** a Secret combining a token with
+username/password is now rejected by default (both drivers) instead of
+warn-and-prefer-token — rotate it to one method, or set Helm
+`qumulo.allowTokenPasswordOverlap=true` during the transition. See
+[parameters.md](parameters.md#driver-credentials-secret) and the
+[CHANGELOG](../CHANGELOG.md) upgrade notes.
+
+### Protect grant replay records
+
+v1.0 requires a stable random `grant.key` in the COSI credentials Secret
+before the first grant. Generate at least 32 random bytes with a secret
+manager, store them as base64 text and add
+`--from-file=grant.key=/secure/path/grant.key` to the Secret creation
+command. Back it up and keep it unchanged across pods and REST credential
+rotations. The driver stores each one-time S3 credential in an authenticated,
+encrypted file **on the Qumulo filesystem** under
+`$QUMULO_BASE_PATH/.qumulo-cosi-grants/`, wrapped with key material derived
+from `grant.key`. Only the driver and trusted administrators should have
+access to the parent and its contents. Grant the driver directory creation,
+file read/write and unlink rights there. Keep all lifecycle directories
+outside user exports, shares and buckets, including imported buckets.
+
+v1.0 issues one S3 access key per local account without automatic rotation.
+A retried Grant replays the saved encrypted record and returns the same
+credential pair instead of minting a new key. Existing workload keys remain
+active. Revocation using the immutable account ID can still clean up without
+the encryption key. Rotate workload credentials by creating a separate
+BucketAccess, switching consumers and revoking the old access. The
+off-filesystem grant store and two-key rotation are **opt-in preview**, not the
+default path and not live-qualified. They require
+`cosi.persistence.enabled=true` (a writable PVC) and the single-replica COSI
+Deployment; the chart refuses `emptyDir` state. Back up that PVC and verify
+credential replay/recovery on the exact image before enabling either preview.
+See [Feature availability in v1.0](status.md#feature-availability-in-v1.0) and
+[enterprise persistence and HA](known-issues.md#enterprise-preview-persistence-and-ha).
+
+### Qualify policy writes
+
+Core 7.11.0's OpenAPI does not guarantee policy `If-Match` enforcement.
+**Managed creates and Grant are blocked by default.** Policy changes during
+revoke also require a configured writer. Before upgrading, test a disposable
+private bucket on the target Core build. Save the GET body and validator.
+PUT a harmless change with that exact validator, verify the complete document
+and a changed strong ETag, then try another change using the stale validator.
+Require a conflict and an unchanged document. Also check missing and
+unsupported headers and preservation of the policy Id, conditions and other
+statements. Never probe with a stale PUT on a production bucket.
+
+Core 7.11.0 (build 393623.1.162) returns no ETag on bucket policies and
+accepts a policy PUT carrying a stale `If-Match` with HTTP 200, so this
+test cannot succeed on Core 7.11.0. Leave
+`QUMULO_POLICY_IF_MATCH_VERIFIED` off and set
+`QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES=true` (Helm
+`qumulo.allowUnconditionalPolicyWrites=true`) with this driver as the
+single coordinated policy writer. Core 7.11.0 also returns principals
+written as `auth_id:<id>` as `local:<name>`; the driver treats the two
+spellings as the same principal only when `<id>` is a live local user or
+group named `<name>`, and it uses `explain-access` to tell a live user's
+statement from one left by a removed identity with the same name.
+
+After a successful test, set `QUMULO_POLICY_IF_MATCH_VERIFIED=true` in
+Kustomize or `qumulo.policyIfMatchVerified=true` in Helm. This setting
+records operator verification. Requalify after a Core upgrade. If validators
+are unavailable, the separate `QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES`
+or Helm `qumulo.allowUnconditionalPolicyWrites` option requires one
+coordinated writer, including during rollouts. Stop competing controllers
+and external editors first. Keep both settings off if neither guarantee is
+available. A rejected conditional PUT is never retried without its validator.
+Investigate any read-back mismatch against a known-good policy before
+resuming operations.
+
+The live `hack/kind-e2e.sh --cluster` flow also requires one of these
+environment variables set to `true` after meeting its prerequisites.
+The offline `--preflight` mode needs neither.
 
 ## 7. Install the driver
 
@@ -190,15 +279,16 @@ keys). Prefer a token.
 
 Point the manifest at your ECR image, replace `qumulo.example.internal` in
 `deploy/kustomize/deployment.yaml` with the REST hostname reachable by the
-pod, then apply:
+pod, configure the qualified policy writer described above, then apply:
 
 ```bash
 # requires the kustomize CLI (or edit deploy/kustomize/deployment.yaml by hand)
 cd deploy/kustomize
 kustomize edit set image \
-  ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:0.2.0"
+  ghcr.io/rsnedigar-cell/cosi-driver-qumulo="${REPO}:1.0.0"
 cd ../..
 
+kubectl apply -f deploy/namespace.yaml   # shared bootstrap; neither overlay owns it
 kubectl apply -k deploy/kustomize
 kubectl -n qumulo-cosi rollout status deploy/qumulo-cosi-driver --timeout=180s
 ```
@@ -207,25 +297,68 @@ You should see **2/2** containers ready (sidecar + driver).
 
 ### Helm
 
+This example assumes the stale-write test passed.
+
 ```bash
 helm install qumulo-cosi deploy/helm/cosi-driver-qumulo \
   --namespace qumulo-cosi \
   --create-namespace \
   --set image.repository="${ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com/cosi-driver-qumulo" \
-  --set image.tag=0.2.0 \
-  --set qumulo.endpoint="qumulo.apps.internal"
+  --set image.tag=1.0.0 \
+  --set qumulo.endpoint="qumulo.apps.internal" \
+  --set qumulo.policyIfMatchVerified=true
 ```
 
 Helm does not create the credentials Secret. Complete step 6 first.
+
+Enterprise grant rotation/off-filesystem grants, guardrails/audit, REST
+resilience, tracing, and CSI journal/dataset/multi-array/floating-IP/showback
+settings are opt-in preview and default off. They are not covered by the live core
+qualification above. Before enabling them, read the
+[chart enterprise matrix](../deploy/helm/cosi-driver-qumulo/README.md#opt-in-enterprise-preview-and-durable-state)
+and [persistence/HA requirements](known-issues.md#enterprise-preview-persistence-and-ha).
+In particular, COSI grant/audit state requires a PVC, local CSI journal/dataset
+state requires one `Recreate` PVC-backed replica, and multi-replica CSI is
+restricted to qualified remote-journal-only operation.
 
 ### Add NFS and SMB CSI
 
 The release image also contains `/qumulo-csi-driver` and the NFS/CIFS mount
 helpers. The Helm chart keeps CSI disabled until the endpoint, client
-networks, handle-signing key, SMB trustee, and SMB node credentials are
-configured. Enable it with `csi.enabled=true`, or install the standalone
-[`deploy/csi`](../deploy/csi) manifests. Complete instructions and parameter
-tables: [csi.md](csi.md).
+networks, handle-signing key, node verification public key, SMB trustee, and
+SMB node credentials are configured. Enable it with `csi.enabled=true`, or
+install the standalone [`deploy/csi`](../deploy/csi) manifests. Complete
+instructions and parameter tables: [csi.md](csi.md).
+
+Both install paths require the handle-signing Secret on the CSI controller and
+the derived verification public-key Secret on the CSI node DaemonSet:
+
+```bash
+kubectl create namespace qumulo-cosi
+openssl rand -base64 48 > ./handle.key
+kubectl create secret generic qumulo-csi-handle-key \
+  -n qumulo-cosi --from-file=key=./handle.key
+
+# Derive the base64 32-byte Ed25519 public key (SHA-256 of the handle key is
+# the Ed25519 seed) with the shipped CLI:
+./bin/qumulo-csi-driver --print-handle-verify-pubkey \
+  --handle-key-file=./handle.key > ./pubkey
+# or: make handle-verify-pubkey HANDLE_KEY_FILE=./handle.key > ./pubkey
+
+kubectl create secret generic qumulo-csi-handle-verify-pubkey \
+  -n qumulo-cosi --from-file=pubkey=./pubkey
+```
+
+Node pods never mount `qumulo-csi-handle-key`. The Helm default
+`csi.handleVerifyPubKeySecret=qumulo-csi-handle-verify-pubkey` and the
+Kustomize base mount that public-key Secret non-optionally. Setting the Helm
+value to empty disables node verification, and every node publish then fails
+closed unless the explicit legacy opt-out
+`QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES=true` is set (never recommended;
+the stock manifests keep it unset). The shipped tenancy posture is
+`fsGroupPolicy: None`, default `directoryMode: "0777"`, NFS `sec=sys`, and
+no per-namespace Kerberos/AD identity mapping; see [csi.md](csi.md) and
+[status.md](status.md#feature-availability-in-v1.0).
 
 ## 8. Create the classes
 
@@ -249,7 +382,9 @@ Minimum fields that must be correct:
 | `parameters.restPort` | `8000` unless you front REST on another port |
 | `parameters.credentialsSecretName` | Omit with the standard manifests; the driver reads the mounted `qumulo-cosi-creds` Secret |
 | `parameters.credentialsSecretNamespace` | Omit with the standard manifests |
-| `parameters.insecureSkipTLSVerify` | `"true"` only for a lab / self-signed cert |
+| `parameters.s3Port` | `9000` (fixed Qumulo S3 listener) |
+| `parameters.region` | `us-east-1` (must match the driver process default) |
+| `parameters.insecureSkipTLSVerify` | Omit, or match the driver level exactly (`"false"` with stock manifests). A differing class value is rejected; lab bypasses belong on the driver (`qumulo.insecureSkipTLSVerify=true`), never class-only |
 | `authenticationType` (access class) | `Key` |
 
 Leave `versioning` unset until you need it. All parameters:
@@ -356,7 +491,7 @@ Configure path-style addressing for the profile
 | `ImagePullBackOff` | GHCR/ECR image is private, the tag is wrong, or a locally built image does not match the node architecture |
 | `CreateContainerConfigError` / missing volume | Secret `qumulo-cosi-creds` was not created in `qumulo-cosi` |
 | `BucketClaim` never Ready; driver logs show dial/timeout | Security group or routing: pods cannot reach Qumulo **:8000** |
-| `x509: certificate signed by unknown authority` | Set `insecureSkipTLSVerify: "true"` for a lab cert, or add `ca.crt` to the Secret |
+| `x509: certificate signed by unknown authority` | Add `ca.crt` to `qumulo-cosi-creds` — a mounted `ca.crt` is auto-detected, no `QUMULO_CA_FILE` needed (set it, Helm `qumulo.caFile`, only for a CA mounted outside the Secret). A class-only `insecureSkipTLSVerify: "true"` is rejected unless the driver level matches, and never covers revoke/delete |
 | `UNAUTHENTICATED` / 401 | Token is wrong, expired, or the user lacks privileges |
 | `BucketAccess` never granted | Same as above; also check that S3 is enabled and `/k8s-buckets` exists |
 | App: `QumuloUnsupportedTrailerChecksumFormat` | SDK checksum trailers; set `when_required` / `WHEN_REQUIRED` |
@@ -364,6 +499,43 @@ Configure path-style addressing for the profile
 | App: 403 on PUT after a successful Grant | Expected without a directory ACE; this driver fails the Grant unless it can install the ACE. Check driver logs for ACL errors |
 | App: connection timeout to `:9000` | Security group: application pods need **9000**, not only the driver |
 | Endpoint in the Secret is a name that does not resolve in the pod | `parameters.endpoint` must be cluster-reachable DNS or an IP |
+
+### Recovering an interrupted COSI bucket create
+
+The driver exclusively creates the final root directory and registers it
+with `create_fs_path=false`. Empty directories in
+`<basePath>/.qumulo-cosi-create-intents/` record separate evidence of the
+mkdir and a successful registration. The registration record binds the
+exact request, original root file ID and Core creation time. After a restart
+only that receipt or a matching policy Id allows completion. Normal success
+cleans both receipts. A failed policy write can roll back the registration
+created by that call and unlink its still-empty root by file ID. A nonempty
+root keeps its own receipt for a retry.
+
+A conflict, a lost POST response, or a crash before a receipt is durable
+can leave an unmarked resource. Old spec-only intents never authorize
+adoption. Check Core audit history, directory IDs, creation times and
+ownership before intervening. Preserve competing registrations and data.
+For a confirmed abandoned create, unregister only that bucket, preserve any
+nonempty directory and retry with a clean path. Never fabricate receipts.
+Use the same checks for an unverified same-name local user. Previously
+issued account IDs containing an auth ID remain usable for revoke.
+Legacy revoke without an auth ID uses the authenticated grant record
+when one exists: it must match the current identity and key prefix, and a
+mismatch fails closed. A 0.1.0-era account has no grant record and no
+creation receipt; its revoke converges with the name-scoped cleanup 0.1.0
+performed. An account that has a creation receipt but no readable grant
+record fails closed and needs operator review.
+
+### Recovering a purge
+
+Purge requires a matching ownership marker and a deletion decision that
+permits purge. The driver records authorization under
+`<basePath>/.qumulo-cosi-purges/` before unregistering. A restart can
+resume the original tree by file ID even without a delete context. An
+absent bucket without this record retains its root, including interrupted
+purges from older releases. Audit these manually before any cleanup.
+A missing or malformed ownership marker also defaults to retention.
 
 ## Uninstall
 
@@ -386,6 +558,7 @@ kubectl delete -k deploy/kustomize --ignore-not-found
 # helm uninstall qumulo-cosi -n qumulo-cosi
 # COSI-only installation only (never while CSI PVs exist):
 kubectl delete secret qumulo-cosi-creds -n qumulo-cosi --ignore-not-found
+kubectl delete secret qumulo-csi-creds -n qumulo-cosi --ignore-not-found
 kubectl delete namespace qumulo-cosi --ignore-not-found
 # optional: remove COSI itself
 # kubectl delete -k github.com/kubernetes-sigs/container-object-storage-interface?ref=v0.2.2
@@ -398,7 +571,9 @@ of pushing to ECR, and set `parameters.endpoint` to an address the **kind
 node** can reach (not `localhost` on the host):
 
 ```bash
-docker build --platform linux/amd64 --build-arg VERSION=0.2.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0 .
-kind load docker-image ghcr.io/rsnedigar-cell/cosi-driver-qumulo:0.2.0 --name cosi
+docker buildx build --load --platform linux/amd64 --target cosi --build-arg VERSION=1.0.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0 .
+docker buildx build --load --platform linux/amd64 --target csi --build-arg VERSION=1.0.0 -t ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-csi .
+kind load docker-image ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0 --name cosi
+kind load docker-image ghcr.io/rsnedigar-cell/cosi-driver-qumulo:1.0.0-csi --name cosi
 # then steps 5–10
 ```

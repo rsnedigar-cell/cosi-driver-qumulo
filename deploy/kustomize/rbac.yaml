@@ -11,6 +11,7 @@ metadata:
   name: qumulo-cosi-driver
   namespace: qumulo-cosi
 rules:
+  # Sidecar leader election and COSI single-writer leader election.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
@@ -44,9 +45,10 @@ rules:
   - apiGroups: ["objectstorage.k8s.io"]
     resources: ["buckets/status", "bucketaccesses/status", "bucketclaims/status"]
     verbs: ["get", "update", "patch"]
+  # Least privilege: v0.2.2 sidecar needs get/create/update/delete only.
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "create", "update", "delete"]
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch", "update"]

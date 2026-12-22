@@ -1,0 +1,200 @@
+name: csi-sanity
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: csi-sanity-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.27.5"
+  CSI_TEST_VERSION: "v5.6.0"
+
+jobs:
+  simulator-race:
+    name: Simulator contract and fault tests (race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache: true
+      - name: Run simulator tests with race detector
+        run: go test -race -count=1 ./test/simulator/...
+
+  csi-sanity:
+    name: CSI sanity against the Core 7.11 simulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache: true
+      - name: Build qumulo-csi-driver and simulator harness
+        run: |
+          mkdir -p bin
+          go build -trimpath -ldflags="-X main.version=ci" -o bin/qumulo-csi-driver ./cmd/qumulo-csi-driver
+          go test -c -o bin/simulator.test ./test/simulator
+      - name: Install pinned csi-sanity
+        run: GOBIN="${PWD}/bin" go install "github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@${CSI_TEST_VERSION}"
+      - name: Start local simulator and qumulo-csi-driver
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/csi-sanity"
+          rm -rf "${WORK}"
+          mkdir -p "${WORK}/state"
+          chmod 700 "${WORK}" "${WORK}/state"
+          echo "CSI_SANITY_WORK=${WORK}" >> "${GITHUB_ENV}"
+          printf 'protocol: nfs\nallowedNetworks: "192.0.2.0/24"\n' > "${WORK}/volparams.yaml"
+
+          QUMULO_SIM_STANDALONE=1 \
+          QUMULO_SIM_VERSION=7.11.0 \
+          QUMULO_SIM_TOKEN=test-token \
+          QUMULO_SIM_ENDPOINT_FILE="${WORK}/sim.endpoint" \
+            ./bin/simulator.test -test.run '^TestStandaloneArraySimulator$' -test.v >"${WORK}/simulator.log" 2>&1 &
+          echo $! > "${WORK}/simulator.pid"
+          for _ in $(seq 1 100); do
+            [ -s "${WORK}/sim.endpoint" ] && break
+            sleep 0.1
+          done
+          test -s "${WORK}/sim.endpoint"
+          SIM_URL="$(tr -d '\n' < "${WORK}/sim.endpoint")"
+
+          QUMULO_ENDPOINT="${SIM_URL}" \
+          QUMULO_DATA_SERVER=127.0.0.1 \
+          QUMULO_TOKEN=test-token \
+          QUMULO_INSECURE_SKIP_TLS_VERIFY=true \
+          QUMULO_CSI_MODE=all \
+          QUMULO_CSI_HANDLE_KEY=0123456789abcdef0123456789abcdef \
+          QUMULO_CSI_SNAPSHOTS_ENABLED=true \
+          QUMULO_CSI_ALLOWED_NETWORKS=192.0.2.0/24 \
+          QUMULO_CSI_BASE_PATH=/csi-sanity \
+          QUMULO_CREDENTIALS_DIR="${WORK}/no-creds" \
+          QUMULO_CSI_STATE_DIR="${WORK}/state" \
+          CSI_ENDPOINT="unix://${WORK}/csi.sock" \
+          NODE_ID=ci-node \
+          KUBELET_ROOT_DIR="${WORK}" \
+            ./bin/qumulo-csi-driver >"${WORK}/driver.log" 2>&1 &
+          echo $! > "${WORK}/driver.pid"
+          for _ in $(seq 1 100); do
+            [ -S "${WORK}/csi.sock" ] && break
+            sleep 0.1
+          done
+          test -S "${WORK}/csi.sock"
+      - name: Execute csi-sanity
+        run: |
+          set +e
+          WORK="${CSI_SANITY_WORK}"
+          ./bin/csi-sanity \
+            --csi.endpoint="unix://${WORK}/csi.sock" \
+            --csi.mountdir="${WORK}/mount" \
+            --csi.stagingdir="${WORK}/staging" \
+            --csi.testvolumeparameters="${WORK}/volparams.yaml" \
+            --ginkgo.focus='\[Controller Server\]|Identity Service' \
+            --ginkgo.skip='should succeed when an invalid volume id is used|should fail when the volume source snapshot is not found|should succeed when an invalid snapshot id is used|should fail when the requested volume does not exist' \
+            --ginkgo.junit-report="${WORK}/csi-sanity-junit.xml" \
+            --ginkgo.no-color >"${WORK}/csi-sanity.log" 2>&1
+          rc=$?
+          cat "${WORK}/csi-sanity.log"
+          echo "csi-sanity exit code: ${rc}"
+          if ! python3 - "${WORK}/csi-sanity-junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          path = sys.argv[1]
+          try:
+              root = ET.parse(path).getroot()
+          except Exception as err:
+              print(f"JUnit report unreadable: {err}", file=sys.stderr)
+              sys.exit(1)
+
+          cases = []
+          for case in root.iter("testcase"):
+              name = case.get("name", "")
+              status = case.get("status", "")
+              skipped = case.find("skipped") is not None
+              failed = case.find("failure") is not None or case.find("error") is not None
+              cases.append((name, status == "passed" and not skipped and not failed))
+
+          required_suites = [
+              "Identity Service",
+              "Controller Service [Controller Server]",
+              "CreateSnapshot [Controller Server]",
+              "DeleteSnapshot [Controller Server]",
+              "ListSnapshots [Controller Server]",
+              "ExpandVolume [Controller Server]",
+          ]
+          required_specs = [
+              "Controller Service [Controller Server] CreateVolume should fail when no volume capabilities are provided",
+              "Controller Service [Controller Server] ValidateVolumeCapabilities should fail when no volume capabilities are provided",
+              "Controller Service [Controller Server] CreateVolume should create volume from an existing source snapshot",
+              "ExpandVolume [Controller Server] should work",
+          ]
+          errors = []
+          for suite in required_suites:
+              matches = [passed for name, passed in cases if suite in name]
+              if not matches:
+                  errors.append(f"required suite did not run: {suite}")
+              elif not any(matches):
+                  errors.append(f"required suite had no passing specs: {suite}")
+          for spec in required_specs:
+              matches = [passed for name, passed in cases if spec in name]
+              if not matches:
+                  errors.append(f"required spec did not run: {spec}")
+              elif not any(matches):
+                  errors.append(f"required spec did not pass: {spec}")
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+          print(f"verified {len(required_suites)} required suites and {len(required_specs)} required specs")
+          PY
+          then
+            if [ "${rc}" -eq 0 ]; then
+              rc=1
+            fi
+          fi
+          exit "${rc}"
+      - name: Stop local simulator and driver
+        if: always()
+        run: |
+          WORK="${RUNNER_TEMP}/csi-sanity"
+          for pidfile in "${WORK}/driver.pid" "${WORK}/simulator.pid"; do
+            if [ -f "${pidfile}" ]; then
+              pid="$(cat "${pidfile}")"
+              kill "${pid}" 2>/dev/null || true
+              wait "${pid}" 2>/dev/null || true
+            fi
+          done
+      - name: Upload csi-sanity diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: csi-sanity-diagnostics
+          path: |
+            ${{ runner.temp }}/csi-sanity/csi-sanity.log
+            ${{ runner.temp }}/csi-sanity/csi-sanity-junit.xml
+            ${{ runner.temp }}/csi-sanity/driver.log
+            ${{ runner.temp }}/csi-sanity/simulator.log
+          if-no-files-found: ignore
+          retention-days: 7

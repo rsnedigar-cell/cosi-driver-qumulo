@@ -1,0 +1,107 @@
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: qumulo-csi-node
+  labels:
+    app.kubernetes.io/name: qumulo-csi
+    app.kubernetes.io/component: scc
+    app.kubernetes.io/managed-by: qumulo-deploy
+  annotations:
+    kubernetes.io/description: >-
+      Dedicated mount-capable SCC for the Qumulo CSI node DaemonSet. Grants
+      hostNetwork, hostPath, bidirectional mount propagation, privileged
+      execution, runtime/default seccomp and CAP_SYS_ADMIN needed to mount NFS
+      and SMB volumes. It is bound only to the rendered node ServiceAccount by
+      a cluster administrator; controllers and COSI workloads must use
+      restricted-v2 and never this SCC.
+allowPrivilegedContainer: true
+allowPrivilegeEscalation: true
+allowHostDirVolumePlugin: true
+allowHostNetwork: true
+allowHostPorts: false
+allowHostPID: false
+allowHostIPC: false
+seccompProfiles:
+  - runtime/default
+allowedCapabilities:
+  - SYS_ADMIN
+defaultAddCapabilities: []
+requiredDropCapabilities: []
+allowedFlexVolumes: []
+allowedUnsafeSysctls: []
+forbiddenSysctls:
+  - "*"
+readOnlyRootFilesystem: false
+runAsUser:
+  type: RunAsAny
+seLinuxContext:
+  type: RunAsAny
+fsGroup:
+  type: RunAsAny
+supplementalGroups:
+  type: RunAsAny
+volumes:
+  - configMap
+  - downwardAPI
+  - emptyDir
+  - hostPath
+  - projected
+  - secret
+priority: 10
+users: []
+groups: []
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: qumulo-csi-node-hostpaths
+  labels:
+    app.kubernetes.io/name: qumulo-csi
+    app.kubernetes.io/component: admission-policy
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: qumulo-csi-node-workload
+      expression: >-
+        has(object.metadata.labels) &&
+        object.metadata.labels['app.kubernetes.io/component'] in ['csi-node', 'node'] &&
+        object.spec.containers.exists(c, c.name == 'qumulo-csi-node')
+  variables:
+    - name: hostPathVolumes
+      expression: >-
+        has(object.spec.volumes) ?
+        object.spec.volumes.filter(v, has(v.hostPath)) : []
+  validations:
+    - expression: >-
+        variables.hostPathVolumes.all(v,
+          v.hostPath.path == '/var/lib/kubelet' ||
+          v.hostPath.path == '/var/lib/kubelet/plugins' ||
+          (v.hostPath.path.startsWith('/var/lib/kubelet/plugins/') &&
+           !v.hostPath.path.contains('/../') && !v.hostPath.path.endsWith('/..')) ||
+          v.hostPath.path == '/var/lib/kubelet/plugins_registry' ||
+          (v.hostPath.path.startsWith('/var/lib/kubelet/plugins_registry/') &&
+           !v.hostPath.path.contains('/../') && !v.hostPath.path.endsWith('/..')) ||
+          v.hostPath.path == '/var/lib/kubelet/pods' ||
+          (v.hostPath.path.startsWith('/var/lib/kubelet/pods/') &&
+           !v.hostPath.path.contains('/../') && !v.hostPath.path.endsWith('/..')))
+      message: >-
+        Qumulo CSI node hostPath volumes are limited to /var/lib/kubelet and
+        the kubelet plugins, plugins_registry and pods paths.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: qumulo-csi-node-hostpaths
+  labels:
+    app.kubernetes.io/name: qumulo-csi
+    app.kubernetes.io/component: admission-policy
+spec:
+  policyName: qumulo-csi-node-hostpaths
+  validationActions:
+    - Deny

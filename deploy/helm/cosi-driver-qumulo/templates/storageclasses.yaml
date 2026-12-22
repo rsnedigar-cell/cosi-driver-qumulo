@@ -12,6 +12,12 @@ allowVolumeExpansion: true
 volumeBindingMode: Immediate
 parameters:
   protocol: nfs
+  {{- if .Values.csi.enterprise.multiArray.enabled }}
+  # Multi-array provisioning picks the array by endpoint. Always set it:
+  # StorageClass parameters cannot be changed once a second array is added.
+  # The REST port is included if another trusted array has the same host.
+  endpoint: {{ include "cosi-driver-qumulo.storageClassEndpoint" . | quote }}
+  {{- end }}
   basePath: {{ .Values.csi.basePath | quote }}
   allowedNetworks: {{ join "," .Values.csi.allowedNetworks | quote }}
   directoryMode: {{ .Values.csi.storageClasses.nfs.directoryMode | quote }}
@@ -40,6 +46,12 @@ allowVolumeExpansion: true
 volumeBindingMode: Immediate
 parameters:
   protocol: smb
+  {{- if .Values.csi.enterprise.multiArray.enabled }}
+  # Multi-array provisioning picks the array by endpoint. Always set it:
+  # StorageClass parameters cannot be changed once a second array is added.
+  # The REST port is included if another trusted array has the same host.
+  endpoint: {{ include "cosi-driver-qumulo.storageClassEndpoint" . | quote }}
+  {{- end }}
   basePath: {{ .Values.csi.basePath | quote }}
   allowedNetworks: {{ join "," .Values.csi.allowedNetworks | quote }}
   directoryMode: {{ .Values.csi.storageClasses.smb.directoryMode | quote }}

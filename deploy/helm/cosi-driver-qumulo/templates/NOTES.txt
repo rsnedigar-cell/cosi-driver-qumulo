@@ -1,3 +1,4 @@
+{{- if .Values.cosi.enabled }}
 cosi-driver-qumulo {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
 1. Confirm the credentials Secret exists (the chart does not create it):
@@ -21,9 +22,26 @@ Metrics: http://{{ include "cosi-driver-qumulo.fullname" . }}.{{ .Release.Namesp
 {{ else }}
 Metrics Service: disabled
 {{ end }}
+{{- else }}
+cosi-driver-qumulo {{ .Chart.AppVersion }} (CSI-only) is installed in namespace {{ .Release.Namespace }}.
+COSI is disabled (cosi.enabled=false); no COSI Deployment or Service was created.
+{{- end }}
 {{ if .Values.csi.enabled }}
 CSI driver: {{ .Values.csi.driverName }}
-Handle signing Secret: {{ .Values.csi.handleKeySecret }}
+Handle signing Secret (controller only): {{ .Values.csi.handleKeySecret }}
+Handle verification public-key Secret (node only): {{ default "(disabled)" .Values.csi.handleVerifyPubKeySecret }}
+CSI credentials Secret: {{ include "cosi-driver-qumulo.csiCredentialsSecret" . }}
+CSI image: {{ include "cosi-driver-qumulo.csiImage" . }}
 NFS StorageClass: {{ ternary .Values.csi.storageClasses.nfs.name "disabled" .Values.csi.storageClasses.nfs.create }}
 SMB StorageClass: {{ ternary .Values.csi.storageClasses.smb.name "disabled" .Values.csi.storageClasses.smb.create }}
+CSI snapshots sidecar: {{ ternary "enabled" "disabled" .Values.csi.snapshots.enabled }}
+{{- if .Values.csi.snapshots.enabled }}
+{{- if .Values.csi.controller.persistence.enabled }}
+CSI snapshot fence: durable (one controller replica with a PVC)
+{{- else }}
+CSI snapshot fence: private to each controller pod; the array decides whether a
+  snapshot still blocks a volume deletion. For one durable fence, set
+  csi.controller.persistence.enabled=true and csi.controller.replicaCount=1.
+{{- end }}
+{{- end }}
 {{ end }}

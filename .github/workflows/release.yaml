@@ -1,0 +1,855 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact existing protected semver tag ref (vMAJOR.MINOR.PATCH); the dispatched ref must be that tag"
+        required: true
+        type: string
+
+# Least privilege by default. Package-write and OIDC signing permissions are
+# granted only to the tag-restricted promotion and Helm publication jobs.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
+  IMAGE_DOCTOR: ghcr.io/rsnedigar-cell/cosi-driver-qumulo-doctor
+  GOVULNCHECK_VERSION: v1.11.0
+  KUBECONFORM_VERSION: v0.8.0
+  TRIVY_VERSION: v0.58.1
+  CRANE_VERSION: v0.20.3
+
+jobs:
+  validate-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27.5"
+          check-latest: false
+          cache: true
+      - name: Enforce exact protected semver tag
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${REF_TYPE}" != "tag" || "${REF}" != refs/tags/* ]]; then
+            echo "::error::release must run from an exact tag ref, got ref '${REF}' (type '${REF_TYPE}')" >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            raw="${REQUESTED_VERSION}"
+            if [[ "${raw}" != "${REF_NAME}" ]]; then
+              echo "::error::workflow_dispatch version '${raw}' must exactly match the dispatched tag ref '${REF_NAME}'" >&2
+              exit 1
+            fi
+          elif [[ "${EVENT_NAME}" == "push" ]]; then
+            raw="${REF_NAME}"
+          else
+            echo "::error::unsupported release event '${EVENT_NAME}'" >&2
+            exit 1
+          fi
+          case "${raw}" in
+            ""|latest|main|master|dev|edge|nightly|stable|canary)
+              echo "::error::release requires an immutable semver tag, got '${raw}'" >&2
+              exit 1
+              ;;
+          esac
+          # Strict immutable semver tag:
+          # ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$
+          if [[ ! "${raw}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release tag '${raw}' must match ^v[0-9]+.[0-9]+.[0-9]+(-[0-9A-Za-z.-]+)?$" >&2
+            exit 1
+          fi
+          if [[ "${REF}" != "refs/tags/${raw}" ]]; then
+            echo "::error::release ref '${REF}' is not the exact tag ref refs/tags/${raw}" >&2
+            exit 1
+          fi
+          resolved="$(git rev-parse --verify "${REF}^{commit}")"
+          head="$(git rev-parse --verify HEAD^{commit})"
+          tag_object="$(git rev-parse --verify "${REF}")"
+          if [[ "${resolved}" != "${head}" ]]; then
+            echo "::error::checked out HEAD ${head} does not resolve to tag commit ${resolved}" >&2
+            exit 1
+          fi
+          if [[ "${resolved}" != "${EVENT_SHA}" && "${tag_object}" != "${EVENT_SHA}" ]]; then
+            echo "::error::tag ${raw} resolves to ${resolved}, not event SHA ${EVENT_SHA}" >&2
+            exit 1
+          fi
+          tag="${raw}"
+          version="${tag#v}"
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "commit=${resolved}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Validated exact protected release tag ${tag} at commit ${resolved} (image/chart version ${version})"
+      - name: Verify release version alignment
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION}"
+          chart_version=$(awk '$1 == "version:" { print $2; exit }' deploy/helm/cosi-driver-qumulo/Chart.yaml)
+          app_version=$(awk '$1 == "appVersion:" { gsub(/"/, "", $2); print $2; exit }' deploy/helm/cosi-driver-qumulo/Chart.yaml)
+          values_tag=$(awk '$1 == "tag:" { gsub(/"/, "", $2); print $2; exit }' deploy/helm/cosi-driver-qumulo/values.yaml)
+          kustomize_tag=$(awk '$1 == "newTag:" { gsub(/"/, "", $2); print $2; exit }' deploy/kustomize/kustomization.yaml)
+          csi_kustomize_tag=$(awk '$1 == "newTag:" { gsub(/"/, "", $2); print $2; exit }' deploy/csi/base/kustomization.yaml)
+          make_tag=$(awk '/^TAG \?=/ { print $3; exit }' Makefile)
+          cosi_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-cosi-driver/main.go)
+          csi_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-csi-driver/main.go)
+          failed=0
+          check() {
+            local name="$1" got="$2" want="$3"
+            if [[ "${got}" != "${want}" ]]; then
+              echo "::error::version alignment: ${name} is '${got}', want '${want}'" >&2
+              failed=1
+            fi
+          }
+          check "Chart.yaml version" "${chart_version}" "${version}"
+          check "Chart.yaml appVersion" "${app_version}" "${version}"
+          check "values.yaml image.tag" "${values_tag}" "${version}"
+          check "deploy/kustomize newTag" "${kustomize_tag}" "${version}"
+          check "deploy/csi/base newTag" "${csi_kustomize_tag}" "${version}-csi"
+          check "Makefile TAG" "${make_tag}" "${version}"
+          check "cmd/qumulo-cosi-driver version" "${cosi_source_version}" "${version}"
+          check "cmd/qumulo-csi-driver version" "${csi_source_version}" "${version}"
+          if [[ "${failed}" -ne 0 ]]; then
+            exit 1
+          fi
+          echo "Release version ${version} is aligned across Chart.yaml, values.yaml, Kustomize (${version}-csi), Makefile, and both driver version variables"
+      - name: Verify doctor source version alignment
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          doctor_source_version=$(awk -F'"' '/^var version =/ { print $2; exit }' cmd/qumulo-doctor/main.go)
+          if [[ "${doctor_source_version}" != "${VERSION}" ]]; then
+            echo "::error::version alignment: cmd/qumulo-doctor/main.go version is '${doctor_source_version}', want '${VERSION}'" >&2
+            exit 1
+          fi
+          echo "cmd/qumulo-doctor/main.go source version is aligned with release ${VERSION}"
+      - name: Verify built binary version output
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          trap 'rm -rf "${out}"' EXIT
+          for target in qumulo-cosi-driver qumulo-csi-driver qumulo-doctor; do
+            go build -ldflags "-X main.version=${VERSION}" -o "${out}/${target}" "./cmd/${target}"
+            if ! actual="$("${out}/${target}" --version 2>&1)"; then
+              echo "::error::${target} --version failed; every release binary must support --version and report '${VERSION}'" >&2
+              echo "${actual}" >&2
+              exit 1
+            fi
+            if [[ "${actual}" != "${VERSION}" ]]; then
+              echo "::error::${target} --version reported '${actual}', want '${VERSION}'" >&2
+              exit 1
+            fi
+            echo "${target} --version verified as ${actual}"
+          done
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+      - name: Verify release hygiene
+        run: ./hack/verify-release-hygiene.sh
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION} ./...
+
+  test:
+    needs: validate-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.validate-tag.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked-out tag commit
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.validate-tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse --verify HEAD^{commit})"
+          if [[ "${head}" != "${EXPECTED_COMMIT}" ]]; then
+            echo "::error::test checkout ${head} does not match validated tag commit ${EXPECTED_COMMIT}" >&2
+            exit 1
+          fi
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27.5"
+          check-latest: false
+          cache: true
+      - name: Go vet
+        run: go vet ./...
+      - name: Race tests including csi-sanity harness and workflow tests
+        run: |
+          go test -race -count=1 ./...
+          go test -race -count=1 ./test/simulator/... ./test/
+      - uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4
+        with:
+          version: "v1.36.3"
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: "v3.18.6"
+      - name: Verify deployed topology contract
+        run: ./hack/verify-deploy-topology.sh
+
+  build-and-scan:
+    needs: [validate-tag, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: cosi
+            repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
+            tag_suffix: ""
+            expected_entrypoint: '["/qumulo-cosi-driver"]'
+          - target: csi
+            repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo
+            tag_suffix: "-csi"
+            expected_entrypoint: '["/sbin/tini", "--", "/qumulo-csi-driver"]'
+          - target: doctor
+            repository: ghcr.io/rsnedigar-cell/cosi-driver-qumulo-doctor
+            tag_suffix: ""
+            expected_entrypoint: '["/qumulo-doctor"]'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.validate-tag.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked-out tag commit
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.validate-tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse --verify HEAD^{commit})"
+          if [[ "${head}" != "${EXPECTED_COMMIT}" ]]; then
+            echo "::error::build checkout ${head} does not match validated tag commit ${EXPECTED_COMMIT}" >&2
+            exit 1
+          fi
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        with:
+          platforms: arm64
+          image: tonistiigi/binfmt:qemu-v9.2.2@sha256:1b804311fe87047a4c96d38b4b3ef6f62fca8cd125265917a9e3dc3c996c39e6
+          cache-image: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          version: v0.39.1
+          driver: docker-container
+          driver-opts: |
+            image=moby/buildkit:v0.29.0@sha256:0039c1d47e8748b5afea56f4e85f14febaf34452bd99d9552d2daa82262b5cc5
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+      - name: Build ${{ matrix.target }} multi-arch image once (OCI layout, not pushed)
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=oci,dest=dist/${{ matrix.target }}-oci.tar
+          tags: ${{ matrix.repository }}:${{ needs.validate-tag.outputs.version }}${{ matrix.tag_suffix }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.validate-tag.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.validate-tag.outputs.commit }}
+          build-args: |
+            VERSION=${{ needs.validate-tag.outputs.version }}
+            VCS_REF=${{ needs.validate-tag.outputs.commit }}
+          pull: true
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+      - name: Extract OCI layout, verify platform digests and built runtime config
+        id: layout
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          REPOSITORY: ${{ matrix.repository }}
+          EXPECTED_USER: "65532:65532"
+          EXPECTED_ENTRYPOINT: ${{ matrix.expected_entrypoint }}
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          layout="dist/${TARGET}-oci"
+          rm -rf "${layout}" "dist/${TARGET}-oci-amd64" "dist/${TARGET}-oci-arm64"
+          mkdir -p "${layout}"
+          tar -xf "dist/${TARGET}-oci.tar" -C "${layout}"
+          test -f "${layout}/oci-layout" || { echo "::error::OCI layout missing oci-layout" >&2; exit 1; }
+          test -f "${layout}/index.json" || { echo "::error::OCI layout missing index.json" >&2; exit 1; }
+          top_count="$(jq -er '.manifests | length' "${layout}/index.json")"
+          if [[ "${top_count}" != "1" ]]; then
+            echo "::error::OCI layout index.json must contain one tagged image index (got ${top_count})" >&2
+            exit 1
+          fi
+          top_digest="$(jq -er '.manifests[0].digest' "${layout}/index.json")"
+          top_media="$(jq -er '.manifests[0].mediaType' "${layout}/index.json")"
+          if [[ ! "${top_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::invalid top-level OCI digest '${top_digest}'" >&2
+            exit 1
+          fi
+          if [[ -n "${BUILD_DIGEST}" && "${BUILD_DIGEST}" != "${top_digest}" ]]; then
+            echo "::error::layout index ${top_digest} does not match BuildKit output digest ${BUILD_DIGEST}" >&2
+            exit 1
+          fi
+          top_blob="${layout}/blobs/sha256/${top_digest#sha256:}"
+          test -f "${top_blob}" || { echo "::error::missing top-level index blob ${top_digest}" >&2; exit 1; }
+          actual_top="sha256:$(sha256sum "${top_blob}" | awk '{print $1}')"
+          if [[ "${actual_top}" != "${top_digest}" ]]; then
+            echo "::error::top-level index blob digest mismatch (${actual_top} != ${top_digest})" >&2
+            exit 1
+          fi
+          case "${top_media}" in
+            application/vnd.oci.image.index.v1+json|application/vnd.docker.distribution.manifest.list.v2+json) ;;
+            *)
+              echo "::error::top-level image ${top_digest} is not a multi-platform index (mediaType ${top_media})" >&2
+              exit 1
+              ;;
+          esac
+          expected_entry="$(printf '%s' "${EXPECTED_ENTRYPOINT}" | jq -c .)"
+          for arch in amd64 arm64; do
+            count="$(jq --arg arch "${arch}" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)] | length' "${top_blob}")"
+            if [[ "${count}" != "1" ]]; then
+              echo "::error::expected exactly one linux/${arch} manifest in ${TARGET} index, found ${count}" >&2
+              exit 1
+            fi
+            child_digest="$(jq -er --arg arch "${arch}" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' "${top_blob}")"
+            child_media="$(jq -er --arg arch "${arch}" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .mediaType' "${top_blob}")"
+            child_size="$(jq -er --arg arch "${arch}" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .size' "${top_blob}")"
+            if [[ ! "${child_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid linux/${arch} digest '${child_digest}'" >&2
+              exit 1
+            fi
+            child_blob="${layout}/blobs/sha256/${child_digest#sha256:}"
+            test -f "${child_blob}" || { echo "::error::missing linux/${arch} manifest blob ${child_digest}" >&2; exit 1; }
+            actual_child="sha256:$(sha256sum "${child_blob}" | awk '{print $1}')"
+            if [[ "${actual_child}" != "${child_digest}" ]]; then
+              echo "::error::linux/${arch} manifest blob digest mismatch (${actual_child} != ${child_digest})" >&2
+              exit 1
+            fi
+            config_digest="$(jq -er '.config.digest' "${child_blob}")"
+            if [[ ! "${config_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid config digest '${config_digest}' for linux/${arch}" >&2
+              exit 1
+            fi
+            config_blob="${layout}/blobs/sha256/${config_digest#sha256:}"
+            test -f "${config_blob}" || { echo "::error::missing config blob ${config_digest} for linux/${arch}" >&2; exit 1; }
+            actual_config="sha256:$(sha256sum "${config_blob}" | awk '{print $1}')"
+            if [[ "${actual_config}" != "${config_digest}" ]]; then
+              echo "::error::config blob digest mismatch for linux/${arch}" >&2
+              exit 1
+            fi
+            actual_user="$(jq -er '.config.User // ""' "${config_blob}")"
+            actual_entry="$(jq -c '.config.Entrypoint' "${config_blob}")"
+            if [[ "${actual_user}" != "${EXPECTED_USER}" ]]; then
+              echo "::error::${TARGET} linux/${arch} effective USER is '${actual_user}', want exact '${EXPECTED_USER}'" >&2
+              exit 1
+            fi
+            if [[ "${actual_entry}" != "${expected_entry}" ]]; then
+              echo "::error::${TARGET} linux/${arch} effective ENTRYPOINT is ${actual_entry}, want ${expected_entry}" >&2
+              exit 1
+            fi
+            pdir="dist/${TARGET}-oci-${arch}"
+            mkdir -p "${pdir}"
+            cp "${layout}/oci-layout" "${pdir}/oci-layout"
+            rm -rf "${pdir}/blobs"
+            cp -al "${layout}/blobs" "${pdir}/blobs" 2>/dev/null || cp -a "${layout}/blobs" "${pdir}/blobs"
+            jq -n \
+              --arg mediaType "${child_media}" \
+              --arg digest "${child_digest}" \
+              --argjson size "${child_size}" \
+              '{schemaVersion: 2, manifests: [{mediaType: $mediaType, digest: $digest, size: $size}]}' \
+              > "${pdir}/index.json"
+          done
+          amd64_digest="$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' "${top_blob}")"
+          arm64_digest="$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest' "${top_blob}")"
+          jq -n \
+            --arg target "${TARGET}" \
+            --arg repository "${REPOSITORY}" \
+            --arg index_digest "${top_digest}" \
+            --arg amd64_digest "${amd64_digest}" \
+            --arg arm64_digest "${arm64_digest}" \
+            '{target: $target, repository: $repository, index_digest: $index_digest,
+              platforms: {amd64: {digest: $amd64_digest}, arm64: {digest: $arm64_digest}}}' \
+            > "dist/${TARGET}-metadata.json"
+          echo "index_digest=${top_digest}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved ${TARGET} index ${top_digest}; linux/amd64=${amd64_digest}; linux/arm64=${arm64_digest}"
+      - name: Trivy CVE gate (linux/amd64 and linux/arm64 child digests) and SPDX SBOM — ${{ matrix.target }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            digest="$(jq -er --arg arch "${arch}" '.platforms[$arch].digest' "dist/${TARGET}-metadata.json")"
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid ${arch} digest '${digest}' for ${TARGET}" >&2
+              exit 1
+            fi
+            layout="dist/${TARGET}-oci-${arch}"
+            index_digest="$(jq -er '.manifests[0].digest' "${layout}/index.json")"
+            if [[ "${index_digest}" != "${digest}" ]]; then
+              echo "::error::${layout} index selects ${index_digest}, want explicit platform digest ${digest}" >&2
+              exit 1
+            fi
+            trivy image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed=false \
+              --input "${layout}@${digest}"
+            trivy image --format spdx-json \
+              --input "${layout}@${digest}" \
+              --output "dist/${TARGET}-${arch}.spdx.json"
+            test -s "dist/${TARGET}-${arch}.spdx.json"
+          done
+      - name: Upload scanned image bundle — ${{ matrix.target }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-bundle-${{ matrix.target }}
+          path: |
+            dist/${{ matrix.target }}-oci.tar
+            dist/${{ matrix.target }}-metadata.json
+            dist/${{ matrix.target }}-amd64.spdx.json
+            dist/${{ matrix.target }}-arm64.spdx.json
+          if-no-files-found: error
+          # Retain every per-platform SPDX SBOM with its scanned image bundle.
+          retention-days: 90
+
+  promote-image:
+    needs: [validate-tag, test, build-and-scan]
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Configure the "release" environment to allow only protected tag refs
+    # (refs/tags/v*.*.*). Promotion and signing run behind that gate.
+    environment:
+      name: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      cosi_digest: ${{ steps.promote.outputs.cosi_digest }}
+      csi_digest: ${{ steps.promote.outputs.csi_digest }}
+      doctor_digest: ${{ steps.promote.outputs.doctor_digest }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: image-bundle-*
+          path: incoming
+          merge-multiple: true
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27.5"
+          check-latest: false
+          cache: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Install pinned crane
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install "github.com/google/go-containerregistry/cmd/crane@${CRANE_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "${GITHUB_PATH}"
+      - name: Login to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify scanned index digests, sign, and promote exact digests
+        id: promote
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-tag.outputs.version }}
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:${PATH}"
+          for target in cosi csi doctor; do
+            case "${target}" in
+              cosi) repo="${IMAGE}"; tag="${VERSION}" ;;
+              csi) repo="${IMAGE}"; tag="${VERSION}-csi" ;;
+              doctor) repo="${IMAGE_DOCTOR}"; tag="${VERSION}" ;;
+            esac
+            metadata="incoming/${target}-metadata.json"
+            test -s "${metadata}" || { echo "::error::missing ${metadata}" >&2; exit 1; }
+            expected="$(jq -er '.index_digest' "${metadata}")"
+            if [[ ! "${expected}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid scanned index digest '${expected}' for ${target}" >&2
+              exit 1
+            fi
+            layout="incoming/${target}-oci"
+            rm -rf "${layout}"
+            mkdir -p "${layout}"
+            tar -xf "incoming/${target}-oci.tar" -C "${layout}"
+            layout_digest="$(jq -er '.manifests[0].digest' "${layout}/index.json")"
+            if [[ "${layout_digest}" != "${expected}" ]]; then
+              echo "::error::${target} layout digest ${layout_digest} != scanned digest ${expected}" >&2
+              exit 1
+            fi
+            blob="${layout}/blobs/sha256/${expected#sha256:}"
+            actual="sha256:$(sha256sum "${blob}" | awk '{print $1}')"
+            if [[ "${actual}" != "${expected}" ]]; then
+              echo "::error::${target} layout index blob digest mismatch" >&2
+              exit 1
+            fi
+            errfile="$(mktemp)"
+            if existing="$(crane digest "${repo}:${tag}" 2>"${errfile}")"; then
+              if [[ "${existing}" != "${expected}" ]]; then
+                echo "::error::existing tag ${repo}:${tag} resolves to ${existing}, not scanned digest ${expected}" >&2
+                exit 1
+              fi
+              echo "${target} tag ${repo}:${tag} already resolves to ${expected}"
+            else
+              if ! grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|404|not found' "${errfile}"; then
+                cat "${errfile}" >&2
+                echo "::error::could not determine whether ${repo}:${VERSION} already exists" >&2
+                exit 1
+              fi
+            fi
+            pushed="$(crane push "${layout}" "${repo}@${expected}")"
+            pushed_digest="${pushed##*@}"
+            if [[ "${pushed_digest}" != "${expected}" ]]; then
+              echo "::error::crane pushed ${pushed_digest}, expected ${expected}" >&2
+              exit 1
+            fi
+            registry_digest="$(crane digest "${repo}@${expected}")"
+            if [[ "${registry_digest}" != "${expected}" ]]; then
+              echo "::error::${repo}@${expected} is not present in the registry" >&2
+              exit 1
+            fi
+            cosign sign --yes "${repo}@${expected}"
+            if ! crane digest "${repo}:${tag}" >/dev/null 2>&1; then
+              crane tag "${repo}@${expected}" "${tag}"
+            fi
+            final_digest="$(crane digest "${repo}:${tag}")"
+            if [[ "${final_digest}" != "${expected}" ]]; then
+              echo "::error::promoted tag ${repo}:${tag} resolves to ${final_digest}, expected ${expected}" >&2
+              exit 1
+            fi
+            echo "${target}_digest=${expected}" >> "${GITHUB_OUTPUT}"
+          done
+
+  helm-oci:
+    needs: [validate-tag, test, promote-image]
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Tag-restricted environment, same gate as image promotion/signing.
+    environment:
+      name: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      CHART_DIR: deploy/helm/cosi-driver-qumulo
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.validate-tag.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27.5"
+          check-latest: false
+          cache: true
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: "v3.18.6"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Install pinned crane
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install "github.com/google/go-containerregistry/cmd/crane@${CRANE_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "${GITHUB_PATH}"
+      - name: Lint Helm chart
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-tag.outputs.version }}
+          COSI_DIGEST: ${{ needs.promote-image.outputs.cosi_digest }}
+          CSI_DIGEST: ${{ needs.promote-image.outputs.csi_digest }}
+        run: |
+          set -euo pipefail
+          for digest in "${COSI_DIGEST}" "${CSI_DIGEST}"; do
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::promoted image digest '${digest}' is missing or invalid" >&2
+              exit 1
+            fi
+          done
+          helm lint --strict "${CHART_DIR}" \
+            --set qumulo.endpoint=qumulo.example.com \
+            --set image.digest="${COSI_DIGEST}"
+          helm lint --strict "${CHART_DIR}" \
+            --set image.digest="${COSI_DIGEST}" \
+            --set csi.enabled=true \
+            --set csi.image="${IMAGE}" \
+            --set csi.imageDigest="${CSI_DIGEST}" \
+            --set csi.snapshots.enabled=true \
+            --set qumulo.endpoint=qumulo.example.com \
+            --set-string 'csi.allowedNetworks[0]=203.0.113.0/24' \
+            --set csi.storageClasses.smb.credentialsSecret=qumulo-smb-credentials
+      - name: Package Helm chart with verified image digests
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-tag.outputs.version }}
+          COSI_DIGEST: ${{ needs.promote-image.outputs.cosi_digest }}
+          CSI_DIGEST: ${{ needs.promote-image.outputs.csi_digest }}
+          COSI_REPOSITORY: ${{ env.IMAGE }}
+          CSI_REPOSITORY: ${{ env.IMAGE }}
+        run: |
+          set -euo pipefail
+          version="${VERSION}"
+          for digest in "${COSI_DIGEST}" "${CSI_DIGEST}"; do
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::verified image digest '${digest}' is missing or invalid" >&2
+              exit 1
+            fi
+          done
+          rm -rf dist/chart
+          mkdir -p dist
+          cp -a "${CHART_DIR}" dist/chart
+          python3 - dist/chart/values.yaml "${version}" "${COSI_REPOSITORY}" "${COSI_DIGEST}" "${CSI_REPOSITORY}" "${CSI_DIGEST}" <<'PY'
+          import re
+          import sys
+
+          path, version, cosi_repo, cosi_digest, csi_repo, csi_digest = sys.argv[1:]
+          with open(path, encoding="utf-8") as fh:
+              lines = fh.read().splitlines()
+
+          section = None
+          replaced = set()
+          out = []
+          for line in lines:
+              m_top = re.match(r"^([A-Za-z0-9_.-]+):\s*$", line)
+              if m_top:
+                  section = m_top.group(1)
+              m_key = re.match(r"^(\s+)([A-Za-z0-9_.-]+):(.*)$", line)
+              if m_key:
+                  indent = len(m_key.group(1))
+                  key = m_key.group(2)
+                  if section == "image" and indent == 2:
+                      if key == "repository":
+                          line = f'{m_key.group(1)}repository: "{cosi_repo}"'
+                          replaced.add("image.repository")
+                      elif key == "tag":
+                          line = f'{m_key.group(1)}tag: "{version}"'
+                          replaced.add("image.tag")
+                      elif key == "digest":
+                          line = f'{m_key.group(1)}digest: "{cosi_digest}"'
+                          replaced.add("image.digest")
+                  elif section == "csi" and indent == 2:
+                      if key == "image":
+                          line = f'{m_key.group(1)}image: "{csi_repo}"'
+                          replaced.add("csi.image")
+                      elif key == "imageDigest":
+                          line = f'{m_key.group(1)}imageDigest: "{csi_digest}"'
+                          replaced.add("csi.imageDigest")
+              out.append(line)
+
+          required = {"image.repository", "image.tag", "image.digest", "csi.image", "csi.imageDigest"}
+          missing = required - replaced
+          if missing:
+              raise SystemExit(f"failed to pin packaged values: {sorted(missing)}")
+          with open(path, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(out) + "\n")
+          PY
+          helm package dist/chart \
+            --version "${version}" \
+            --app-version "${version}" \
+            --destination dist
+          package="dist/cosi-driver-qumulo-${version}.tgz"
+          test -s "${package}"
+          packaged_values="$(helm show values "${package}")"
+          grep -Fq "${COSI_DIGEST}" <<<"${packaged_values}"
+          grep -Fq "${CSI_DIGEST}" <<<"${packaged_values}"
+          if grep -Eq '^[[:space:]]*tag:[[:space:]]*["'"']?[^"'"'#[:space:]]*-dev["'"']?[[:space:]]*$' <<<"${packaged_values}"; then
+            echo "::error::packaged chart still contains development image defaults" >&2
+            exit 1
+          fi
+          helm template release "${package}" \
+            --namespace qumulo-cosi \
+            --kube-version 1.25.0 \
+            --set cosi.enabled=true \
+            --set csi.enabled=true \
+            --set csi.snapshots.enabled=true \
+            --set qumulo.endpoint=qumulo.example.com \
+            --set-string 'csi.allowedNetworks[0]=203.0.113.0/24' \
+            --set csi.storageClasses.smb.credentialsSecret=qumulo-smb-credentials \
+            > dist/helm-packaged.yaml
+          cosi_ref="${COSI_REPOSITORY}@${COSI_DIGEST}"
+          csi_ref="${CSI_REPOSITORY}@${CSI_DIGEST}"
+          grep -Fq "${cosi_ref}" dist/helm-packaged.yaml || { echo "::error::packaged chart did not render exact COSI digest ${cosi_ref}" >&2; exit 1; }
+          csi_count="$(grep -Fc "${csi_ref}" dist/helm-packaged.yaml || true)"
+          if [ "${csi_count}" -lt 2 ]; then
+            echo "::error::packaged chart did not render exact CSI digest ${csi_ref} for controller and node (found ${csi_count})" >&2
+            exit 1
+          fi
+          python3 - dist/helm-packaged.yaml <<'PY'
+          import re
+          import sys
+
+          path = sys.argv[1]
+          with open(path, encoding="utf-8") as fh:
+              for lineno, line in enumerate(fh, 1):
+                  m = re.match(r'^\s*image:\s*["\']?([^"\'\s#]+)', line)
+                  if not m:
+                      continue
+                  ref = m.group(1)
+                  if not re.search(r"@sha256:[0-9a-f]{64}$", ref):
+                      raise SystemExit(f"rendered deployment image is not digest-pinned at {path}:{lineno}: {ref}")
+          PY
+          go run "github.com/yannh/kubeconform/cmd/kubeconform@${KUBECONFORM_VERSION}" \
+            -strict -summary -kubernetes-version 1.25.0 dist/helm-packaged.yaml
+          go run "github.com/yannh/kubeconform/cmd/kubeconform@${KUBECONFORM_VERSION}" \
+            -strict -summary -kubernetes-version 1.38.0 dist/helm-packaged.yaml
+      - name: Login to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push staged chart, verify digest, sign, then expose release tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-tag.outputs.version }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:${PATH}"
+          version="${VERSION}"
+          owner="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          package="dist/cosi-driver-qumulo-${version}.tgz"
+          charts_root="oci://ghcr.io/${owner}/charts"
+          staging_root="${charts_root}-staging"
+          staging_repo="ghcr.io/${owner}/charts-staging/cosi-driver-qumulo"
+          staging_ref="${staging_repo}:${version}"
+          final_repo="ghcr.io/${owner}/charts/cosi-driver-qumulo"
+          log="$(mktemp)"
+          if ! helm push "${package}" "${staging_root}" >"${log}" 2>&1; then
+            cat "${log}" >&2
+            exit 1
+          fi
+          cat "${log}"
+          mapfile -t digest_lines < <(sed -nE 's/^[[:space:]]*Digest:[[:space:]]*(.*)$/\1/p' "${log}")
+          if [[ "${#digest_lines[@]}" -ne 1 ]]; then
+            echo "::error::helm push must report exactly one Digest line (got ${#digest_lines[@]})" >&2
+            exit 1
+          fi
+          digest="${digest_lines[0]}"
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::helm push reported an invalid digest '${digest}'" >&2
+            exit 1
+          fi
+          staged_digest="$(crane digest "${staging_ref}")"
+          if [[ "${staged_digest}" != "${digest}" ]]; then
+            echo "::error::staged chart descriptor ${staged_digest} does not match Helm digest ${digest}" >&2
+            exit 1
+          fi
+          errfile="$(mktemp)"
+          if existing="$(crane digest "${final_repo}:${version}" 2>"${errfile}")"; then
+            if [[ "${existing}" != "${digest}" ]]; then
+              echo "::error::existing chart tag ${final_repo}:${version} resolves to ${existing}, not ${digest}" >&2
+              exit 1
+            fi
+          else
+            if ! grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|404|not found' "${errfile}"; then
+              cat "${errfile}" >&2
+              echo "::error::could not determine whether ${final_repo}:${version} already exists" >&2
+              exit 1
+            fi
+          fi
+          crane copy "${staging_repo}@${digest}" "${final_repo}@${digest}"
+          final_digest="$(crane digest "${final_repo}@${digest}")"
+          if [[ "${final_digest}" != "${digest}" ]]; then
+            echo "::error::copied chart digest ${final_digest} != ${digest}" >&2
+            exit 1
+          fi
+          cosign sign --yes "${final_repo}@${digest}"
+          if ! crane digest "${final_repo}:${version}" >/dev/null 2>&1; then
+            crane tag "${final_repo}@${digest}" "${version}"
+          fi
+          published_digest="$(crane digest "${final_repo}:${version}")"
+          if [[ "${published_digest}" != "${digest}" ]]; then
+            echo "::error::published chart tag ${final_repo}:${version} resolves to ${published_digest}, not signed digest ${digest}" >&2
+            exit 1
+          fi
+          echo "Published chart ${final_repo}:${version}@${digest}"
+
+  release-assets:
+    needs: [validate-tag, build-and-scan, promote-image, helm-oci]
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Release assets are published only after image promotion, scanning, and
+    # chart publication have succeeded behind the protected release environment.
+    environment:
+      name: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: image-bundle-*
+          path: incoming
+          merge-multiple: true
+      - name: Attach every per-platform SPDX SBOM to the immutable release tag
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v2.3.2
+        with:
+          tag_name: ${{ needs.validate-tag.outputs.tag }}
+          target_commitish: ${{ needs.validate-tag.outputs.commit }}
+          name: ${{ needs.validate-tag.outputs.tag }}
+          prerelease: ${{ contains(needs.validate-tag.outputs.version, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            incoming/cosi-amd64.spdx.json
+            incoming/cosi-arm64.spdx.json
+            incoming/csi-amd64.spdx.json
+            incoming/csi-arm64.spdx.json
+            incoming/doctor-amd64.spdx.json
+            incoming/doctor-arm64.spdx.json

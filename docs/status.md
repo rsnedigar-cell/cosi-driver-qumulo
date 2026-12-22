@@ -1,8 +1,130 @@
 # Project status
 
-Independent Kubernetes storage integration for Qumulo. Release 0.2.0 includes
+Independent Kubernetes storage integration for Qumulo. Release 1.0.0 includes
 the `s3.qumulo.com` COSI driver and the separate `file.qumulo.com` NFS/SMB CSI
 driver. It is not a Qumulo product and is not a fork of `csi-driver-qumulo`.
+
+## Feature availability in v1.0
+
+v1.0 ships three binaries built from `cmd/`: `/qumulo-cosi-driver`,
+`/qumulo-csi-driver`, and `/qumulo-doctor`. Core behavior, opt-in enterprise
+preview behavior, and library-only modules are separate categories below.
+Enterprise previews are disabled by default, with one exception: topology-aware
+capacity (`csi.storageCapacity`) defaults to `true`. A Helm value or a
+unit-tested library is **not** a production-readiness or live-qualification claim; verify that the
+selected binary consumes the corresponding environment variable and qualify the
+exact Core/Kubernetes deployment before enabling it. Modules listed as library
+only have no supported flag, env var, StorageClass parameter, or CRD surface and
+must not be relied on at runtime.
+
+**Active in the shipped binaries**
+
+- **COSI Identity/Provisioner:** bucket create/delete, private-by-default
+  buckets, brownfield `existingBucketName` import, per-`BucketAccess` local
+  user + S3 access key + `auth_id` policy statement + inheritable filesystem
+  ACE, conditional policy-write qualification (`QUMULO_POLICY_IF_MATCH_VERIFIED`
+  or the single-writer opt-in `QUMULO_ALLOW_UNCONDITIONAL_POLICY_WRITES`),
+  create receipts and purge records under the base path, and encrypted grant
+  replay records stored on the Qumulo filesystem under
+  `$QUMULO_BASE_PATH/.qumulo-cosi-grants/` wrapped with `grant.key`.
+  One S3 access key is issued per account; there is no automatic key
+  rotation, and a retried Grant replays the saved credential record rather
+  than rotating it.
+- **CSI Identity/Controller/Node:** dynamic NFS/SMB volume provisioning,
+  non-shrinking quota expansion, guarded `deleteData`, signed `qv1` handles
+  (controller HMAC-SHA256 + Ed25519 signing; node verification with the
+  derived Ed25519 public key only), NFS 3/4.1 and SMB 3.1.1 mounts, and
+  snapshots create/delete/list/restore when the snapshot sidecar is enabled
+  (unit-tested against the simulator/fake Qumulo server; not live-qualified).
+  `ListSnapshots` is implemented and advertised (`LIST_SNAPSHOTS`) when
+  snapshots are enabled; with snapshots disabled it returns `Unimplemented`.
+  In multi-array mode an unfiltered listing covers every trusted array.
+  The shipped tenancy posture is `fsGroupPolicy: None`, default
+  `directoryMode: "0777"`, NFS `sec=sys`, no per-namespace Kerberos/AD
+  identity mapping, and no `VOLUME_MOUNT_GROUP` support.
+- **CSI behavior with unit/fake-server coverage only**, added after the live
+  runs recorded below:
+  - Nodes advertise `GET_VOLUME_STATS` and answer it from the mounted target.
+  - A StorageClass may set `provisioningMode: shared-subdir`. The bundled
+    classes keep the default, `per-volume`. See
+    [csi.md](csi.md#shared-subdirectory-volumes).
+  - `NodeUnpublishVolume` runs `umount`, then `umount -f` if the target is still
+    mounted, then `umount -l` only if one of those attempts timed out. See
+    [known-issues.md](known-issues.md#nfssmb-mounts-and-hung-nfs-lazy-unmount-caveats).
+  - The snapshot fence refuses `DeleteVolume` with `deleteData: true` while a
+    driver-created snapshot of the volume exists or is being created. Its
+    records are private to each controller pod by default, so the array has the
+    final say. See [known-issues.md](known-issues.md#snapshot-fence-state).
+- **Observability:** HTTP `/metrics` and `/readyz` on the COSI driver, CSI
+  controller (`QUMULO_CSI_METRICS_ADDRESS`, default `:9091` in the chart),
+  and CSI node (`QUMULO_CSI_METRICS_ADDRESS`, chart default `:9092`). The
+  registered series are `qumulo_cosi_rpc_total`,
+  `qumulo_cosi_rpc_duration_seconds`, `qumulo_cosi_api_errors_total`,
+  `qumulo_cosi_delete_intent_total`, `qumulo_csi_operations_total`,
+  `qumulo_csi_cleanup_total`, and `qumulo_csi_retries_total`.
+- **Doctor:** non-mutating `preflight`, `doctor`, and `support-bundle`
+  subcommands in the `--target doctor` image.
+- **Packaging:** Helm chart, Kustomize overlays, and the manual OpenShift
+  node SCC/hostPath policy in `deploy/openshift`. There is no OLM operator
+  and no `QumuloDriver` CRD in v1.0.
+
+**Enterprise preview — opt-in except storage capacity; not live-qualified**
+
+These integrations have unit/fake-server coverage and deployment wiring, but
+are not represented as generally available or live-proven. All of them are off by
+default except storage capacity (`csi.storageCapacity`), which is on. Leave the
+others disabled unless the selected release binary documents and consumes the
+named setting.
+In particular, installing a newer chart does not add enterprise runtime support
+to an older image.
+
+- **COSI grant and policy integrations:** two-key grant rotation, the
+  file-backed off-filesystem grant store, guardrails, signed audit, and
+  OpenTelemetry tracing. The default remains the on-Qumulo encrypted grant
+  replay path with one S3 access key per account and no automatic rotation.
+  Grant-rotation state, file-backed grants, and audit require a persistent
+  single-writer COSI volume and a separately protected audit signing Secret.
+- **REST resilience and telemetry:** the opt-in read cache, circuit breaker,
+  admission control, and OTLP exporter. Strict-consistency policy/ETag,
+  session, version, and raw-file reads are not cacheable. The in-memory trace
+  exporter is for local debugging only, not an unbounded production buffer.
+- **CSI enterprise integrations:** journal/dataset state, multi-array mode,
+  floating-IP selection, topology-aware capacity, namespace showback metrics,
+  and OpenTelemetry tracing are preview surfaces in an enterprise-wired image.
+  They have no live failover, mount, or capacity qualification claim here. See
+  [csi.md](csi.md#opt-in-enterprise-preview-state-and-capacity) for what each
+  one needs and does not cover. Local journal/dataset state requires one
+  `Recreate` controller with a PVC. Multiple controller replicas are permitted
+  only for remote-journal-only operation with the dataset writer disabled and
+  qualified conditional writes (`QUMULO_POLICY_IF_MATCH_VERIFIED=true`). The
+  default two-replica `/var/lib/qumulo-csi` `emptyDir` is writable scratch only,
+  never durable enterprise state. See [known-issues.md](known-issues.md#enterprise-preview-persistence-and-ha).
+- **Helm storage capacity (on by default):** `csi.storageCapacity=true`
+  configures the `CSIDriver`, external-provisioner `--enable-capacity`, and
+  `csistoragecapacities` RBAC as one unit. It is supported only with the
+  topology-aware `GET_CAPACITY` runtime wiring; it does not advertise capacity
+  by itself and must be disabled for an older/custom image without that RPC. It
+  must also be disabled by hand for multi-array mode, where `GetCapacity` fails.
+
+**Present as library modules only — not linked or enabled in v1.0**
+
+- Zero-copy snapshot volumes and checkpointed restore
+  (`zerocopy_snapshot.go`, `restore_checkpoint.go`). The shipped snapshot path
+  remains copy/restore, not zero-copy or durable per-file checkpoint resume.
+- Disaster-recovery identity and failover (`dr_identity.go`,
+  `dr_failover.go`). No RPC uses them, and v1.0 has no failover feature.
+- Per-namespace identity, Kerberos/AD, and `VOLUME_MOUNT_GROUP`
+  (`namespace_identity.go`).
+- Object Lock retention/legal-hold transition policy beyond the base
+  `objectLockEnabled` bucket-create parameter.
+- Mount profiles (`nconnect` profiles etc.) and the mount supervisor in
+  `datapath.go`. The unmount escalation and floating-IP selection described
+  above are separate code that does ship.
+- OpenShift runtime detection/namespace-range reconciliation and the SELinux
+  node option merge (`internal/csidriver/openshift.go`). Helm's API-discovery
+  based fixed-ID omission is deployment logic, not activation of those Go
+  libraries. OpenShift still requires the manual node SCC/hostPath policy;
+  `spec.selinuxContext` does not exist in v1.0.
 
 ## COSI validation
 
@@ -45,7 +167,7 @@ session tokens expire and wedge every RPC until replaced.
 
 ## CSI implementation and validation
 
-The 0.2.0 CSI stack implements and unit-tests:
+The 1.0.0 CSI stack implements and unit-tests:
 
 - CSI Identity, Controller, and Linux Node services under `file.qumulo.com`;
 - dynamic directory, directory-quota, NFS-export, and SMB-share lifecycle;
@@ -79,6 +201,40 @@ Live-proven on Core **7.9.2.2** (2026-08-17):
   node-publish Secret), online expansion 10Gi → 12Gi through the resizer
   and directory quota, and ordered teardown that removed the exports,
   shares, and backing directories (`deleteData: "true"`).
+
+CSI volume snapshots (create/delete/list/restore-copy) are **unit-tested
+against the fake server/simulator only**. `ListSnapshots` is implemented and
+advertised (`LIST_SNAPSHOTS`) when snapshots are enabled. They are not
+live-verified, and live qualification
+is a separate gate (council §7 checklist item 5: multi-page tree,
+multi-chunk file, hash comparison after changing the live source,
+interrupted-restore retry preserving existing destination data, deletion
+polled to completion). Packaging is fixed: `deploy/csi/base/` owns the
+shared resources and image tag, `deploy/csi` wraps it (13 objects) and
+`deploy/csi/snapshots` adds the snapshotter RBAC (15 objects), including
+the provisioner-required `volumesnapshots` `get`/`list`/`watch`/`update`
+on the shared controller ServiceAccount. Helm likewise gates the sidecar,
+that RBAC, and `QUMULO_CSI_SNAPSHOTS_ENABLED` on `csi.snapshots.enabled`
+(default false), bounds snapshotter RBAC names to 63 chars, and exposes
+`csi.snapshots.restoreTimeout` (`QUMULO_CSI_RESTORE_TIMEOUT`, default
+`2h`; the restore copy runs as a detached background job bounded by it
+that provisioner retries join, while `csi.controller.provisionerTimeout`
+— `120s` in both packages — bounds only how long one `CreateVolume` RPC
+waits; no durable restore checkpoints exist yet, so a controller restart
+recopies). A retained
+snapshot keeps its source PV pending deletion because restore still
+requires the live source directory — delete VolumeSnapshots first and
+wait for them to vanish (procedure in `docs/csi.md`); keep that protection
+until independent restore is proven. Assumed REST shapes pending a live lock:
+
+| Surface | Assumed shape |
+|---|---|
+| `POST /v3/snapshots/` | `{name_suffix, source_file_id, expiration: ""}` → snapshot object; visible name `<id>_<suffix>` (Core 7.11.0 requires the field and rejects `null` with HTTP 400) |
+| `GET /v3/snapshots/` | Required `filter` query; `{entries, paging}`; `id` is a JSON number |
+| `DELETE /v3/snapshots/{id}` | 202; 404 treated as success |
+| Directory listing | `GET /v1/files/{ref}/entries/?snapshot=<id>` |
+| File restore | `POST /v1/files/{dest}/copy-chunk` with `source_id` + `source_snapshot`; continuations bind and forward `source_stream_id`/`source_etag` |
+| Feature floor | Directory snapshots gated at Core 5.3.3 (pending confirmation of the v3 introducing version) |
 
 Remaining validation gaps, stated plainly: AD/LDAP SMB trustees were not
 exercised (local trustee only; explicitly deprioritized by the project
