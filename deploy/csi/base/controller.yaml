@@ -173,8 +173,9 @@ spec:
             # so kubelet's httpGet /readyz readinessProbe can reach it.
             - name: QUMULO_CSI_METRICS_ADDRESS
               value: ":9091"
-            # Scratch-only default. Enterprise journal/dataset state requires a
-            # single-replica Recreate PVC overlay (or remote-journal-only HA).
+            # Scratch-only default, private to each pod. Enterprise
+            # journal/dataset state requires a single-replica Recreate PVC
+            # overlay (or remote-journal-only HA).
             - name: QUMULO_CSI_STATE_DIR
               value: /var/lib/qumulo-csi
           ports:
@@ -233,6 +234,8 @@ spec:
         - name: state
           # Scratch only; do not enable local journal/dataset state with this
           # two-replica base. Use a durable single-writer overlay instead.
+          # Snapshot fence records do live here: the driver checks them against
+          # the array before they block a volume deletion.
           emptyDir:
             sizeLimit: 64Mi
         - name: credentials

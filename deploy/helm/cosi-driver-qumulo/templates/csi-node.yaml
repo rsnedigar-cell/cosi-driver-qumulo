@@ -7,6 +7,7 @@
 {{- fail "set only one of csi.caConfigMapName or csi.caSecretName" }}
 {{- end }}
 {{- end }}
+{{- include "cosi-driver-qumulo.validateMultiArray" . }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -28,6 +29,11 @@ spec:
       labels:
         {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: csi-node
+      {{- if .Values.csi.enterprise.multiArray.enabled }}
+      annotations:
+        # The registry is read once at startup, so a change must roll the pods.
+        checksum/trusted-arrays: {{ .Values.csi.enterprise.multiArray.trustedArrays | toJson | sha256sum }}
+      {{- end }}
     spec:
       serviceAccountName: {{ include "cosi-driver-qumulo.csiNodeServiceAccountName" . }}
       automountServiceAccountToken: false
@@ -103,6 +109,8 @@ spec:
             {{- if .Values.csi.enterprise.multiArray.enabled }}
             - name: QUMULO_CSI_ENABLE_MULTI_ARRAY
               value: "true"
+            - name: QUMULO_CSI_TRUSTED_ARRAYS_FILE
+              value: /etc/qumulo/trusted-arrays/trusted-arrays.json
             {{- end }}
             {{- with .Values.csi.floatingIPs }}
             - name: QUMULO_CSI_FLOATING_IPS
@@ -181,6 +189,11 @@ spec:
               mountPropagation: Bidirectional
             - name: state
               mountPath: /var/lib/qumulo-csi
+            {{- if .Values.csi.enterprise.multiArray.enabled }}
+            - name: trusted-arrays
+              mountPath: /etc/qumulo/trusted-arrays
+              readOnly: true
+            {{- end }}
             {{- if .Values.csi.caFile }}
             - name: qumulo-ca
               mountPath: {{ .Values.csi.caFile }}
@@ -209,6 +222,11 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
+        {{- if .Values.csi.enterprise.multiArray.enabled }}
+        - name: trusted-arrays
+          configMap:
+            name: {{ include "cosi-driver-qumulo.csiTrustedArraysName" . }}
+        {{- end }}
         {{- if .Values.csi.caFile }}
         - name: qumulo-ca
           {{- if .Values.csi.caConfigMapName }}

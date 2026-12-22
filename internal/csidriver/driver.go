@@ -760,9 +760,10 @@ func (d *Driver) ControllerGetCapabilities(context.Context, *csi.ControllerGetCa
 		controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME),
 		controllerCapability(csi.ControllerServiceCapability_RPC_EXPAND_VOLUME),
 	}
-	// LIST_SNAPSHOTS is deliberately not advertised: a CSI volume ID (the
-	// signed handle) cannot be reconstructed from Core state, so a listing
-	// could not populate the required source_volume_id of every entry.
+	// LIST_SNAPSHOTS is advertised with CREATE_DELETE_SNAPSHOT. Core state alone
+	// cannot supply the source_volume_id (a signed handle) that every entry
+	// needs, so ListSnapshots takes it from the durable publication record and
+	// omits snapshots without one.
 	if d.cfg.SnapshotsEnabled {
 		caps = append(caps,
 			controllerCapability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT),

@@ -86,15 +86,16 @@ REST read-back of both versions and check the
 [metadata and staging requirements](docs/csi.md#restore-fidelity-and-failure-limits).
 
 Enterprise journal/dataset, grant rotation/off-filesystem grants,
-guardrails/audit, REST resilience, OTLP tracing, multi-array/DR, floating-IP,
-and topology-capacity integrations are **opt-in preview**, not live-qualified
-production features. They are disabled by default where a switch exists, and a
-Helm value does not add runtime support to an older image. Local state has
-mandatory PVC/single-writer rules; multi-replica CSI requires qualified remote
-journal only. See [feature availability](docs/status.md#feature-availability-in-v1.0)
+guardrails/audit, REST resilience, OTLP tracing, multi-array, floating-IP,
+namespace showback, and topology-capacity integrations are **opt-in preview**,
+not live-qualified production features. Each is off by default except
+topology-aware capacity, and a Helm value does not add runtime support to an
+older image. Local state has mandatory PVC/single-writer rules; multi-replica
+CSI requires qualified remote journal only. See
+[feature availability](docs/status.md#feature-availability-in-v1.0)
 and [persistence/HA requirements](docs/known-issues.md#enterprise-preview-persistence-and-ha).
-Zero-copy snapshots, durable per-file checkpoints, namespace identity, shared
-exports, mount profiles, and showback remain library-only.
+Zero-copy snapshots, durable per-file checkpoints, disaster-recovery identity,
+namespace identity, and mount profiles remain library-only.
 
 ## Use
 

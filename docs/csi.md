@@ -280,15 +280,15 @@ until the dedicated Secret is created. See the chart
 
 ## Opt-in enterprise preview, state, and capacity
 
-Journal/dataset state, multi-array/DR identity handling, floating-IP selection,
-OTLP tracing, and topology-aware capacity are **preview** capabilities in an
-enterprise-wired image. They are disabled by default where a switch exists and
-are not live-qualified for failover, disaster recovery, or production mounting.
-Do not infer support from a Helm value alone: an older image that does not
-consume the variable is unsupported. Zero-copy snapshot volumes, durable
-per-file restore checkpoints, shared-subdirectory provisioning, namespace
-identity, mount profiles, and the escalating unmount ladder remain
-library-only; this section does not enable them.
+Journal/dataset state, multi-array mode, floating-IP selection, namespace
+showback, OTLP tracing, and topology-aware capacity are **preview** capabilities
+in an enterprise-wired image. Each is off by default except topology-aware
+capacity (`csi.storageCapacity`), and none is live-qualified for failover or
+production mounting. Do not infer support from a Helm value alone: an older
+image that does not consume the variable is unsupported. Zero-copy snapshot
+volumes, durable per-file restore checkpoints, disaster-recovery identity and
+failover, namespace identity, and mount profiles remain library-only; this
+section does not enable them.
 
 The chart enforces these persistence rules:
 
@@ -304,22 +304,19 @@ The chart enforces these persistence rules:
   rejection is qualified on the exact Core build. Test backup and recovery of
   the array-side journal; this configuration is not itself a failover proof.
 - Without enterprise local state, `/var/lib/qumulo-csi` is a bounded writable
-  `emptyDir` required by the read-only root filesystem. It is scratch, not
-  durable enterprise state. The chart does not migrate it to a PVC or back up
-  either location.
-- `csi.floatingIPs` renders `QUMULO_CSI_FLOATING_IPS` on nodes. Keep it empty
-  for static endpoint/data-server mounts. Multi-array cannot be combined with
-  `csi.allowUnverifiedNodeHandles=true`; verified handles and trusted
-  array/tenant policy are mandatory.
+  `emptyDir` required by the read-only root filesystem. It is private to each
+  controller pod and holds only snapshot fence records and floating-IP choices;
+  see [Snapshot fence state](known-issues.md#snapshot-fence-state). It is
+  scratch, not durable enterprise state. The chart does not migrate it to a PVC
+  or back up either location.
 
 `csi.storageCapacity=true` aligns `CSIDriver.spec.storageCapacity`, the
 external-provisioner `--enable-capacity=true` argument, and
 `csistoragecapacities` RBAC. Enable it only with topology/quota-aware
 `GET_CAPACITY` runtime wiring; whole-cluster free space without topology/quota
 handling is not sufficient, and the chart cannot advertise the RPC by itself.
-Set it to `false` for an older/custom driver build. Volume stats and the
-showback collector remain library-only, and `metrics.showback.enabled` defaults
-to `false`.
+Set it to `false` for an older/custom driver build and in
+[multi-array mode](#multi-array-mode).
 
 On OpenShift 4.22/5.0, Helm `openshift.autoDetect=true` omits fixed controller
 IDs based only on API discovery; offline renders need
@@ -328,6 +325,114 @@ and bind `deploy/openshift/scc-csi-node.yaml` manually. The node container's
 `csi.node.seLinuxOptions` is empty by default so SCC admission supplies its
 context; set it only to a context accepted by site policy. See
 [deploy/openshift/README.md](../deploy/openshift/README.md).
+
+### Multi-array mode
+
+An installation normally serves one array, the one at `qumulo.endpoint`. With
+`csi.enterprise.multiArray.enabled=true` it can serve several. List every array,
+including the one at `qumulo.endpoint`:
+
+```yaml
+csi:
+  storageCapacity: false
+  enterprise:
+    multiArray:
+      enabled: true
+      trustedArrays:
+        - arrayID: primary
+          endpoint: qumulo.example.com
+          dataServers: [qumulo-data.example.com]
+          tenants: [team-a, team-b]
+        - arrayID: second
+          endpoint: qumulo-b.example.com
+          dataServers: [qumulo-b-data.example.com]
+          tenants: [team-b]
+```
+
+| Field | Meaning |
+|---|---|
+| `arrayID` | Name signed into every volume ID. Never rename it or reuse it for another array. |
+| `endpoint`, `restPort` | REST address of the array. `restPort` is an optional string and defaults to `"8000"`. |
+| `dataServers` | Servers that nodes may mount from. New volumes use the first one; `csi.dataServer` has no effect. |
+| `tenants` | PVC namespaces that may use the array, or `"*"` for all of them. Snapshots need explicit namespaces. |
+
+The chart puts the list into a ConfigMap and mounts it on the controller and on
+every node (`QUMULO_CSI_TRUSTED_ARRAYS_FILE`). Both refuse a volume whose array,
+data server or namespace is not listed, so removing an entry also cuts off the
+volumes that depend on it. A change to the list restarts both workloads. The
+list holds no credentials.
+
+Rendering fails when the list is empty or lacks the array at `qumulo.endpoint`,
+and when the mode is combined with `csi.allowUnverifiedNodeHandles`, with
+`csi.floatingIPs`, or with snapshots and a `"*"` tenant.
+
+Before you enable it:
+
+- **Start without CSI volumes or snapshots.** IDs created in single-array mode
+  name no array, so the driver refuses them in this mode, including for
+  deletion.
+- **Create a StorageClass for each additional array** and set its `endpoint`
+  parameter. The bundled classes use the array at `qumulo.endpoint`. On an
+  existing release, delete the bundled classes first: they gain that parameter,
+  and Kubernetes does not allow StorageClass parameters to change.
+- **Plan the credentials.** The controller uses its mounted Secret and CA for
+  every array. A StorageClass can name other Secrets for its array, but the
+  shipped RBAC does not let the CSI sidecars read Secrets, so you must grant
+  that access yourself.
+- **Set `csi.storageCapacity=false`.** `GetCapacity` fails for StorageClasses in
+  this mode, so pods that use a `WaitForFirstConsumer` class would not be
+  scheduled.
+- **Do not rely on `ListSnapshots`.** It covers only the array at
+  `qumulo.endpoint` and returns IDs that the driver refuses in this mode.
+  Creating, restoring and deleting snapshots uses the right array.
+
+### Floating-IP pool
+
+`csi.floatingIPs` is a list of literal Qumulo IP addresses. The controller picks
+one for each new volume, which spreads volumes across the pool, and signs it
+into the volume ID. Nodes then mount that address. Both sides need the list, so
+the chart sets `QUMULO_CSI_FLOATING_IPS` on the controller and on every node. If
+an entry is not an IP address, neither starts.
+
+- Volumes created before you set the pool keep using the static data server:
+  `csi.dataServer`, or the `qumulo.endpoint` host if that is empty. Nodes accept
+  that server and the pool addresses, and refuse every other host.
+- Do not remove an address from the pool, or change `csi.dataServer`, while a PV
+  uses it.
+- A volume keeps its address for life. The driver does not check whether an
+  address is healthy and does not move volumes; Qumulo must move a floating IP
+  off a failed node.
+- Change the pool only while no PVC is being provisioned. A retry can pick a
+  different address, and then fails with `AlreadyExists` because it no longer
+  matches the first attempt.
+- The pool is not available in multi-array mode.
+
+### Namespace showback
+
+`metrics.showback.enabled=true` sets `QUMULO_CSI_ENABLE_SHOWBACK=true` on the CSI
+controller. The controller then exports the provisioned quota, used bytes and
+volume count of each PVC namespace as `qumulo_namespace_quota_bytes`,
+`qumulo_namespace_used_bytes` and `qumulo_namespace_volumes`. The snapshot,
+dual-protocol and cost series next to them are always 0 in v1.0. The same value
+adds the quota alerts and the panel that read these series to the chart's
+PrometheusRule and Grafana dashboard, if you render those.
+
+Treat the numbers as approximate:
+
+- Each controller pod counts only the volumes it created or expanded since it
+  started, and a restart loses them. With two replicas, a volume that one
+  created and the other expanded is counted twice, and a volume that the other
+  replica deleted is still counted.
+- Used bytes are read only when a volume is created or expanded. Quota alerts
+  can therefore come late or not at all, so do not make them your only alarm.
+
+For live usage of each mounted volume, use kubelet's `kubelet_volume_stats_*`
+metrics. Nodes supply them through `GET_VOLUME_STATS`, which is always on.
+
+The chart's ServiceMonitor keeps the `namespace` label of these series. If you
+scrape with your own configuration, set `honor_labels: true`; otherwise
+Prometheus replaces it with the driver's namespace and the alerts add up all
+PVC namespaces.
 
 ## StorageClass parameters
 
@@ -339,7 +444,8 @@ values are parsed strictly; misspellings fail provisioning.
 | Parameter | Default | Notes |
 |---|---|---|
 | `protocol` | none | Required: `nfs` or `smb`. |
-| `endpoint` | process endpoint | Optional, but when set it must match the controller's configured endpoint. Arbitrary per-volume endpoints are rejected. |
+| `endpoint` | process endpoint | Optional, but when set it must match the controller's configured endpoint. Arbitrary per-volume endpoints are rejected. In [multi-array mode](#multi-array-mode) it selects one of the trusted arrays, and is required when more than one is listed. |
+| `provisioningMode` | `per-volume` | `per-volume` gives every volume its own NFS export or SMB share. `shared-subdir` puts volumes below one shared export or share; see [Shared-subdirectory volumes](#shared-subdirectory-volumes). |
 | `basePath` | `/k8s-volumes` | Absolute, non-root Qumulo path. Directories are placed below `<basePath>/<protocol>/`. |
 | `allowedNetworks` | process default | Comma- or semicolon-separated client network rules. Required unless `allowAllHosts=true`. |
 | `allowAllHosts` | `false` | Omits protocol network restrictions. Use only for an intentionally unrestricted storage network. |
@@ -420,6 +526,28 @@ A replacement directory blocks destructive deletion.
 With `deleteData: false`, the directory and its data remain after the
 protocol resource is removed. `reclaimPolicy: Retain` prevents Kubernetes
 from asking the driver to delete the volume at all.
+
+### Shared-subdirectory volumes
+
+With `provisioningMode: shared-subdir`, all volumes that have the same `basePath`
+and protocol share one NFS export or SMB share, rooted at
+`<basePath>/<protocol>`. Each volume is a subdirectory of it with its own quota,
+and nodes mount only that subdirectory. This keeps the number of exports small.
+It has been tested only against a fake Qumulo server.
+
+- **Isolation is weaker than with `per-volume`.** Any client that the shared
+  export or share admits can also mount its root, outside Kubernetes, and reach
+  every volume below it. Keep `allowedNetworks` and the SMB trustee narrow.
+- **Give the class its own `basePath`.** The driver refuses to provision while
+  any other export or share is rooted at, above or below
+  `<basePath>/<protocol>`. That includes a cluster-wide export or share on `/`
+  and the exports of `per-volume` classes with the same `basePath`.
+- **Classes that share a `basePath` and protocol need the same access settings.**
+  The driver refuses to reuse an export or share whose policy differs.
+- **Snapshots can be taken, but not restored into this mode.** Restore them with
+  a `per-volume` class.
+- **The driver never deletes the shared export, share or base directory.** Remove
+  them yourself after the last volume is gone.
 
 ## Snapshots
 
@@ -660,23 +788,19 @@ losing the only copy a retained snapshot restores from.
 
 Snapshots taken while the feature was enabled must be deleted **before**
 you disable it (`csi.snapshots.enabled=false`, or applying `deploy/csi`
-instead of `deploy/csi/snapshots`). While snapshots are enabled, the
-guard above blocks `DeleteVolume` (`deleteData: true`) until every
-driver-created snapshot of the source is gone, so the dependency is
-enforced. Once disabled, the driver stops advertising snapshots, stops
-creating them, and no longer calls the snapshot APIs before deleting a
-live directory — ordinary deletion proceeds — but the retained snapshots
-still exist on Qumulo with no way to restore from them and no guard
-keeping their source directory alive: deleting the source PV then
-tree-deletes the very directory those snapshots restore from.
+instead of `deploy/csi/snapshots`). Disabling does not lift the guard above:
+the driver still lists the snapshots of a volume, and still blocks
+`DeleteVolume` (`deleteData: true`) until every driver-created snapshot of
+the source is gone. What disabling removes is the way to clear them. The
+driver stops creating, listing and restoring snapshots, and the
+csi-snapshotter sidecar that acts on `VolumeSnapshot` deletions is no longer
+deployed. The source PV then stays pending deletion.
 
 So, in order: delete every `VolumeSnapshot` (and any restored PVCs you
 no longer need), wait until the snapshots have actually vanished on
-Qumulo (`in_delete` drained), and only then disable the feature.
-`DeleteSnapshot` stays available while disabled, so snapshots missed
-beforehand can still be removed afterwards; to restore from a retained
-snapshot you must re-enable the feature first. Do not disable snapshots
-as a shortcut around the retained-snapshot guard.
+Qumulo (`in_delete` drained), and only then disable the feature. If you
+missed one, enable the feature again to delete it or restore from it. Do
+not disable snapshots as a shortcut around the retained-snapshot guard.
 
 Users will see a `.snapshot/` directory inside NFS/SMB mounts. Restores skip
 that directory and never recurse into it.
@@ -692,7 +816,8 @@ record, support filtering by `snapshot_id` or `source_volume_id`, and
 paginate with opaque tokens. Listing with snapshots disabled returns
 `Unimplemented`, and the disabled controller advertises no snapshot
 capabilities; `DeleteSnapshot` alone stays available to clean up snapshots
-taken earlier.
+taken earlier. In [multi-array mode](#multi-array-mode) a listing covers only
+the array at `qumulo.endpoint`, and the driver refuses the IDs it returns.
 
 Cloning, group snapshots, snapshot expiry/scheduling, raw
 block volumes, Windows node mounting, tenant-aware preview APIs, and volume

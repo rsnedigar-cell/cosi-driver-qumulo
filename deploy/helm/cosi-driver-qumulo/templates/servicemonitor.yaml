@@ -152,6 +152,12 @@ spec:
   endpoints:
     - port: metrics
       path: /metrics
+      {{- if .Values.metrics.showback.enabled }}
+      # qumulo_namespace_* series name the PVC namespace in their own "namespace"
+      # label. Keep it: by default Prometheus replaces it with the namespace of
+      # the scraped pod, and the quota alerts would add up all PVC namespaces.
+      honorLabels: true
+      {{- end }}
       interval: {{ $interval | quote }}
       scrapeTimeout: {{ $scrapeTimeout | quote }}
       relabelings:

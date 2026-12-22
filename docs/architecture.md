@@ -128,6 +128,9 @@ pre-grant directory mode after removing access.
 
 The CSI controller is bound to one configured Qumulo REST endpoint and one
 data server. StorageClass parameters cannot redirect it to another cluster.
+Two opt-in previews replace that single target with a list the operator
+configures: [multi-array mode](csi.md#multi-array-mode) and the
+[floating-IP pool](csi.md#floating-ip-pool).
 For each request it creates or reconciles:
 
 ```

@@ -1,16 +1,26 @@
 package releasehygiene_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"gopkg.in/yaml.v3"
+
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/csidriver"
 )
 
 func readYAMLMap(t *testing.T, path string) map[string]any {
@@ -42,6 +52,175 @@ func sliceField(t *testing.T, m map[string]any, key string) []any {
 		t.Fatalf("field %q is %T, want sequence", key, m[key])
 	}
 	return v
+}
+
+// csiWorkload names one CSI workload of the chart and the driver container in it.
+type csiWorkload struct{ mode, kind, container string }
+
+var csiWorkloads = []csiWorkload{
+	{"controller", "Deployment", "qumulo-csi-controller"},
+	{"node", "DaemonSet", "qumulo-csi-node"},
+}
+
+func (w csiWorkload) find(t *testing.T, objects []map[string]any) (workload, container map[string]any) {
+	t.Helper()
+	for _, object := range objectsOfKind(objects, w.kind) {
+		for _, raw := range sliceField(t, podSpec(t, object), "containers") {
+			if c := raw.(map[string]any); c["name"] == w.container {
+				return object, c
+			}
+		}
+	}
+	t.Fatalf("render has no %s with container %s", w.kind, w.container)
+	return nil, nil
+}
+
+func podSpec(t *testing.T, workload map[string]any) map[string]any {
+	t.Helper()
+	return mapField(t, mapField(t, mapField(t, workload, "spec"), "template"), "spec")
+}
+
+func objectsOfKind(objects []map[string]any, kind string) []map[string]any {
+	var found []map[string]any
+	for _, object := range objects {
+		if object["kind"] == kind {
+			found = append(found, object)
+		}
+	}
+	return found
+}
+
+// literalEnv returns the environment entries that carry their own value.
+func literalEnv(t *testing.T, container map[string]any) map[string]string {
+	t.Helper()
+	env := map[string]string{}
+	for _, raw := range sliceField(t, container, "env") {
+		entry := raw.(map[string]any)
+		if value, ok := entry["value"]; ok {
+			env[fmt.Sprint(entry["name"])] = fmt.Sprint(value)
+		}
+	}
+	return env
+}
+
+// renderCSIChart renders the chart with a minimal CSI installation plus extra
+// arguments. The error of a failed render carries helm's message.
+func renderCSIChart(t *testing.T, extra ...string) (string, error) {
+	t.Helper()
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm unavailable; render checks skipped")
+	}
+	cmd := exec.Command(helm, append([]string{
+		"template", "contract", filepath.Join(repoRoot(t), "deploy/helm/cosi-driver-qumulo"), "--namespace", "qumulo-cosi",
+		"--set", "qumulo.endpoint=qumulo.example.com",
+		"--set", "csi.enabled=true",
+		"--set-string", "csi.allowedNetworks[0]=192.0.2.0/24",
+		"--set", "csi.storageClasses.smb.credentialsSecret=qumulo-smb-credentials",
+	}, extra...)...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("helm template: %w\n%s", err, stderr.String())
+	}
+	return stdout.String(), nil
+}
+
+func renderCSIObjects(t *testing.T, extra ...string) []map[string]any {
+	t.Helper()
+	rendered, err := renderCSIChart(t, extra...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var objects []map[string]any
+	decoder := yaml.NewDecoder(strings.NewReader(rendered))
+	for {
+		var object map[string]any
+		if err := decoder.Decode(&object); errors.Is(err, io.EOF) {
+			return objects
+		} else if err != nil {
+			t.Fatalf("decode rendered chart: %v", err)
+		}
+		if object != nil {
+			objects = append(objects, object)
+		}
+	}
+}
+
+// mountedConfigMapFile follows a path inside a container to the rendered
+// ConfigMap key that kubelet would place there.
+func mountedConfigMapFile(t *testing.T, objects []map[string]any, workload, container map[string]any, file string) string {
+	t.Helper()
+	for _, rawMount := range sliceField(t, container, "volumeMounts") {
+		mount := rawMount.(map[string]any)
+		if mount["mountPath"] != path.Dir(file) {
+			continue
+		}
+		if mount["readOnly"] != true {
+			t.Errorf("%v must mount %s read-only", container["name"], file)
+		}
+		for _, rawVolume := range sliceField(t, podSpec(t, workload), "volumes") {
+			volume := rawVolume.(map[string]any)
+			if volume["name"] != mount["name"] {
+				continue
+			}
+			name := mapField(t, volume, "configMap")["name"]
+			for _, object := range objectsOfKind(objects, "ConfigMap") {
+				if mapField(t, object, "metadata")["name"] != name {
+					continue
+				}
+				if content, ok := mapField(t, object, "data")[path.Base(file)].(string); ok {
+					return content
+				}
+			}
+		}
+	}
+	t.Fatalf("%v: no rendered ConfigMap key is mounted at %s", container["name"], file)
+	return ""
+}
+
+// renderedDriverConfig loads the configuration of one rendered workload from
+// its arguments, environment and mounted registry, and applies the validation
+// that the binary runs before it serves. A failure here is a pod that
+// crash-loops. Call it in a subtest: it sets environment variables.
+func renderedDriverConfig(t *testing.T, objects []map[string]any, w csiWorkload) csidriver.Config {
+	t.Helper()
+	workload, container := w.find(t, objects)
+	env := literalEnv(t, container)
+	for _, raw := range sliceField(t, container, "args") {
+		flag, value, _ := strings.Cut(fmt.Sprint(raw), "=")
+		switch flag {
+		case "--mode":
+			env["QUMULO_CSI_MODE"] = value
+		case "--endpoint":
+			env["QUMULO_ENDPOINT"] = value
+		case "--data-server":
+			env["QUMULO_DATA_SERVER"] = value
+		case "--rest-port":
+			env["QUMULO_REST_PORT"] = value
+		case "--node-id":
+			env["NODE_ID"] = "node-a"
+		}
+	}
+	if file, ok := env["QUMULO_CSI_TRUSTED_ARRAYS_FILE"]; ok {
+		local := filepath.Join(t.TempDir(), path.Base(file))
+		if err := os.WriteFile(local, []byte(mountedConfigMapFile(t, objects, workload, container, file)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env["QUMULO_CSI_TRUSTED_ARRAYS_FILE"] = local
+	}
+	for name, value := range env {
+		t.Setenv(name, value)
+	}
+	cfg := csidriver.ConfigFromEnv("test")
+	if cfg.Mode != w.mode {
+		t.Fatalf("%s runs in mode %q", w.container, cfg.Mode)
+	}
+	cfg.HandleKey = []byte("0123456789abcdef0123456789abcdef")
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("%s refuses its rendered configuration: %v", w.container, err)
+	}
+	return cfg
 }
 
 func TestDeployCSIHandleVerificationContract(t *testing.T) {
@@ -505,6 +684,9 @@ func TestEnterpriseHelmStateAndEnvironmentContract(t *testing.T) {
 	if got := sliceField(t, csi, "floatingIPs"); len(got) != 0 {
 		t.Errorf("csi.floatingIPs default = %v, want empty", got)
 	}
+	if got := sliceField(t, mapField(t, enterprise, "multiArray"), "trustedArrays"); len(got) != 0 {
+		t.Errorf("csi.enterprise.multiArray.trustedArrays default = %v, want empty", got)
+	}
 	if got := sliceField(t, csi, "handleVerificationKeySecrets"); len(got) != 0 {
 		t.Errorf("csi.handleVerificationKeySecrets default = %v, want empty", got)
 	}
@@ -640,7 +822,10 @@ func TestEnterpriseHelmStateAndEnvironmentContract(t *testing.T) {
 		"QUMULO_CSI_ENABLE_JOURNAL",
 		"QUMULO_CSI_ENABLE_DATASET",
 		"QUMULO_CSI_ENABLE_MULTI_ARRAY",
+		"QUMULO_CSI_TRUSTED_ARRAYS_FILE",
+		"trusted-arrays",
 		"QUMULO_CSI_FLOATING_IPS",
+		"QUMULO_CSI_ENABLE_SHOWBACK",
 		"QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES",
 		"OTEL_EXPORTER_OTLP_ENDPOINT",
 		"QUMULO_LEADER_ELECTION_LEASE_DURATION",
@@ -744,6 +929,167 @@ func TestEnterpriseHelmStateAndEnvironmentContract(t *testing.T) {
 	}
 }
 
+// Both CSI workloads exit at startup in multi-array mode unless they get a
+// registry they accept, so the check is what the driver makes of the render.
+func TestHelmMultiArrayRegistryContract(t *testing.T) {
+	values := filepath.Join(t.TempDir(), "multi-array.yaml")
+	if err := os.WriteFile(values, []byte(`
+csi:
+  enterprise:
+    multiArray:
+      enabled: true
+      trustedArrays:
+        - arrayID: primary
+          endpoint: qumulo.example.com
+          dataServers: [qumulo-data.example.com]
+          tenants: [team-a, team-b]
+        - arrayID: second
+          endpoint: qumulo-b.example.com
+          restPort: "9443"
+          dataServers: [198.51.100.20]
+          tenants: [team-b]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := []csidriver.TrustedArray{
+		{ArrayID: "primary", Endpoint: "https://qumulo.example.com", RESTPort: "8000", DataServers: []string{"qumulo-data.example.com"}, Tenants: []string{"team-a", "team-b"}},
+		{ArrayID: "second", Endpoint: "https://qumulo-b.example.com", RESTPort: "9443", DataServers: []string{"198.51.100.20"}, Tenants: []string{"team-b"}},
+	}
+	for _, snapshots := range []bool{false, true} {
+		objects := renderCSIObjects(t, "-f", values, "--set", fmt.Sprintf("csi.snapshots.enabled=%t", snapshots))
+		for _, w := range csiWorkloads {
+			t.Run(fmt.Sprintf("%s snapshots=%t", w.mode, snapshots), func(t *testing.T) {
+				cfg := renderedDriverConfig(t, objects, w)
+				if !cfg.MultiArrayEnabled || !reflect.DeepEqual(cfg.TrustedArrays, want) {
+					t.Errorf("enabled=%t registry=%+v, want %+v", cfg.MultiArrayEnabled, cfg.TrustedArrays, want)
+				}
+			})
+		}
+	}
+
+	// The registry is read once, so both workloads must roll when it changes.
+	checksums := func(extra ...string) (sums []string) {
+		t.Helper()
+		objects := renderCSIObjects(t, append([]string{"-f", values}, extra...)...)
+		for _, w := range csiWorkloads {
+			workload, _ := w.find(t, objects)
+			metadata := mapField(t, mapField(t, mapField(t, workload, "spec"), "template"), "metadata")
+			sums = append(sums, fmt.Sprint(mapField(t, metadata, "annotations")["checksum/trusted-arrays"]))
+		}
+		return sums
+	}
+	before, after := checksums(), checksums("--set", "csi.enterprise.multiArray.trustedArrays[1].tenants[0]=team-c")
+	for i, w := range csiWorkloads {
+		if len(before[i]) != 64 || before[i] == after[i] {
+			t.Errorf("%s registry checksum %q -> %q, want a SHA-256 that follows the registry", w.container, before[i], after[i])
+		}
+	}
+
+	// With several arrays a class has to name its own. Single-array classes must
+	// not gain the parameter: Kubernetes would refuse to upgrade them.
+	for name, tc := range map[string]struct {
+		args []string
+		want any
+	}{
+		"single-array": {nil, nil},
+		"multi-array":  {[]string{"-f", values}, "qumulo.example.com"},
+	} {
+		classes := objectsOfKind(renderCSIObjects(t, tc.args...), "StorageClass")
+		if len(classes) != 2 {
+			t.Fatalf("%s render has %d StorageClasses, want NFS and SMB", name, len(classes))
+		}
+		for _, class := range classes {
+			if got := mapField(t, class, "parameters")["endpoint"]; got != tc.want {
+				t.Errorf("%s StorageClass %v endpoint = %v, want %v", name, mapField(t, class, "metadata")["name"], got, tc.want)
+			}
+		}
+	}
+
+	const noArrays = "requires at least one entry in csi.enterprise.multiArray.trustedArrays"
+	enable := []string{"--set", "csi.enterprise.multiArray.enabled=true"}
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"no trusted arrays":                {enable, noArrays},
+		"null trusted arrays":              {append(slices.Clone(enable), "--set", "csi.enterprise.multiArray.trustedArrays=null"), noArrays},
+		"unverified node handles":          {[]string{"-f", values, "--set", "csi.allowUnverifiedNodeHandles=true"}, "cannot be combined with csi.allowUnverifiedNodeHandles"},
+		"floating-IP pool":                 {[]string{"-f", values, "--set-string", "csi.floatingIPs[0]=192.0.2.10"}, "csi.floatingIPs requires single-array mode"},
+		"snapshots with a wildcard tenant": {[]string{"-f", values, "--set", "csi.snapshots.enabled=true", "--set", "csi.enterprise.multiArray.trustedArrays[1].tenants[0]=*"}, `requires explicit tenants for trusted array "second"`},
+		"array at qumulo.endpoint missing": {[]string{"-f", values, "--set", "qumulo.endpoint=other.example.com"}, "must include the array at qumulo.endpoint (other.example.com:8000)"},
+		"unknown registry field":           {[]string{"-f", values, "--set", "csi.enterprise.multiArray.trustedArrays[0].username=svc"}, "username"},
+	} {
+		if out, err := renderCSIChart(t, tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: render error = %v, want %q\n%s", name, err, tc.want, out)
+		}
+	}
+}
+
+// The controller signs a pool address into each volume handle and the node
+// decides whether to mount it, so both need the pool and, for volumes older
+// than the pool, the static data server.
+func TestHelmFloatingIPPoolContract(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		want []string
+	}{
+		"default": {nil, nil},
+		"pool":    {[]string{"--set-string", "csi.floatingIPs={192.0.2.10,192.0.2.11}"}, []string{"192.0.2.10", "192.0.2.11"}},
+	} {
+		objects := renderCSIObjects(t, append([]string{"--set", "csi.dataServer=qumulo-data.example.com"}, tc.args...)...)
+		for _, w := range csiWorkloads {
+			t.Run(name+" "+w.mode, func(t *testing.T) {
+				cfg := renderedDriverConfig(t, objects, w)
+				if !slices.Equal(cfg.FloatingIPs, tc.want) || cfg.DataServer != "qumulo-data.example.com" {
+					t.Errorf("pool=%v data server=%q, want %v and qumulo-data.example.com", cfg.FloatingIPs, cfg.DataServer, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// Snapshots may run on the default two replicas although each then has private
+// fence records: the driver checks those against the array, which
+// internal/csidriver/snapshot_fence_replica_test.go covers. The durable
+// alternative the docs offer has to render as one replica on a PVC.
+func TestHelmSnapshotFenceStateContract(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args             []string
+		replicas         int
+		strategy, volume string
+	}{
+		"default": {nil, 2, "RollingUpdate", "emptyDir"},
+		"durable": {[]string{"--set", "csi.controller.persistence.enabled=true", "--set", "csi.controller.replicaCount=1"}, 1, "Recreate", "persistentVolumeClaim"},
+	} {
+		objects := renderCSIObjects(t, append([]string{"--set", "csi.snapshots.enabled=true"}, tc.args...)...)
+		workload, container := csiWorkloads[0].find(t, objects)
+		spec := mapField(t, workload, "spec")
+		strategy := "RollingUpdate"
+		if declared, ok := spec["strategy"].(map[string]any); ok {
+			strategy = fmt.Sprint(declared["type"])
+		}
+		if spec["replicas"] != tc.replicas || strategy != tc.strategy {
+			t.Errorf("%s: replicas=%v strategy=%s, want %d and %s", name, spec["replicas"], strategy, tc.replicas, tc.strategy)
+		}
+		stateDir := literalEnv(t, container)["QUMULO_CSI_STATE_DIR"]
+		var volumeName any
+		for _, raw := range sliceField(t, container, "volumeMounts") {
+			if mount := raw.(map[string]any); mount["mountPath"] == stateDir && mount["readOnly"] != true {
+				volumeName = mount["name"]
+			}
+		}
+		found := false
+		for _, raw := range sliceField(t, podSpec(t, workload), "volumes") {
+			if volume := raw.(map[string]any); volume["name"] == volumeName {
+				_, found = volume[tc.volume]
+			}
+		}
+		if !found {
+			t.Errorf("%s: fence state directory %q is not a writable %s", name, stateDir, tc.volume)
+		}
+	}
+}
+
 func TestObservabilityChartContract(t *testing.T) {
 	root := repoRoot(t)
 	nodeTemplate := readRepoFile(t, root, "deploy/helm/cosi-driver-qumulo/templates/csi-node.yaml")
@@ -822,6 +1168,27 @@ func TestObservabilityChartContract(t *testing.T) {
 		if rendered := render("--set", "metrics.showback.enabled=true"); !strings.Contains(rendered, "qumulo_namespace_used_bytes") {
 			t.Error("metrics.showback.enabled=true render missing namespace quota series")
 		}
+		// The alerts and the panel are only useful if the CSI controller is told
+		// to export the series, and if the scrape keeps the PVC namespace that
+		// the queries group by.
+		for _, enabled := range []bool{false, true} {
+			objects := renderCSIObjects(t, "--set", "metrics.serviceMonitor.enabled=true", "--set", fmt.Sprintf("metrics.showback.enabled=%t", enabled))
+			for _, w := range csiWorkloads {
+				_, container := w.find(t, objects)
+				value, set := literalEnv(t, container)["QUMULO_CSI_ENABLE_SHOWBACK"]
+				if want := enabled && w.mode == "controller"; set != want || (set && value != "true") {
+					t.Errorf("showback=%t: %s QUMULO_CSI_ENABLE_SHOWBACK = %q (set=%t), want set=%t", enabled, w.container, value, set, want)
+				}
+			}
+			for _, monitor := range objectsOfKind(objects, "ServiceMonitor") {
+				labels := mapField(t, mapField(t, mapField(t, monitor, "spec"), "selector"), "matchLabels")
+				endpoint := sliceField(t, mapField(t, monitor, "spec"), "endpoints")[0].(map[string]any)
+				want := enabled && labels["app.kubernetes.io/component"] == "csi-controller"
+				if got := endpoint["honorLabels"] == true; got != want {
+					t.Errorf("showback=%t: ServiceMonitor %v honorLabels = %t, want %t", enabled, mapField(t, monitor, "metadata")["name"], got, want)
+				}
+			}
+		}
 		for _, rendered := range []string{render(), render("--set", "metrics.showback.enabled=true")} {
 			if !strings.Contains(rendered, "QUMULO_CSI_METRICS_ADDRESS") || !strings.Contains(rendered, "containerPort: 9092") {
 				t.Error("render missing CSI node metrics listener/port")
@@ -860,15 +1227,89 @@ func TestDocsTruthfulnessAndFeatureAvailability(t *testing.T) {
 		"one s3 access key per account without automatic rotation",
 		"on the qumulo filesystem",
 		"there are no durable per-file checkpoints in v1.0",
-		"unmount ladder is library-only",
 		"zero-copy snapshot volumes are library-only",
 	} {
 		if !strings.Contains(lowerKnown, want) {
 			t.Errorf("docs/known-issues.md missing %q", want)
 		}
 	}
-	if strings.Contains(strings.ToLower(known), "uses an escalating unmount ladder.** `nodeunpublishvolume`\n  runs normal") {
-		t.Error("docs/known-issues.md still claims the unmount ladder is active")
+	// Shipped CSI behavior, compared without regard to case and line breaks.
+	prose := func(rel string) string {
+		return strings.Join(strings.Fields(strings.ToLower(readRepoFile(t, root, rel))), " ")
+	}
+	for rel, facts := range map[string][]string{
+		"docs/status.md": {
+			"a storageclass may set `provisioningmode: shared-subdir`",
+			"runs `umount`, then `umount -f` if the target is still mounted, then `umount -l` only if one of those attempts timed out",
+			"the snapshot fence refuses `deletevolume`",
+			"multi-array mode, floating-ip selection, topology-aware capacity, namespace showback metrics",
+			"disaster-recovery identity and failover (`dr_identity.go`, `dr_failover.go`). no rpc uses them",
+		},
+		"docs/known-issues.md": {
+			"unmount escalates from normal to force to lazy",
+			"a forced unmount can lose data",
+			"### snapshot fence state",
+			"run one replica with a pvc: `csi.controller.persistence.enabled=true` and `csi.controller.replicacount=1`",
+		},
+		"docs/csi.md": {
+			"| `provisioningmode` | `per-volume` |",
+			"disabling does not lift the guard",
+		},
+		"deploy/helm/cosi-driver-qumulo/values.yaml": {
+			"qumulo_csi_enable_showback=true on the csi controller",
+		},
+	} {
+		text := prose(rel)
+		if strings.HasSuffix(rel, ".yaml") {
+			text = strings.ReplaceAll(text, " # ", " ")
+		}
+		for _, fact := range facts {
+			if !strings.Contains(text, fact) {
+				t.Errorf("%s missing %q", rel, fact)
+			}
+		}
+	}
+
+	// Volume stats are a capability the node can state itself.
+	node := csidriver.New(csidriver.Config{Mode: "node", NodeID: "node-a", StateDir: t.TempDir(), KubeletRoot: t.TempDir()}, nil)
+	capabilities, err := node.NodeGetCapabilities(context.Background(), &csi.NodeGetCapabilitiesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	advertised := slices.ContainsFunc(capabilities.GetCapabilities(), func(c *csi.NodeServiceCapability) bool {
+		return c.GetRpc().GetType() == csi.NodeServiceCapability_RPC_GET_VOLUME_STATS
+	})
+	if documented := strings.Contains(prose("docs/status.md"), "nodes advertise `get_volume_stats`"); documented != advertised {
+		t.Errorf("GET_VOLUME_STATS: docs/status.md says %t, the node advertises %t", documented, advertised)
+	}
+
+	// Shipped features must not drift back into a library-only list, and no
+	// preview list may promise disaster recovery.
+	shipped := regexp.MustCompile(`shared[- ]subdir|shared exports|unmount ladder|volume[- _]stats|showback|fence manager`)
+	libraryOnly := regexp.MustCompile(`library[- ](only|modules)`)
+	disasterRecovery := regexp.MustCompile(`multi-array/dr|disaster`)
+	stale := regexp.MustCompile("single (plain )?`umount`|not advertised/emitted|does not (register|emit)|no longer calls the snapshot apis")
+	for _, rel := range []string{
+		"README.md", "CHANGELOG.md", "docs/status.md", "docs/known-issues.md", "docs/csi.md",
+		"deploy/helm/cosi-driver-qumulo/README.md", "deploy/helm/cosi-driver-qumulo/values.yaml",
+	} {
+		text := prose(rel)
+		if match := stale.FindString(text); match != "" {
+			t.Errorf("%s still says %q", rel, match)
+		}
+		for _, sentence := range strings.Split(text, ". ") {
+			if match := shipped.FindString(sentence); match != "" && libraryOnly.MatchString(sentence) {
+				t.Errorf("%s calls the shipped feature %q library-only: %s", rel, match, sentence)
+			}
+			if strings.Contains(sentence, "preview") && disasterRecovery.MatchString(sentence) {
+				t.Errorf("%s lists disaster recovery as a preview: %s", rel, sentence)
+			}
+		}
+	}
+	_, unlinked, ok := strings.Cut(prose("docs/status.md"), "**present as library modules only")
+	unlinked, _, _ = strings.Cut(unlinked, " ## ")
+	if match := shipped.FindString(unlinked); !ok || match != "" {
+		t.Errorf("docs/status.md library-only section: found=%t, lists the shipped feature %q", ok, match)
 	}
 
 	changelog := readRepoFile(t, root, "CHANGELOG.md")

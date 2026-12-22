@@ -312,8 +312,8 @@ helm install qumulo-cosi deploy/helm/cosi-driver-qumulo \
 Helm does not create the credentials Secret. Complete step 6 first.
 
 Enterprise grant rotation/off-filesystem grants, guardrails/audit, REST
-resilience, tracing, and CSI journal/dataset/multi-array/floating-IP settings
-are opt-in preview and default off. They are not covered by the live core
+resilience, tracing, and CSI journal/dataset/multi-array/floating-IP/showback
+settings are opt-in preview and default off. They are not covered by the live core
 qualification above. Before enabling them, read the
 [chart enterprise matrix](../deploy/helm/cosi-driver-qumulo/README.md#opt-in-enterprise-preview-and-durable-state)
 and [persistence/HA requirements](known-issues.md#enterprise-preview-persistence-and-ha).

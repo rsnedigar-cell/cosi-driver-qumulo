@@ -346,22 +346,28 @@ func (d *Driver) resolveNodeMountIdentity(ctx context.Context, req *csi.NodePubl
 	return plan, nil
 }
 
+// verifyFloatingIPHandle limits a driver with a floating-IP pool to the
+// servers its operator configured: a pool address, or the static data server
+// that volumes provisioned before the pool was enabled are signed with.
 func (d *Driver) verifyFloatingIPHandle(h volumeHandle) error {
-	if d == nil || d.floatingIPs == nil {
+	if d == nil || d.floatingIPs == nil || d.floatingIPs.AcceptsExistingMountSource(h.Server) || isStaticDataServer(d.cfg, h.Server) {
 		return nil
 	}
-	if !d.floatingIPs.AcceptsExistingMountSource(h.Server) {
-		return fmt.Errorf("published volume endpoint is outside the configured floating-IP pool")
-	}
-	return nil
+	return fmt.Errorf("published volume endpoint is neither the configured data server nor in the configured floating-IP pool")
 }
 
+// recordFloatingIPPublication remembers which pool address a verified mount
+// uses. The static data server is not a pool selection, so there is nothing
+// to record for it.
 func (d *Driver) recordFloatingIPPublication(volumeID string, h volumeHandle) error {
 	if d == nil || d.floatingIPs == nil {
 		return nil
 	}
 	if err := d.verifyFloatingIPHandle(h); err != nil {
 		return err
+	}
+	if !d.floatingIPs.AcceptsExistingMountSource(h.Server) {
+		return nil
 	}
 	return d.floatingIPs.RecordSelection(volumeID, d.cfg.NodeID, h.Server)
 }

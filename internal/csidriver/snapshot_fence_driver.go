@@ -76,16 +76,62 @@ type volumeDeletionFence struct {
 	renewErr error
 }
 
-// beginVolumeDeletion takes the durable cross-replica fence and renews it for
-// the whole operation. The deterministic owner lets a retry or journal
-// reconciler resume a non-terminal tree deletion instead of wedging it behind
-// a fresh, unrecoverable owner token.
+// reconcileFinalizedReservations releases the finalized reservations on dirID
+// whose snapshot the array no longer has. Each CSI sidecar elects its own
+// leader, so one controller replica can create a snapshot and another delete
+// it. With per-pod state (the chart default) the deleting replica cannot see
+// the creator's record, and without this step the creator would refuse
+// DeleteVolume until its pod was replaced.
+//
+// The array decides. Only its not-found answer for the exact snapshot ID
+// releases a record. A snapshot that still exists, even one Core is already
+// deleting, keeps it, and a failed lookup proves nothing and fails the call.
+// Releasing a record never permits a deletion by itself: the live listings in
+// CheckVolumeDeletionAllowed and deleteVolume still have to come back empty.
+func (d *Driver) reconcileFinalizedReservations(ctx context.Context, backend storageBackend, dirID string) error {
+	records, err := d.snapshotFences.store.ListPrefix(ctx, snapshotReservationKeyPrefix)
+	if err != nil {
+		return FenceErrorToGRPC(err)
+	}
+	for _, raw := range records {
+		reservation, err := decodeReservation(raw)
+		if err != nil {
+			return FenceErrorToGRPC(err)
+		}
+		if reservation.SnapshotID == "" || reservation.OwnerID == "" || reservation.SourceVolumeDirID != dirID {
+			continue
+		}
+		_, err = backend.GetSnapshot(ctx, reservation.SnapshotID)
+		if err == nil {
+			continue
+		}
+		if !isSnapshotNotFound(err) {
+			return toGRPCError(fmt.Errorf("cannot prove reserved snapshot %s is gone: %w", reservation.SnapshotID, err))
+		}
+		if err := d.snapshotFences.ReleaseReservation(ctx, reservation.SnapshotName, reservation.OwnerID); err != nil {
+			return FenceErrorToGRPC(err)
+		}
+		d.log.Info("released a stale snapshot reservation; the array no longer has the snapshot", "snapshot", reservation.SnapshotName, "id", reservation.SnapshotID, "directory", dirID)
+	}
+	return nil
+}
+
+// beginVolumeDeletion takes the deletion fence and renews it for the whole
+// operation. The fence arbitrates between controllers that share a fence
+// store. With per-pod state that is a single replica, and the array checks in
+// deleteVolume and createSnapshot are what order operations across replicas.
+// The deterministic owner lets a retry or journal reconciler resume a
+// non-terminal tree deletion instead of wedging it behind a fresh,
+// unrecoverable owner token.
 func (d *Driver) beginVolumeDeletion(ctx context.Context, backend storageBackend, dirID, volumeID string) (context.Context, *volumeDeletionFence, error) {
 	if d.snapshotFences == nil {
 		return ctx, nil, nil
 	}
 	ctx = withSnapshotFenceBackend(ctx, backend)
 	owner := snapshotDeletionOwner(volumeID)
+	if err := d.reconcileFinalizedReservations(ctx, backend, dirID); err != nil {
+		return ctx, nil, err
+	}
 	if err := d.snapshotFences.CheckVolumeDeletionAllowed(ctx, dirID, d.cfg.SnapshotsEnabled); err != nil {
 		return ctx, nil, FenceErrorToGRPC(err)
 	}

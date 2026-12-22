@@ -18,9 +18,7 @@
 {{- if and .Values.csi.enterprise.journal.remoteDir (not .Values.qumulo.policyIfMatchVerified) }}
 {{- fail "array-backed remote journal conditional writes require qumulo.policyIfMatchVerified=true after qualifying stale If-Match rejection on the target Core build" }}
 {{- end }}
-{{- if and .Values.csi.enterprise.multiArray.enabled .Values.csi.allowUnverifiedNodeHandles }}
-{{- fail "csi.enterprise.multiArray.enabled cannot be combined with csi.allowUnverifiedNodeHandles: multi-array nodes require verified handles and trusted array/tenant policy" }}
-{{- end }}
+{{- include "cosi-driver-qumulo.validateMultiArray" . }}
 {{- if and .Values.csi.tracing.enabled (eq .Values.csi.tracing.exporter "otlp") (not (or .Values.telemetry.otlpEndpoint .Values.telemetry.otlpTracesEndpoint)) }}
 {{- fail "csi.tracing.exporter=otlp requires telemetry.otlpEndpoint or telemetry.otlpTracesEndpoint" }}
 {{- end }}
@@ -65,6 +63,11 @@ spec:
       labels:
         {{- include "cosi-driver-qumulo.csiSelectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: csi-controller
+      {{- if .Values.csi.enterprise.multiArray.enabled }}
+      annotations:
+        # The registry is read once at startup, so a change must roll the pods.
+        checksum/trusted-arrays: {{ .Values.csi.enterprise.multiArray.trustedArrays | toJson | sha256sum }}
+      {{- end }}
     spec:
       serviceAccountName: {{ include "cosi-driver-qumulo.csiControllerServiceAccountName" . }}
       automountServiceAccountToken: false
@@ -262,6 +265,18 @@ spec:
             {{- if .Values.csi.enterprise.multiArray.enabled }}
             - name: QUMULO_CSI_ENABLE_MULTI_ARRAY
               value: "true"
+            - name: QUMULO_CSI_TRUSTED_ARRAYS_FILE
+              value: /etc/qumulo/trusted-arrays/trusted-arrays.json
+            {{- end }}
+            {{- with .Values.csi.floatingIPs }}
+            # The controller signs one of these addresses into each new volume
+            # handle; nodes get the same list and refuse any other address.
+            - name: QUMULO_CSI_FLOATING_IPS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if .Values.metrics.showback.enabled }}
+            - name: QUMULO_CSI_ENABLE_SHOWBACK
+              value: "true"
             {{- end }}
             - name: QUMULO_CA_FILE
               value: {{ .Values.csi.caFile | quote }}
@@ -361,6 +376,11 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/qumulo-csi
+            {{- if .Values.csi.enterprise.multiArray.enabled }}
+            - name: trusted-arrays
+              mountPath: /etc/qumulo/trusted-arrays
+              readOnly: true
+            {{- end }}
             {{- if .Values.csi.nextHandleKeySecret }}
             - name: next-handle-key
               mountPath: /etc/qumulo/handle-key-next
@@ -398,10 +418,17 @@ spec:
           persistentVolumeClaim:
             claimName: {{ default (include "cosi-driver-qumulo.csiStateClaimName" .) .Values.csi.controller.persistence.existingClaim }}
           {{- else }}
-          # Scratch only: local journal/dataset state cannot reach this branch.
+          # Private to each pod. Local journal/dataset state cannot reach this
+          # branch. Snapshot fence records can: the driver checks them against
+          # the array before they block a volume deletion.
           emptyDir:
             sizeLimit: 64Mi
           {{- end }}
+        {{- if .Values.csi.enterprise.multiArray.enabled }}
+        - name: trusted-arrays
+          configMap:
+            name: {{ include "cosi-driver-qumulo.csiTrustedArraysName" . }}
+        {{- end }}
         {{- if .Values.csi.nextHandleKeySecret }}
         - name: next-handle-key
           secret:

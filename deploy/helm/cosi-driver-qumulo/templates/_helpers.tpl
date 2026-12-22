@@ -146,6 +146,55 @@ the namespace-assigned identity. */ -}}
 {{- printf "%s-csi-state" $prefix -}}
 {{- end -}}
 
+{{- define "cosi-driver-qumulo.csiTrustedArraysName" -}}
+{{- $prefix := include "cosi-driver-qumulo.fullname" . | trunc 44 | trimSuffix "-" -}}
+{{- printf "%s-csi-trusted-arrays" $prefix -}}
+{{- end -}}
+
+{{- /* REST authority as host:port in one comparable spelling: lowercase, without
+scheme, trailing slash or IPv6 brackets. A port inside the endpoint wins over
+restPort, as it does in the driver. */ -}}
+{{- define "cosi-driver-qumulo.arrayAuthority" -}}
+{{- $host := .endpoint | lower | trimPrefix "https://" | trimSuffix "/" -}}
+{{- $port := .restPort | default "8000" -}}
+{{- if regexMatch "^([^:]+|\\[[^]]+\\]):[0-9]+$" $host -}}
+{{- $port = regexFind "[0-9]+$" $host -}}
+{{- $host = regexReplaceAll ":[0-9]+$" $host "" -}}
+{{- end -}}
+{{- printf "%s:%s" (trimAll "[]" $host | trimSuffix ".") $port -}}
+{{- end -}}
+
+{{- /* Multi-array settings the CSI binary refuses at startup, or can never
+become ready with. Included by both workloads and by the registry ConfigMap, so
+the message does not depend on which template Helm happens to render first. */ -}}
+{{- define "cosi-driver-qumulo.validateMultiArray" -}}
+{{- if .Values.csi.enterprise.multiArray.enabled -}}
+{{- $arrays := .Values.csi.enterprise.multiArray.trustedArrays -}}
+{{- if .Values.csi.allowUnverifiedNodeHandles -}}
+{{- fail "csi.enterprise.multiArray.enabled cannot be combined with csi.allowUnverifiedNodeHandles: multi-array nodes require verified handles and trusted array/tenant policy" -}}
+{{- end -}}
+{{- if not $arrays -}}
+{{- fail "csi.enterprise.multiArray.enabled=true requires at least one entry in csi.enterprise.multiArray.trustedArrays (arrayID, endpoint, dataServers, tenants): the CSI controller and node refuse to start without a trusted array registry" -}}
+{{- end -}}
+{{- if .Values.csi.floatingIPs -}}
+{{- fail "csi.floatingIPs requires single-array mode: with csi.enterprise.multiArray.enabled=true, list the floating addresses in each trusted array's dataServers instead" -}}
+{{- end -}}
+{{- $endpoint := include "cosi-driver-qumulo.arrayAuthority" (dict "endpoint" .Values.qumulo.endpoint "restPort" .Values.qumulo.restPort) -}}
+{{- $listed := false -}}
+{{- range $arrays -}}
+{{- if and $.Values.csi.snapshots.enabled (has "*" .tenants) -}}
+{{- fail (printf "csi.snapshots.enabled=true requires explicit tenants for trusted array %q: a snapshot ID holds only a digest of its tenant, which the wildcard \"*\" cannot be matched against" .arrayID) -}}
+{{- end -}}
+{{- if eq $endpoint (include "cosi-driver-qumulo.arrayAuthority" (dict "endpoint" .endpoint "restPort" .restPort)) -}}
+{{- $listed = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $listed -}}
+{{- fail (printf "csi.enterprise.multiArray.trustedArrays must include the array at qumulo.endpoint (%s): the CSI controller checks that array for readiness and never becomes ready without it" $endpoint) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- /* Controller-only verify-only key files, in the same stable order as the
 Secret list used for their mounts. */ -}}
 {{- define "cosi-driver-qumulo.handleVerificationKeyFiles" -}}

@@ -40,6 +40,19 @@ must not be relied on at runtime.
   The shipped tenancy posture is `fsGroupPolicy: None`, default
   `directoryMode: "0777"`, NFS `sec=sys`, no per-namespace Kerberos/AD
   identity mapping, and no `VOLUME_MOUNT_GROUP` support.
+- **CSI behavior with unit/fake-server coverage only**, added after the live
+  runs recorded below:
+  - Nodes advertise `GET_VOLUME_STATS` and answer it from the mounted target.
+  - A StorageClass may set `provisioningMode: shared-subdir`. The bundled
+    classes keep the default, `per-volume`. See
+    [csi.md](csi.md#shared-subdirectory-volumes).
+  - `NodeUnpublishVolume` runs `umount`, then `umount -f` if the target is still
+    mounted, then `umount -l` only if one of those attempts timed out. See
+    [known-issues.md](known-issues.md#nfssmb-mounts-and-hung-nfs-lazy-unmount-caveats).
+  - The snapshot fence refuses `DeleteVolume` with `deleteData: true` while a
+    driver-created snapshot of the volume exists or is being created. Its
+    records are private to each controller pod by default, so the array has the
+    final say. See [known-issues.md](known-issues.md#snapshot-fence-state).
 - **Observability:** HTTP `/metrics` and `/readyz` on the COSI driver, CSI
   controller (`QUMULO_CSI_METRICS_ADDRESS`, default `:9091` in the chart),
   and CSI node (`QUMULO_CSI_METRICS_ADDRESS`, chart default `:9092`). The
@@ -71,11 +84,12 @@ to an older image.
   admission control, and OTLP exporter. Strict-consistency policy/ETag,
   session, version, and raw-file reads are not cacheable. The in-memory trace
   exporter is for local debugging only, not an unbounded production buffer.
-- **CSI enterprise integrations:** journal/dataset state, multi-array and DR
-  identity handling, floating-IP selection, topology-aware capacity, and
-  OpenTelemetry tracing are preview surfaces in an enterprise-wired image.
-  They have no live failover, disaster-recovery, mount, or capacity
-  qualification claim here. Local journal/dataset state requires one
+- **CSI enterprise integrations:** journal/dataset state, multi-array mode,
+  floating-IP selection, topology-aware capacity, namespace showback metrics,
+  and OpenTelemetry tracing are preview surfaces in an enterprise-wired image.
+  They have no live failover, mount, or capacity qualification claim here. See
+  [csi.md](csi.md#opt-in-enterprise-preview-state-and-capacity) for what each
+  one needs and does not cover. Local journal/dataset state requires one
   `Recreate` controller with a PVC. Multiple controller replicas are permitted
   only for remote-journal-only operation with the dataset writer disabled and
   qualified conditional writes (`QUMULO_POLICY_IF_MATCH_VERIFIED=true`). The
@@ -89,23 +103,18 @@ to an older image.
 
 **Present as library modules only — not linked or enabled in v1.0**
 
-- Shared-subdirectory provisioning (`internal/csidriver/shared_export.go`).
-- Zero-copy snapshot volumes, checkpointed restore, and snapshot fence
-  manager (`zerocopy_snapshot.go`, `restore_checkpoint.go`,
-  `snapshot_fence.go`). The shipped snapshot path remains copy/restore, not
-  zero-copy or durable per-file checkpoint resume.
+- Zero-copy snapshot volumes and checkpointed restore
+  (`zerocopy_snapshot.go`, `restore_checkpoint.go`). The shipped snapshot path
+  remains copy/restore, not zero-copy or durable per-file checkpoint resume.
+- Disaster-recovery identity and failover (`dr_identity.go`,
+  `dr_failover.go`). No RPC uses them, and v1.0 has no failover feature.
 - Per-namespace identity, Kerberos/AD, and `VOLUME_MOUNT_GROUP`
   (`namespace_identity.go`).
 - Object Lock retention/legal-hold transition policy beyond the base
   `objectLockEnabled` bucket-create parameter.
-- Mount profiles (`nconnect` profiles etc.) and the escalating unmount ladder
-  (`datapath.go`); the shipped node unpublish path uses a single `umount`
-  after validation. Floating-IP selection without the mount-profile/unmount
-  modules is the separate preview surface described above.
-- Volume stats and the showback collector (`GET_VOLUME_STATS` and
-  `qumulo_namespace_*` series are not advertised/emitted). Helm gates quota
-  alerts and the namespace-quota panel behind `metrics.showback.enabled`
-  (default `false`).
+- Mount profiles (`nconnect` profiles etc.) and the mount supervisor in
+  `datapath.go`. The unmount escalation and floating-IP selection described
+  above are separate code that does ship.
 - OpenShift runtime detection/namespace-range reconciliation and the SELinux
   node option merge (`internal/csidriver/openshift.go`). Helm's API-discovery
   based fixed-ID omission is deployment logic, not activation of those Go

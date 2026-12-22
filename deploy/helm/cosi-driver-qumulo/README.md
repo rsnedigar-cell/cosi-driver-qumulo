@@ -138,8 +138,9 @@ The principal values are:
 | `qumulo.secretNamespaces` | `QUMULO_SECRET_NAMESPACES` | Additional COSI Secret-read namespaces; review the existing Secret RBAC before broadening it. |
 | `csi.enterprise.journal.enabled`, `.remoteDir` | `QUMULO_CSI_ENABLE_JOURNAL`, `QUMULO_CSI_JOURNAL_REMOTE_DIR` | Local state needs one PVC-backed replica; remote-only HA needs qualified conditional writes. |
 | `csi.enterprise.dataset.enabled` | `QUMULO_CSI_ENABLE_DATASET` | Local durable writer; exactly one PVC-backed replica. |
-| `csi.enterprise.multiArray.enabled` | `QUMULO_CSI_ENABLE_MULTI_ARRAY` | Preview only; cannot be combined with unverified node handles. |
-| `csi.floatingIPs` | `QUMULO_CSI_FLOATING_IPS` on nodes | Literal IP list; empty preserves static endpoint/data-server mounts. |
+| `csi.enterprise.multiArray.enabled`, `.trustedArrays` | `QUMULO_CSI_ENABLE_MULTI_ARRAY`, `QUMULO_CSI_TRUSTED_ARRAYS_FILE` on the controller and nodes | Rendering fails without a trusted array. Cannot be combined with unverified node handles or `csi.floatingIPs`. Read [multi-array mode](../../../docs/csi.md#multi-array-mode) before enabling it. |
+| `csi.floatingIPs` | `QUMULO_CSI_FLOATING_IPS` on the controller and nodes | Literal IP list that new volumes are spread across. Volumes created before it was set keep the static data server; empty keeps all of them there. See [floating-IP pool](../../../docs/csi.md#floating-ip-pool). |
+| `metrics.showback.enabled` | `QUMULO_CSI_ENABLE_SHOWBACK` on the CSI controller | Approximate quota and usage per PVC namespace, with quota alerts and a Grafana panel. See [namespace showback](../../../docs/csi.md#namespace-showback). |
 | `csi.handleVerificationKeySecrets` | `QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES` | Existing `key` Secrets mounted only on the controller for overlapping verification. |
 | `csi.nextHandleKeySecret`, `.nextHandleKeyId` | `QUMULO_CSI_HANDLE_NEXT_KEY_FILE`, `QUMULO_CSI_HANDLE_NEXT_KEY_ID` | Controller-only next-key preload; it does not rotate node public keys automatically. |
 
@@ -169,15 +170,20 @@ replica; these timings do not make independent multi-replica writers safe.
 - PVC access modes must be writable. `ReadOnlyMany` is rejected. Do not run
   multiple local writers on a shared claim. Without enterprise local state,
   the controller's bounded `emptyDir` at `/var/lib/qumulo-csi` is scratch only.
+- `csi.snapshots.enabled=true` works with the default two replicas and that
+  scratch volume. Each replica keeps its own snapshot fence records, and the
+  driver checks them against the array. For one durable set of records, set
+  `csi.controller.persistence.enabled=true` and `csi.controller.replicaCount=1`.
+  See [snapshot fence state](../../../docs/known-issues.md#snapshot-fence-state).
 - The chart does not back up claims, migrate existing scratch state, encrypt a
   StorageClass, or provision the audit signing Secret. Those are explicit
   operational prerequisites.
 
 `csi.storageCapacity=true` (the default for the enterprise-wired image) keeps
 `CSIDriver.spec.storageCapacity`, provisioner `--enable-capacity=true`, and
-`csistoragecapacities` RBAC aligned. Set it to `false` for an older/custom
-image without topology/quota-aware `GET_CAPACITY`; the chart alone cannot
-supply that RPC.
+`csistoragecapacities` RBAC aligned. Set it to `false` in multi-array mode, and
+for an older/custom image without topology/quota-aware `GET_CAPACITY`; the chart
+alone cannot supply that RPC.
 
 ## NFS and SMB CSI
 
@@ -276,10 +282,11 @@ manual overrides `podSecurity.omitFixedIDs=true` and
 requires an explicit accepted context. See
 [deploy/openshift/README.md](../../openshift/README.md).
 
-The quota alerts and Grafana namespace-quota panel use
-`qumulo_namespace_*` showback series that the shipped binary does not emit.
-They are gated behind `metrics.showback.enabled` (default `false`); leave
-them off unless a build registers the showback collector.
+The quota alerts and the Grafana namespace-quota panel read the
+`qumulo_namespace_*` showback series. `metrics.showback.enabled=true` (default
+`false`) renders both and makes the CSI controller export the series. The
+numbers are approximate, so do not make them your only quota alarm; see
+[namespace showback](../../../docs/csi.md#namespace-showback).
 
 The StorageClass trustee `LOCAL/k8s-smb` is a Qumulo REST identity for the
 share ACL; `LOCAL` is not the SMB client login domain. The mount Secret above

@@ -141,6 +141,9 @@ are aligned; use them only with an image containing topology/quota-aware
 
 The controller's read-only root filesystem has a bounded writable
 `/var/lib/qumulo-csi` `emptyDir`. In this two-replica base it is scratch only.
+With the snapshots overlay, each replica keeps its own snapshot fence records
+there and the driver checks them against the array; see
+[snapshot fence state](../../docs/known-issues.md#snapshot-fence-state).
 Do not enable local journal/dataset state here. Helm enforces a durable
 single-replica `Recreate` PVC design for local enterprise state, or a
 multi-replica remote-journal-only design with qualified conditional writes;

@@ -7,15 +7,15 @@
 The shipped v1.0 binaries (`qumulo-cosi-driver`, `qumulo-csi-driver`, and
 `qumulo-doctor`) link the core COSI/CSI lifecycles described below. Enterprise
 journal/dataset, grant rotation/off-filesystem grants, guardrails/signed audit,
-REST resilience, OTLP tracing, multi-array/DR, floating-IP, and topology-aware
-capacity integrations are **opt-in preview**, default off where a switch exists,
-and not live-qualified. A Helm value does not add runtime support to an older
-image. Shared-subdirectory provisioning, zero-copy snapshots, durable per-file
-restore checkpoints, namespace identity/Kerberos/AD, mount profiles/unmount
-ladder, volume stats/showback, and OpenShift runtime/SCC reconciliation remain
-library modules only with no supported runtime surface. See `docs/status.md`
-and `docs/known-issues.md` for the authoritative matrix and the mandatory
-PVC/single-writer or remote-journal HA requirements.
+REST resilience, OTLP tracing, multi-array, floating-IP, namespace showback, and
+topology-aware capacity integrations are **opt-in preview** and not
+live-qualified. Each is off by default except topology-aware capacity. A Helm
+value does not add runtime support to an older image. Zero-copy snapshots,
+durable per-file restore checkpoints, disaster-recovery identity and failover,
+namespace identity/Kerberos/AD, mount profiles, and OpenShift runtime/SCC
+reconciliation remain library modules only with no supported runtime surface.
+See `docs/status.md` and `docs/known-issues.md` for the authoritative matrix and
+the mandatory PVC/single-writer or remote-journal HA requirements.
 
 ### Upgrade notes (read before upgrading)
 
@@ -93,7 +93,8 @@ PVC/single-writer or remote-journal HA requirements.
   mounted Secret.
 - **Enterprise Helm preview and persistence:** expose grant rotation/file
   grants, guardrails/audit, OTLP, REST resilience, CSI journal/dataset,
-  multi-array, floating IPs, and handle verification files through typed values.
+  multi-array with its trusted array registry, floating IPs, namespace showback,
+  and handle verification files through typed values.
   COSI grant/audit state requires a single-replica PVC; local CSI state requires
   one `Recreate` PVC-backed replica, while HA is limited to qualified remote
   journal only. The default CSI controller now has writable bounded scratch at
@@ -170,6 +171,27 @@ PVC/single-writer or remote-journal HA requirements.
   all file bytes in bounded ranges. Check permissions and timestamps.
   Explicit ACLs, hard links, named streams, user metadata, file locks,
   archival state and unverifiable attributes block publication.
+- **A deleted snapshot no longer blocks `DeleteVolume`.** Snapshot fence records
+  are private to each controller pod by default. When one replica created a
+  snapshot and the other deleted it, the record on the first replica blocked
+  deletion of the volume there for good. The driver now asks the array for that
+  snapshot and drops the record if it is gone. If the array cannot answer, the
+  deletion still fails and is retried. See
+  [snapshot fence state](docs/known-issues.md#snapshot-fence-state).
+- **Multi-array mode starts.** With `csi.enterprise.multiArray.enabled=true` both
+  CSI workloads exited at startup, because the chart had no value for the
+  trusted array registry. The new `csi.enterprise.multiArray.trustedArrays` is
+  mounted on the controller and the nodes, and rendering fails if it is empty.
+  The driver also stopped refusing every volume that is not on the array at
+  `qumulo.endpoint`. See [multi-array mode](docs/csi.md#multi-array-mode).
+- **Floating IPs work.** The chart gave `csi.floatingIPs` only to the nodes, so
+  the controller kept signing the static data server and the nodes refused
+  every volume. Both now get the pool. Nodes also accept the static data server,
+  so volumes created before the pool was set keep mounting.
+- **Showback metrics are switched on.** `metrics.showback.enabled=true` rendered
+  quota alerts and a panel, but nothing exported their series. It now also sets
+  `QUMULO_CSI_ENABLE_SHOWBACK` on the CSI controller, and the ServiceMonitor
+  keeps the PVC namespace of each series.
 - **CSI Kustomize snapshots overlay repaired.** `deploy/csi/snapshots`
   loaded its ancestor `../` and kustomize rejected the cycle. The shared
   resources and the CSI image tag now live in `deploy/csi/base/`:

@@ -121,8 +121,11 @@ claims. Local grant/audit state requires the COSI PVC; see
 CSI enterprise variables are documented with their persistence constraints in
 [csi.md](csi.md#opt-in-enterprise-preview-state-and-capacity):
 `QUMULO_CSI_ENABLE_JOURNAL`, `QUMULO_CSI_JOURNAL_REMOTE_DIR`,
-`QUMULO_CSI_ENABLE_DATASET`, `QUMULO_CSI_ENABLE_MULTI_ARRAY`, and
-`QUMULO_CSI_FLOATING_IPS`. `QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES` is the
+`QUMULO_CSI_ENABLE_DATASET`, `QUMULO_CSI_ENABLE_MULTI_ARRAY`,
+`QUMULO_CSI_TRUSTED_ARRAYS_FILE`, `QUMULO_CSI_FLOATING_IPS`, and
+`QUMULO_CSI_ENABLE_SHOWBACK`. The multi-array, trusted-array and floating-IP
+variables must be the same on the controller and the nodes; the chart does that.
+`QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES` is the
 controller-only ordered list rendered by `csi.handleVerificationKeySecrets`;
 `QUMULO_CSI_HANDLE_NEXT_KEY_FILE` / `_ID` come from
 `csi.nextHandleKeySecret` / `nextHandleKeyId`. Raw signing-key environment

@@ -679,9 +679,8 @@ func sameSnapshotSource(filter, stored volumeHandle, filterRaw, storedRaw string
 // listings. Unverifiable filters yield an empty list, as the CSI
 // specification requires for ListSnapshots.
 //
-// Controller capability advertisement lives in driver.go (owned separately):
-// CREATE_DELETE_SNAPSHOT is gated by SnapshotsEnabled there, and LIST_SNAPSHOTS
-// is not yet advertised there.
+// ControllerGetCapabilities advertises LIST_SNAPSHOTS and
+// CREATE_DELETE_SNAPSHOT together, only while SnapshotsEnabled is set.
 func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")

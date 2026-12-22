@@ -35,4 +35,13 @@ CSI image: {{ include "cosi-driver-qumulo.csiImage" . }}
 NFS StorageClass: {{ ternary .Values.csi.storageClasses.nfs.name "disabled" .Values.csi.storageClasses.nfs.create }}
 SMB StorageClass: {{ ternary .Values.csi.storageClasses.smb.name "disabled" .Values.csi.storageClasses.smb.create }}
 CSI snapshots sidecar: {{ ternary "enabled" "disabled" .Values.csi.snapshots.enabled }}
+{{- if .Values.csi.snapshots.enabled }}
+{{- if .Values.csi.controller.persistence.enabled }}
+CSI snapshot fence: durable (one controller replica with a PVC)
+{{- else }}
+CSI snapshot fence: private to each controller pod; the array decides whether a
+  snapshot still blocks a volume deletion. For one durable fence, set
+  csi.controller.persistence.enabled=true and csi.controller.replicaCount=1.
+{{- end }}
+{{- end }}
 {{ end }}

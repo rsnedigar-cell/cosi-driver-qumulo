@@ -966,11 +966,18 @@ func configuredFloatingIP(cfg Config, server string) bool {
 	return false
 }
 
-func dataServerMatchesConfig(cfg Config, server string) bool {
-	if cfg.DataServer == "" || strings.EqualFold(endpointHost(server), endpointHost(cfg.DataServer)) {
-		return true
+// isStaticDataServer reports whether server is the one data server the
+// operator configured, which defaults to the endpoint host.
+func isStaticDataServer(cfg Config, server string) bool {
+	static := endpointHost(cfg.DataServer)
+	if static == "" {
+		static = endpointHost(cfg.Endpoint)
 	}
-	return configuredFloatingIP(cfg, server)
+	return static != "" && strings.EqualFold(endpointHost(server), static)
+}
+
+func dataServerMatchesConfig(cfg Config, server string) bool {
+	return cfg.DataServer == "" || isStaticDataServer(cfg, server) || configuredFloatingIP(cfg, server)
 }
 
 func parseVolumeHandleJSON(payload []byte, cfg Config) (volumeHandle, error) {
@@ -994,6 +1001,16 @@ func parseVolumeHandleJSON(payload []byte, cfg Config) (volumeHandle, error) {
 	if err := h.validate(); err != nil {
 		return volumeHandle{}, err
 	}
+	if cfg.MultiArrayEnabled {
+		// The registry entry named by the signed array ID binds the endpoint,
+		// REST port, data servers and tenants. The process-wide endpoint and
+		// data server describe only one of the arrays, so comparing against
+		// them would strand every volume on the others.
+		if err := cfg.authorizeNodeArray(h); err != nil {
+			return volumeHandle{}, err
+		}
+		return h, nil
+	}
 	if cfg.Endpoint != "" && !sameEndpoint(h.Endpoint, cfg.Endpoint) {
 		return volumeHandle{}, fmt.Errorf("volume endpoint does not match this driver instance")
 	}
@@ -1005,9 +1022,6 @@ func parseVolumeHandleJSON(payload []byte, cfg Config) (volumeHandle, error) {
 		if err != nil || h.RESTPort != configuredPort {
 			return volumeHandle{}, fmt.Errorf("volume REST port does not match this driver instance")
 		}
-	}
-	if err := cfg.authorizeNodeArray(h); err != nil {
-		return volumeHandle{}, err
 	}
 	return h, nil
 }

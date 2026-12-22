@@ -114,9 +114,10 @@ type Config struct {
 	CapacityProbeEnabled  bool
 	PolicyIfMatchVerified bool
 	// SnapshotsEnabled gates CSI snapshot support as one unit: capability
-	// advertisement, CreateSnapshot, ListSnapshots, restore from a snapshot
-	// and the snapshot guard in DeleteVolume. DeleteSnapshot stays available
-	// so snapshots taken while enabled can still be removed after disabling.
+	// advertisement, CreateSnapshot, ListSnapshots and restore from a snapshot.
+	// DeleteSnapshot stays available so snapshots taken while enabled can still
+	// be removed after disabling, and the snapshot guard in DeleteVolume always
+	// runs because those snapshots outlive the setting.
 	SnapshotsEnabled bool
 	// RestoreTimeout bounds a background snapshot restore job.
 	RestoreTimeout time.Duration

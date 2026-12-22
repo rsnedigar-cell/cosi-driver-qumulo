@@ -10,13 +10,11 @@ closed, stop and reconcile the underlying state first.
 
 v1.0 ships `/qumulo-cosi-driver`, `/qumulo-csi-driver`, and `/qumulo-doctor`.
 Core behavior, opt-in enterprise preview behavior, and library modules only are
-distinct categories. Shared-subdirectory provisioning, zero-copy snapshot
-volumes, checkpointed restore, the snapshot fence manager, per-namespace
-identity/Kerberos/AD, advanced Object Lock transition policy, mount profiles
-and the escalating unmount ladder, volume stats/showback, and OpenShift
+distinct categories. Zero-copy snapshot volumes, checkpointed restore,
+disaster-recovery identity and failover, per-namespace identity/Kerberos/AD,
+advanced Object Lock transition policy, mount profiles, and OpenShift
 runtime/SCC reconciliation remain library-only: they have no supported runtime
-configuration surface. `GET_VOLUME_STATS` and `qumulo_namespace_*` series are
-not advertised/emitted. Feature documentation for those modules does not
+configuration surface. Feature documentation for those modules does not
 describe active v1.0 behavior. See
 [status.md](status.md#feature-availability-in-v1.0) for the complete matrix.
 
@@ -25,15 +23,18 @@ qualification, create receipts, and encrypted grant replay records stored on
 the Qumulo filesystem), the CSI NFS/SMB volume lifecycle with signed `qv1`
 handles (controller signing key; node verification public key only), CSI
 snapshots when enabled (create/delete/ListSnapshots/restore, unit-tested
-against the simulator/fake server but not live-qualified), HTTP metrics on the
-COSI/CSI controller and CSI node (`QUMULO_CSI_METRICS_ADDRESS`), and the
-doctor CLI. v1.0 packages via Helm/Kustomize plus the manual OpenShift node
-SCC and hostPath policy; there is no OLM operator or `QumuloDriver` CRD.
+against the simulator/fake server but not live-qualified), node volume stats
+(`GET_VOLUME_STATS`), shared-subdirectory provisioning when a StorageClass asks
+for it, HTTP metrics on the COSI/CSI controller and CSI node
+(`QUMULO_CSI_METRICS_ADDRESS`), and the doctor CLI. v1.0 packages via
+Helm/Kustomize plus the manual OpenShift node SCC and hostPath policy; there is
+no OLM operator or `QumuloDriver` CRD.
 
 COSI grant rotation/off-filesystem grants, guardrails/signed audit, REST
 cache/breaker/admission, OTLP tracing, and enterprise-wired CSI journal,
-dataset, multi-array/DR, floating-IP and topology-capacity integrations are
-**opt-in preview**, default off, and not live-qualified. A chart value is not a
+dataset, multi-array, floating-IP, namespace showback and topology-capacity
+integrations are **opt-in preview** and not live-qualified. Each is off by
+default except topology-aware capacity (`csi.storageCapacity`). A chart value is not a
 claim that an older image consumes it or that a failover/durability design is
 production ready. The persistence and HA restrictions below are mandatory.
 
@@ -41,8 +42,8 @@ production ready. The persistence and HA restrictions below are mandatory.
 
 - **Every enterprise integration is opt-in.** Default values do not enable
   journal, dataset, grant rotation, off-filesystem grants, guardrails, audit,
-  tracing, multi-array, or floating-IP behavior. Enabling a value is not a live
-  support statement; qualify the exact image, Core build, Kubernetes version,
+  tracing, multi-array, floating-IP, or showback behavior. Enabling a value is
+  not a live support statement; qualify the exact image, Core build, Kubernetes version,
   failure recovery, and tenant/mount policy first.
 - **COSI local state is durable and single-writer.** The COSI Deployment always
   uses one `Recreate` replica. `cosi.grantRotation.enabled`,
@@ -67,9 +68,10 @@ production ready. The persistence and HA restrictions below are mandatory.
   conditional writes do not prove complete RPC journaling or failover safety.
 - **The default CSI state volume is scratch.** Without enterprise local state,
   `/var/lib/qumulo-csi` is a bounded writable `emptyDir` so the read-only root
-  filesystem remains functional. It is not durable journal, dataset, grant,
-  audit, or disaster-recovery state. Moving from scratch to a PVC is an
-  intentional migration, not an automatic state transfer.
+  filesystem remains functional. It is private to each controller pod and holds
+  only [snapshot fence records](#snapshot-fence-state) and floating-IP choices,
+  never journal, dataset, grant, or audit state. Moving from scratch to a PVC is
+  an intentional migration, not an automatic state transfer.
 - **Capacity publication is conditional on runtime support.**
   `csi.storageCapacity=true` aligns `CSIDriver.spec.storageCapacity`,
   external-provisioner `--enable-capacity=true`, and `csistoragecapacities`
@@ -185,26 +187,37 @@ addresses by default (`--redact-ips`); review a bundle before sharing it.
   `context=system_u:object_r:tmp_t:s0` that could override controlled
   security settings. Both protocols mount with `nodev,nosuid`; read-only
   access is enforced from the request and re-checked on existing mounts.
-- **The escalating unmount ladder is library-only in v1.0.** The shipped
-  `NodeUnpublishVolume` validates the target path, checks `/proc/self/mountinfo`
-  identity, and runs a single plain `umount` — it does not run the
-  normal/force/lazy escalation, supervised timeout, or
-  `ErrUnmountInProgress` state machine in the unlinked `datapath.go` module.
-  If a plain `umount` hangs on an unreachable NFS server, cordon and drain the
-  node, resolve the network/Qumulo outage, and reboot the node if kernel state
-  cannot be released. Do not delete a PV finalizer or force-remove state to
+- **Unmount escalates from normal to force to lazy.** `NodeUnpublishVolume`
+  validates the target path, checks its `/proc/self/mountinfo` identity, and
+  then runs these stages, checking after each one whether the target is still
+  mounted:
+
+  | Stage | Command | Runs when | Time limit |
+  |---|---|---|---|
+  | Normal | `umount` | always | 15 s |
+  | Force | `umount -f` | the target is still mounted, for any reason, including "target is busy" | 15 s |
+  | Lazy | `umount -l` | the target is still mounted and an earlier stage timed out | 5 s |
+
+  If the target is still mounted afterwards, the call returns `Unavailable` and
+  kubelet retries it. Do not delete a PV finalizer or force-remove state to
   bypass an unresolved unmount.
+- **A forced unmount can lose data that was not written yet.** `umount -f` asks
+  the kernel to abort requests still pending on the mount, so a process still
+  using it sees I/O errors. Force is not limited to unreachable servers: a mount
+  that is merely busy reaches it too. Let pods terminate cleanly, and look for
+  leftover processes if a target stays busy.
 - **Lazy unmount is not a repair for a hung server.** `umount -l` detaches the
   mount from the namespace, but processes holding open files or in-flight NFS
   I/O can keep kernel references alive, and tasks may remain in uninterruptible
-  I/O until the server/network recovers. The shipped binary does not perform a
-  lazy unmount; if you detach manually, still resolve the outage and reboot
-  the node when kernel state cannot be released. The CSI `-csi` image runs
-  `/sbin/tini` as PID 1 so zombie `mount`/`umount` helper children are reaped.
+  I/O until the server/network recovers. Pod teardown can therefore succeed
+  while the node still holds the old mount: resolve the outage, and cordon,
+  drain and reboot the node if kernel state cannot be released. The CSI `-csi`
+  image runs `/sbin/tini` as PID 1 so zombie `mount`/`umount` helper children
+  are reaped.
 - **NFSv4 state and network loss:** firewall rules must permit the node's real
   data-plane path to the Qumulo data server (NFS 4.1 TCP 2049 or the site's
   NFS 3 service ports; SMB TCP 445). A node that cannot reach the data server
-  will block or fail pod teardown until the mount is detached or the node is
+  can delay or fail pod teardown until the mount is detached or the node is
   recovered.
 
 ## OpenShift 4.22 and 5.0 SCC and SELinux notes
@@ -281,10 +294,9 @@ returns `Unimplemented`.
 
 - **Zero-copy snapshot volumes are library-only in v1.0.** The zero-copy
   read-only export path, `.snapshot` read-only enforcement, and per-snapshot
-  pins live in the unlinked `zerocopy_snapshot.go` / `snapshot_fence.go`
-  modules. The shipped binary does not provision zero-copy read-only snapshot
-  volumes, does not enforce snapshot-fence pins, and does not return an active
-  `ErrTreeCloneUnsupported` path.
+  pins live in the unlinked `zerocopy_snapshot.go` module. The shipped binary
+  does not provision zero-copy read-only snapshot volumes, does not pin
+  snapshots, and does not return an active `ErrTreeCloneUnsupported` path.
 - **Checkpointed restore is library-only in v1.0.** The file-granularity
   restore checkpoint store, optimistic CAS conflict handling
   (`ErrCheckpointConflict`), and resume-by-binding logic live in the unlinked
@@ -298,6 +310,37 @@ returns `Unimplemented`.
   for Core snapshot deletion to drain before deleting the source PV; never
   remove a PV finalizer to bypass the retained-snapshot guard, and delete
   snapshots before disabling snapshots.
+
+### Snapshot fence state
+
+`CreateSnapshot` and a `DeleteVolume` with `deleteData: true` keep out of each
+other's way through fence records in `/var/lib/qumulo-csi/snapshot-fences`. With
+the default two controller replicas, and in the Kustomize base, that directory
+is an `emptyDir`: each replica sees only its own records. The CSI sidecars elect
+their leaders separately, so one replica can create a snapshot and the other
+delete it.
+
+The array therefore decides. Before the record of a finished snapshot can block
+`DeleteVolume`, the driver asks the array for that snapshot and drops the record
+if it is gone. If the array cannot answer, `DeleteVolume` fails and is retried.
+`DeleteVolume` also lists the volume's snapshots on the array before it claims
+the volume and again after, and `CreateSnapshot` refuses a claimed volume.
+
+Two gaps remain while records are private to each replica:
+
+- **An interrupted `CreateSnapshot` can block `DeleteVolume` on one replica.** If
+  the driver stopped before the array confirmed the snapshot, its record stays
+  until the same request is retried on that replica. `DeleteVolume` there
+  returns `Aborted` with "has unfinalized snapshot reservation". If the other
+  replica finished the snapshot, delete the controller pod that reports the
+  error; its replacement starts without the record.
+- **`provisioningMode: shared-subdir` volumes get one array check, not two.** A
+  snapshot that the other replica takes while such a volume is being deleted can
+  lose its source directory.
+
+To close both, run one replica with a PVC: `csi.controller.persistence.enabled=true`
+and `csi.controller.replicaCount=1`. All requests then use one set of records
+that survives restarts, at the cost of a standby controller.
 
 ## Upgrade and unreleased-format compatibility cleanup policy
 

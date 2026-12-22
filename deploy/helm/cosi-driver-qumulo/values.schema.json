@@ -999,6 +999,53 @@
               "properties": {
                 "enabled": {
                   "type": "boolean"
+                },
+                "trustedArrays": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "arrayID",
+                      "endpoint",
+                      "dataServers",
+                      "tenants"
+                    ],
+                    "properties": {
+                      "arrayID": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                      },
+                      "endpoint": {
+                        "type": "string",
+                        "pattern": "^(https://)?[^\\s/@?#]+/?$"
+                      },
+                      "restPort": {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]{0,4}$"
+                      },
+                      "dataServers": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": true,
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 255,
+                          "pattern": "^[^\\s,;/]+$"
+                        }
+                      },
+                      "tenants": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": true,
+                        "items": {
+                          "type": "string",
+                          "pattern": "^(\\*|[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)$"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
                 }
               },
               "additionalProperties": false

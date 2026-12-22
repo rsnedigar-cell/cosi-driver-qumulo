@@ -145,11 +145,12 @@ metrics:
     labels:
       grafana_dashboard: "1"
     annotations: {}
-  # Showback metrics (qumulo_namespace_used_bytes, qumulo_namespace_quota_bytes,
-  # etc.), quota alerts, and the Grafana namespace-quota panel are present in
-  # the chart for a future release, but the shipped binary does not register
-  # the ShowbackCollector or emit qumulo_namespace_* series. They are gated
-  # off by default; leave false unless you ship a build that emits those series.
+  # Opt-in namespace showback; needs csi.enabled=true. true sets
+  # QUMULO_CSI_ENABLE_SHOWBACK=true on the CSI controller, which then exports
+  # qumulo_namespace_* series, and renders the quota alerts and the Grafana
+  # namespace-quota panel that read them. The numbers are approximate: each
+  # controller pod counts only volumes it created or expanded since it started,
+  # and reads used bytes only then. Do not make them your only quota alarm.
   showback:
     enabled: false
 
@@ -290,8 +291,25 @@ csi:
       enabled: false
     multiArray:
       enabled: false
-  # Comma-separated in the container from this list of literal IP addresses.
-  # Empty preserves static endpoint/data-server mounts.
+      # Trusted array registry. Required when enabled: the driver refuses to
+      # start without it, so the render fails while this list is empty. It is
+      # rendered into a ConfigMap and mounted on the controller AND the nodes
+      # (QUMULO_CSI_TRUSTED_ARRAYS_FILE). It must include the array at
+      # qumulo.endpoint, and it never holds credentials. See docs/csi.md.
+      #
+      # trustedArrays:
+      #   - arrayID: primary                      # signed into volume IDs; never rename or reuse
+      #     endpoint: qumulo.example.com
+      #     restPort: "8000"                      # optional string; default "8000"
+      #     dataServers: [qumulo-data.example.com]  # new volumes mount the first entry
+      #     tenants: [team-a, team-b]             # allowed PVC namespaces; "*" = all (not with snapshots)
+      trustedArrays: []
+  # Literal IP addresses to spread new volumes across. The controller signs one
+  # of them into each new volume ID and nodes mount it, so both workloads get
+  # the same list. Volumes created before the pool was set keep mounting the
+  # static data server (csi.dataServer, else the qumulo.endpoint host). Do not
+  # remove an address while a PV uses it: nodes refuse any other address.
+  # Empty keeps every mount on the static data server.
   floatingIPs: []
   tracing:
     enabled: false
@@ -316,6 +334,11 @@ csi:
   snapshots:
     # Requires the VolumeSnapshot CRDs and snapshot-controller on the cluster.
     # Default off so a CSI install does not crashloop without those CRDs.
+    # Safe with the default two controller replicas: each keeps its own snapshot
+    # fence records, and the driver checks them against the array before one of
+    # them can block DeleteVolume. For a single durable fence, set
+    # controller.persistence.enabled=true and controller.replicaCount=1 below.
+    # See docs/known-issues.md ("Snapshot fence state").
     enabled: false
     image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.1@sha256:5f4bb469fec51147ce157329dab598c758da1b018bad6dad26f0ff469326d769
     # Background restore-copy bound (QUMULO_CSI_RESTORE_TIMEOUT), rendered
@@ -326,7 +349,8 @@ csi:
 
   controller:
     replicaCount: 2
-    # Without enterprise state, /var/lib/qumulo-csi is bounded scratch space.
+    # Without this PVC, /var/lib/qumulo-csi is bounded scratch space private to
+    # each pod. It then holds only snapshot fence records and floating-IP choices.
     # Local journal/dataset state requires this PVC and replicaCount=1. Setting
     # persistence.enabled always forces the single-writer Recreate design;
     # multi-replica HA is supported only for a remote-journal-only configuration.
