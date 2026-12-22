@@ -674,6 +674,12 @@ func (r *checkpointedRestoreRun) walk(ctx context.Context, srcDirID, destDirID, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Sweeping is a bulk destination mutation. It requires the same current
+	// ownership/fence proof as every create, copy, commit and checkpoint write;
+	// otherwise a stale run could delete a replacement run's valid staging.
+	if err := r.beforeMutation(ctx); err != nil {
+		return err
+	}
 	if sweeper, ok := r.io.(CheckpointedRestoreTempSweeper); ok {
 		sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkpointCleanupTimeout)
 		err := sweeper.SweepTempFiles(sweepCtx, destDirID)
@@ -879,15 +885,31 @@ func (r *checkpointedRestoreRun) processFile(ctx context.Context, parentDestID, 
 		return fmt.Errorf("%w: copy of %s returned no usable file ID", errRestoreIncomplete, fullPath)
 	}
 	committed := false
+	commitAttempted := false
+	stagedParentID, stagedName := "", ""
 	defer func() {
 		if committed {
 			return
 		}
-		// Always remove the owned temporary file, even when the restore
-		// context was canceled or ownership changed; use a detached bounded
-		// context so cancellation cannot skip cleanup.
+		// A failed ownership/fence check makes cleanup unsafe: another run may
+		// now own the destination. Keep the exact temporary object for an owned
+		// recovery pass rather than deleting data without a valid fence.
+		if r.recordedGateError() != nil {
+			return
+		}
+		// Always clean up with a detached bounded context. Once CommitFile has
+		// been attempted, however, its outcome may be ambiguous: the temporary
+		// ID may already refer to the published destination. Re-stat and remove
+		// only the exact staged parent/name observed before the attempt. A
+		// moved, renamed, replaced, committed, or unreadable object is kept.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkpointCleanupTimeout)
 		defer cancel()
+		if commitAttempted {
+			stat, statErr := r.io.StatDest(cleanupCtx, tempFileID)
+			if statErr != nil || stat.FileID != tempFileID || stat.ParentID != stagedParentID || stat.Name != stagedName || stat.Name == entry.Name {
+				return
+			}
+		}
 		_ = r.io.RemoveFile(cleanupCtx, tempFileID)
 	}()
 	if bytesCopied != entry.Size {
@@ -906,6 +928,10 @@ func (r *checkpointedRestoreRun) processFile(ctx context.Context, parentDestID, 
 	}
 	if tempStat.Size != entry.Size || tempStat.Mode != entry.Mode || tempStat.Owner != entry.Owner || tempStat.Group != entry.Group {
 		return fmt.Errorf("%w: restored metadata or size differs for %s", errRestoreIncomplete, fullPath)
+	}
+	stagedParentID, stagedName = tempStat.ParentID, tempStat.Name
+	if stagedName == "" {
+		return fmt.Errorf("%w: staged copy of %s has no temporary name", errRestoreIncomplete, fullPath)
 	}
 	if err := r.io.VerifyPOSIXACL(ctx, tempFileID, entry.Mode, entry.Owner, entry.Group); err != nil {
 		return fmt.Errorf("verify POSIX ACL for %s: %w", fullPath, err)
@@ -931,6 +957,7 @@ func (r *checkpointedRestoreRun) processFile(ctx context.Context, parentDestID, 
 	if err := r.beforeMutation(ctx); err != nil {
 		return err
 	}
+	commitAttempted = true
 	destFileID, err := r.io.CommitFile(ctx, tempFileID, parentDestID, entry.Name)
 	if err != nil {
 		return fmt.Errorf("commit restored file %s: %w", fullPath, err)

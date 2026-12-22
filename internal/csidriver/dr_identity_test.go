@@ -397,15 +397,20 @@ func TestVerifyDirectoryIdentityPathOnlyAndUnguarded(t *testing.T) {
 		}
 	})
 
-	t.Run("same-array identity without a file guard is path-bound", func(t *testing.T) {
+	t.Run("same-array identity without a file guard requires an observed path", func(t *testing.T) {
 		id := drFixtureIdentity()
 		id.SameArrayFileID = ""
 		match, err := VerifyDirectoryIdentityDetailed(id, "cluster-a-id", "whatever")
+		if err == nil || match.Matched || !errors.Is(err, ErrDRIdentityMismatch) {
+			t.Fatalf("path-free same-array match = %s err=%v, want rejection", match.String(), err)
+		}
+		policy := DRReplicationPolicy{AuthorizedReplicationRoot: "/k8s-volumes"}
+		match, err = VerifyDirectoryIdentityWithPolicy(id, "cluster-a-id", "whatever", "/k8s-volumes/nfs/pvc-123", policy)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !match.Matched || !match.SameArray || !match.PathBound || match.FileIDVerified {
-			t.Fatalf("unexpected unguarded same-array match: %s", match.String())
+			t.Fatalf("unexpected observed-path same-array match: %s", match.String())
 		}
 		// ...but the same identity no longer fails over on path alone:
 		// cross-cluster acceptance requires the replication policy.

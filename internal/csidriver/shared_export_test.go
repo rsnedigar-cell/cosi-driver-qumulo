@@ -713,8 +713,9 @@ func TestSharedSubdirProvisionFivePVsSingleNFSExport(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MountSpec(pvc-%d): %v", i, err)
 		}
-		if spec.Source != "qumulo-data.example.com:/shared-nfs" {
-			t.Errorf("pvc-%d mount source = %q, want server-qualified shared export", i, spec.Source)
+		wantSource := "qumulo-data.example.com:/shared-nfs/" + vol.SubdirName
+		if spec.Source != wantSource || spec.ParentSource != "qumulo-data.example.com:/shared-nfs" {
+			t.Errorf("pvc-%d mount source = %q (parent %q), want isolated %q", i, spec.Source, spec.ParentSource, wantSource)
 		}
 		if spec.RelativePath != vol.SubdirName {
 			t.Errorf("pvc-%d relative mount path = %q, want %q", i, spec.RelativePath, vol.SubdirName)
@@ -818,8 +819,9 @@ func TestSharedSubdirSMBSharedShare(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MountSpec(%+v): %v", vol, err)
 		}
-		if spec.Source != "//qumulo-data.example.com/shared-share" {
-			t.Errorf("SMB mount source = %q, want UNC of the shared share", spec.Source)
+		wantSource := "//qumulo-data.example.com/shared-share/" + vol.SubdirName
+		if spec.Source != wantSource || spec.ParentSource != "//qumulo-data.example.com/shared-share" {
+			t.Errorf("SMB mount source = %q (parent %q), want isolated %q", spec.Source, spec.ParentSource, wantSource)
 		}
 		if spec.RelativePath != vol.SubdirName {
 			t.Errorf("SMB relative path = %q, want %q", spec.RelativePath, vol.SubdirName)
@@ -1191,7 +1193,7 @@ func TestSharedMountSpecValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MountSpec without server: %v", err)
 	}
-	if spec.Source != "/shared-nfs" || spec.RelativePath != "pvc-a" {
+	if spec.Source != "/shared-nfs/pvc-a" || spec.ParentSource != "/shared-nfs" || spec.RelativePath != "pvc-a" {
 		t.Fatalf("serverless NFS spec = %+v, want bare export path + subdir", spec)
 	}
 
@@ -1201,7 +1203,7 @@ func TestSharedMountSpecValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MountSpec with IPv6 server: %v", err)
 	}
-	if spec.Source != "[2001:db8::1]:/shared-nfs" {
+	if spec.Source != "[2001:db8::1]:/shared-nfs/pvc-a" {
 		t.Fatalf("IPv6 NFS source = %q, want bracketed server", spec.Source)
 	}
 
@@ -1214,7 +1216,7 @@ func TestSharedMountSpecValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MountSpec SMB: %v", err)
 	}
-	if spec.Source != "//data.example.com/shared-share" {
+	if spec.Source != "//data.example.com/shared-share/pvc-a" {
 		t.Fatalf("SMB source = %q, want UNC of shared share", spec.Source)
 	}
 

@@ -43,6 +43,7 @@ type fakeZeroCopyBackend struct {
 	copyCalls           int
 	lastExportPath      string
 	lastExportFSPath    string
+	lastExportRequest   qumulo.NFSExportRequest
 }
 
 func newFakeZeroCopyBackend() *fakeZeroCopyBackend {
@@ -118,15 +119,44 @@ func (f *fakeZeroCopyBackend) EnsureROExport(_ context.Context, exportPath, fsPa
 		}
 	}
 	export.FSPath = fsPath
+	export.Description = zeroCopyExportOwnership
 	export.Restrictions = []qumulo.NFSRestriction{{
-		HostRestrictions: []string{"127.0.0.1/32"},
-		ReadOnly:         !f.exportWritable,
+		HostRestrictions:           []string{"192.0.2.1/32"},
+		RequirePrivilegedPort:      true,
+		ReadOnly:                   !f.exportWritable,
+		RequiredAuthenticationMode: qumulo.NFSAuthKRB5P,
+		UserMapping:                qumulo.NFSMapAll,
+		MapToUser:                  &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: "65534"},
+		MapToGroup:                 &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: "65534"},
 	}}
 	if f.exportMutate != nil {
 		f.exportMutate(&export)
 	}
 	f.exports[exportPath] = export
 	return exportPath, nil
+}
+
+func (f *fakeZeroCopyBackend) EnsureROExportSecure(ctx context.Context, req qumulo.NFSExportRequest) (*qumulo.NFSExport, error) {
+	f.mu.Lock()
+	f.lastExportRequest = req
+	f.mu.Unlock()
+	if _, err := f.EnsureROExport(ctx, req.ExportPath, req.FSPath); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	export := f.exports[req.ExportPath]
+	// Preserve the fixture's writable-export fault injection while otherwise
+	// applying the exact desired policy supplied by the manager.
+	if !f.exportWritable {
+		export.Restrictions = append([]qumulo.NFSRestriction(nil), req.Restrictions...)
+		if f.exportMutate != nil {
+			f.exportMutate(&export)
+		}
+	}
+	f.exports[req.ExportPath] = export
+	copy := export
+	return &copy, nil
 }
 
 func (f *fakeZeroCopyBackend) GetExport(_ context.Context, exportPath string) (*qumulo.NFSExport, error) {
@@ -187,12 +217,19 @@ func (f *fakeZeroCopyBackend) UpdatePinState(_ context.Context, snapshotID strin
 	return cloneZeroCopyPinState(next), nil
 }
 
-func (f *fakeZeroCopyBackend) DeleteROExport(_ context.Context, exportPath string) error {
+func (f *fakeZeroCopyBackend) DeleteROExportIfMatch(_ context.Context, exportPath, exportID, ifMatch string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteExportCalls++
 	if f.deleteExportErr != nil {
 		return f.deleteExportErr
+	}
+	export, ok := f.exports[exportPath]
+	if !ok {
+		return nil
+	}
+	if export.ID != exportID || (ifMatch != "" && export.ETag != ifMatch) {
+		return fmt.Errorf("%w: export identity changed before deletion", errVolumeIdentityChanged)
 	}
 	delete(f.exports, exportPath)
 	return nil
@@ -365,6 +402,7 @@ func validZeroCopyRequest() ZeroCopyProvisionRequest {
 		SourcePath:                "/vol/src",
 		ExpectedSourceDirectoryID: "dir-1",
 		ExportPath:                "/exports/zc-1",
+		AllowedNetworks:           []string{"192.0.2.1/32"},
 		MountOptions:              []string{"nosuid", "nodev"},
 		VolumeCapabilities: []*csi.VolumeCapability{
 			zeroCopyMountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY),
@@ -1150,16 +1188,16 @@ func TestZeroCopyProvisionRollbackPreservesOtherAttemptResources(t *testing.T) {
 		backend.seedPin("1", oldPin)
 		backend.mu.Lock()
 		backend.exports["/exports/zc-1"] = qumulo.NFSExport{
-			ID:         "export-old",
-			ExportPath: "/exports/zc-1",
-			FSPath:     snapshotPath,
+			ID: "export-old", ExportPath: "/exports/zc-1", FSPath: snapshotPath, Description: zeroCopyExportOwnership,
 			Restrictions: []qumulo.NFSRestriction{{
-				HostRestrictions: []string{"127.0.0.1/32"},
-				ReadOnly:         true,
+				HostRestrictions: []string{"192.0.2.1/32"}, RequirePrivilegedPort: true, ReadOnly: true,
+				RequiredAuthenticationMode: qumulo.NFSAuthKRB5P, UserMapping: qumulo.NFSMapAll,
+				MapToUser:  &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: "65534"},
+				MapToGroup: &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: "65534"},
 			}},
 		}
 		backend.mu.Unlock()
-		backend.setEnsureExportErr(errors.New("export reconcile failed"))
+		backend.getExportErr = errors.New("export verification failed")
 
 		if _, err := manager.ProvisionReadOnlySnapshotVolume(ctx, validZeroCopyRequest()); err == nil {
 			t.Fatal("provision succeeded despite export failure")

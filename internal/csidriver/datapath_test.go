@@ -1234,11 +1234,17 @@ func TestFloatingIPSelectorRendezvousFailoverSpread(t *testing.T) {
 	const volumes = 1600
 	original := make([]string, volumes)
 	for i := 0; i < volumes; i++ {
-		ip, err := sel.SelectAt(now, "vol-"+strconvItoa(i))
+		volumeID := "vol-" + strconvItoa(i)
+		ip, err := sel.SelectAt(now, volumeID)
 		if err != nil {
 			t.Fatalf("SelectAt: %v", err)
 		}
 		original[i] = ip
+		if i == 0 {
+			if _, recorded := sel.SelectedIP(volumeID); recorded {
+				t.Fatal("tentative rendezvous selection was incorrectly pinned as an existing mount")
+			}
+		}
 	}
 	failed := pool[0]
 	if err := sel.MarkUnhealthy(failed, now, time.Minute); err != nil {

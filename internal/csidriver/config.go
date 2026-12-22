@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/policy"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
@@ -51,17 +52,25 @@ type Config struct {
 	CAFile                 string
 	InsecureSkipTLSVerify  bool
 	DefaultAllowedNetworks []string
-	StateDir               string
-	KubeletRoot            string
-	HandleKeyFile          string
-	HandleKey              []byte
-	HandleKeyID            string
-	HandleVerifyPubKey     []byte
+	// FloatingIPs optionally constrains published data-plane endpoints to a
+	// fixed pool. The selected address is signed into every volume handle.
+	FloatingIPs        []string
+	StateDir           string
+	KubeletRoot        string
+	HandleKeyFile      string
+	HandleKey          []byte
+	HandleKeyID        string
+	HandleVerifyPubKey []byte
 	// HandleVerifyPubKeyExplicit records whether HandleVerifyPubKey came
 	// from operator configuration (env/flag/file) rather than being derived
 	// from HandleKey. An auto-derived key must never mask an HMAC mismatch.
 	HandleVerifyPubKeyExplicit bool
 	HandleVerifyPubKeyFile     string
+	// HandleVerifyPubKeys contains the current plus overlapping previous/next
+	// Ed25519 verification keys for public-key-only nodes. These are public
+	// keys, never the HMAC secrets in HandleVerificationKeys.
+	HandleVerifyPubKeys        [][]byte
+	HandleVerifyPubKeyFiles    []string
 	PreviousHandleKeyFile      string
 	PreviousHandleKeyFiles     []string
 	PreviousHandleKey          []byte
@@ -77,8 +86,33 @@ type Config struct {
 	// for node mounts whose volume handle predates cryptographic verification.
 	// It is never enabled implicitly.
 	AllowUnverifiedNodeHandles bool
-	DebugReflection            bool
-	MetricsAddress             string
+	// MultiArrayEnabled requires an explicit trusted array registry. Registry
+	// entries contain no credentials; per-request Secrets remain bound to the
+	// authorized endpoint selected from this registry.
+	MultiArrayEnabled bool
+	TrustedArrays     []TrustedArray
+	DebugReflection   bool
+	MetricsAddress    string
+	// Enterprise modules are independently opt-in. Remote journaling uses the
+	// Qumulo filesystem so controller replicas recover the same intents; the
+	// remaining durable paths must be on persistent, private volumes supplied
+	// by the deployment.
+	// JournalEnabled opts into a durable local intent journal below StateDir.
+	// JournalRemoteDir, when set, selects the existing remote journal instead.
+	JournalEnabled        bool
+	JournalRemoteDir      string
+	DatasetEnabled        bool
+	DatasetStateDir       string
+	GuardrailsEnabled     bool
+	GuardrailProfile      string
+	AuditEnabled          bool
+	AuditDir              string
+	AuditSigningKeyFile   string
+	TracingEnabled        bool
+	TraceExporter         string
+	ShowbackEnabled       bool
+	CapacityProbeEnabled  bool
+	PolicyIfMatchVerified bool
 	// SnapshotsEnabled gates CSI snapshot support as one unit: capability
 	// advertisement, CreateSnapshot, ListSnapshots, restore from a snapshot
 	// and the snapshot guard in DeleteVolume. DeleteSnapshot stays available
@@ -143,6 +177,7 @@ func ConfigFromEnv(version string) Config {
 		CAFile:                     strings.TrimSpace(os.Getenv("QUMULO_CA_FILE")),
 		InsecureSkipTLSVerify:      envBool("QUMULO_INSECURE_SKIP_TLS_VERIFY", false),
 		DefaultAllowedNetworks:     splitList(os.Getenv("QUMULO_CSI_ALLOWED_NETWORKS")),
+		FloatingIPs:                splitList(os.Getenv("QUMULO_CSI_FLOATING_IPS")),
 		StateDir:                   firstEnv("QUMULO_CSI_STATE_DIR", "/var/lib/qumulo-csi"),
 		KubeletRoot:                firstEnv("KUBELET_ROOT_DIR", "/var/lib/kubelet"),
 		HandleKeyFile:              handleKeyFile,
@@ -159,10 +194,66 @@ func ConfigFromEnv(version string) Config {
 		NextHandleKey:              nextHandleKey,
 		NextHandleKeyID:            strings.TrimSpace(os.Getenv("QUMULO_CSI_HANDLE_NEXT_KEY_ID")),
 		HandleVerificationKeyFiles: splitList(os.Getenv("QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES")),
+		HandleVerifyPubKeyFiles:    splitList(os.Getenv("QUMULO_CSI_HANDLE_VERIFY_PUBKEY_FILES")),
 		AllowUnverifiedNodeHandles: envBool("QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES", false),
+		MultiArrayEnabled:          envBool("QUMULO_CSI_ENABLE_MULTI_ARRAY", false),
 		DebugReflection:            envBool("QUMULO_CSI_DEBUG_REFLECTION", false),
 		MetricsAddress:             strings.TrimSpace(os.Getenv("QUMULO_CSI_METRICS_ADDRESS")),
+		JournalEnabled:             envBool("QUMULO_CSI_ENABLE_JOURNAL", false),
+		JournalRemoteDir:           strings.TrimSpace(os.Getenv("QUMULO_CSI_JOURNAL_REMOTE_DIR")),
+		DatasetEnabled:             envBool("QUMULO_CSI_ENABLE_DATASET", false),
+		DatasetStateDir:            strings.TrimSpace(os.Getenv("QUMULO_CSI_DATASET_STATE_DIR")),
+		GuardrailsEnabled:          envBool("QUMULO_CSI_ENABLE_GUARDRAILS", false),
+		GuardrailProfile:           firstEnv("QUMULO_CSI_GUARDRAIL_PROFILE", "standard"),
+		AuditEnabled:               envBool("QUMULO_CSI_ENABLE_AUDIT", false),
+		AuditDir:                   strings.TrimSpace(os.Getenv("QUMULO_CSI_AUDIT_DIR")),
+		AuditSigningKeyFile:        strings.TrimSpace(os.Getenv("QUMULO_CSI_AUDIT_SIGNING_KEY_FILE")),
+		TracingEnabled:             envBool("QUMULO_CSI_ENABLE_TRACING", false),
+		TraceExporter:              firstEnv("QUMULO_CSI_TRACE_EXPORTER", "otlp"),
+		ShowbackEnabled:            envBool("QUMULO_CSI_ENABLE_SHOWBACK", false),
+		CapacityProbeEnabled:       envBool("QUMULO_CSI_ENABLE_CAPACITY", true),
+		PolicyIfMatchVerified:      envBool("QUMULO_POLICY_IF_MATCH_VERIFIED", false),
 		RestoreTimeout:             DefaultRestoreTimeout,
+	}
+	registryJSON := strings.TrimSpace(os.Getenv("QUMULO_CSI_TRUSTED_ARRAYS"))
+	registryFile := strings.TrimSpace(os.Getenv("QUMULO_CSI_TRUSTED_ARRAYS_FILE"))
+	if registryJSON != "" && registryFile != "" {
+		cfg.configErrors = append(cfg.configErrors, "QUMULO_CSI_TRUSTED_ARRAYS and QUMULO_CSI_TRUSTED_ARRAYS_FILE are mutually exclusive")
+	}
+	if registryFile != "" {
+		raw, err := os.ReadFile(registryFile)
+		if err != nil {
+			cfg.configErrors = append(cfg.configErrors, fmt.Sprintf("read QUMULO_CSI_TRUSTED_ARRAYS_FILE: %v", err))
+		} else {
+			registryJSON = string(raw)
+		}
+	}
+	if registryJSON != "" {
+		arrays, err := parseTrustedArrays([]byte(registryJSON))
+		if err != nil {
+			cfg.configErrors = append(cfg.configErrors, err.Error())
+		} else {
+			cfg.TrustedArrays = arrays
+		}
+	}
+	for _, raw := range splitList(os.Getenv("QUMULO_CSI_HANDLE_VERIFY_PUBKEYS")) {
+		pub, err := parseHandleVerifyPubKey([]byte(raw))
+		if err != nil {
+			cfg.configErrors = append(cfg.configErrors, fmt.Sprintf("QUMULO_CSI_HANDLE_VERIFY_PUBKEYS: %v", err))
+			continue
+		}
+		cfg.HandleVerifyPubKeys = append(cfg.HandleVerifyPubKeys, pub)
+	}
+	for _, key := range []string{
+		"QUMULO_CSI_ENABLE_JOURNAL", "QUMULO_CSI_ENABLE_DATASET", "QUMULO_CSI_ENABLE_GUARDRAILS",
+		"QUMULO_CSI_ENABLE_AUDIT", "QUMULO_CSI_ENABLE_TRACING",
+		"QUMULO_CSI_ENABLE_SHOWBACK", "QUMULO_CSI_ENABLE_CAPACITY", "QUMULO_POLICY_IF_MATCH_VERIFIED", "QUMULO_CSI_ENABLE_MULTI_ARRAY",
+	} {
+		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+			if _, err := strconv.ParseBool(raw); err != nil {
+				cfg.configErrors = append(cfg.configErrors, fmt.Sprintf("%s %q is not a boolean", key, raw))
+			}
+		}
 	}
 	if len(cfg.HandleVerifyPubKey) > 0 {
 		cfg.HandleVerifyPubKeyExplicit = true
@@ -202,6 +293,13 @@ func ConfigFromEnv(version string) Config {
 		cfg.InsecureSkipTLSVerify = false
 		cfg.DefaultAllowedNetworks = nil
 		cfg.SnapshotsEnabled = false
+		cfg.JournalEnabled = false
+		cfg.JournalRemoteDir = ""
+		cfg.DatasetEnabled = false
+		cfg.CapacityProbeEnabled = false
+		cfg.GuardrailsEnabled = false
+		cfg.AuditEnabled = false
+		cfg.PolicyIfMatchVerified = false
 	}
 	return cfg
 }
@@ -307,6 +405,17 @@ func (c *Config) LoadHandleKey() error {
 	if len(c.NextHandleKey) > 0 && len(c.NextHandleKey) < 32 {
 		return fmt.Errorf("CSI next handle key must contain at least 32 bytes")
 	}
+	for _, file := range c.HandleVerifyPubKeyFiles {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return fmt.Errorf("read CSI handle verification public key ring: %w", err)
+		}
+		pub, err := parseHandleVerifyPubKey(raw)
+		if err != nil {
+			return fmt.Errorf("CSI handle verification public key ring: %w", err)
+		}
+		addUniqueHandleKey(&c.HandleVerifyPubKeys, pub)
+	}
 	if len(c.HandleVerifyPubKey) == 0 && c.HandleVerifyPubKeyFile != "" {
 		raw, err := os.ReadFile(c.HandleVerifyPubKeyFile)
 		if err != nil {
@@ -364,6 +473,37 @@ func (c *Config) Validate() error {
 	if len(c.configErrors) > 0 {
 		return fmt.Errorf("invalid CSI configuration: %s", strings.Join(c.configErrors, "; "))
 	}
+	if c.MultiArrayEnabled && c.AllowUnverifiedNodeHandles {
+		return fmt.Errorf("QUMULO_CSI_ENABLE_MULTI_ARRAY cannot be combined with QUMULO_CSI_ALLOW_UNVERIFIED_NODE_HANDLES")
+	}
+	if !c.MultiArrayEnabled && len(c.TrustedArrays) > 0 {
+		return fmt.Errorf("trusted array registry requires QUMULO_CSI_ENABLE_MULTI_ARRAY=true")
+	}
+	if c.MultiArrayEnabled {
+		if err := validateTrustedArrays(c.TrustedArrays); err != nil {
+			return err
+		}
+		if c.SnapshotsEnabled {
+			for _, array := range c.TrustedArrays {
+				for _, tenant := range array.Tenants {
+					if tenant == "*" {
+						return fmt.Errorf("multi-array snapshots require explicit tenant namespaces in QUMULO_CSI_TRUSTED_ARRAYS; wildcard tenants cannot be recovered from compact qs3 IDs")
+					}
+				}
+			}
+		}
+	}
+	if len(c.FloatingIPs) > 0 {
+		if c.MultiArrayEnabled {
+			return fmt.Errorf("QUMULO_CSI_FLOATING_IPS currently requires single-array mode; configure floating addresses in each trusted array's dataServers instead")
+		}
+		if c.Mode != "node" && strings.TrimSpace(c.StateDir) == "" {
+			return fmt.Errorf("QUMULO_CSI_FLOATING_IPS requires a persistent QUMULO_CSI_STATE_DIR on controllers")
+		}
+		if _, err := NewFloatingIPSelector(c.FloatingIPs); err != nil {
+			return fmt.Errorf("QUMULO_CSI_FLOATING_IPS: %w", err)
+		}
+	}
 	if c.RestoreTimeout == 0 {
 		c.RestoreTimeout = DefaultRestoreTimeout
 	}
@@ -378,6 +518,13 @@ func (c *Config) Validate() error {
 		c.InsecureSkipTLSVerify = false
 		c.DefaultAllowedNetworks = nil
 		c.SnapshotsEnabled = false
+		c.JournalEnabled = false
+		c.JournalRemoteDir = ""
+		c.DatasetEnabled = false
+		c.CapacityProbeEnabled = false
+		c.GuardrailsEnabled = false
+		c.AuditEnabled = false
+		c.PolicyIfMatchVerified = false
 	}
 	if c.Mode != "node" {
 		if len(c.HandleKey) < 32 {
@@ -433,22 +580,33 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("CSI handle verification key ID: %w", err)
 		}
 	}
+	for _, pub := range c.HandleVerifyPubKeys {
+		if _, err := parseHandleVerifyPubKey(pub); err != nil {
+			return fmt.Errorf("CSI handle verification public key ring: %w", err)
+		}
+	}
 	if len(c.HandleKey) >= 32 {
 		rememberHandleKeyID(c.HandleKey, c.HandleKeyID)
 	}
 	if _, _, err := parseCSIAddress(c.Address); err != nil {
 		return err
 	}
-	port, err := configuredRESTPort(c.Endpoint, c.RESTPort)
+	portEndpoint := c.Endpoint
+	if c.MultiArrayEnabled && strings.TrimSpace(portEndpoint) == "" {
+		portEndpoint = "https://qumulo.example.com"
+	}
+	port, err := configuredRESTPort(portEndpoint, c.RESTPort)
 	if err != nil {
 		return err
 	}
 	c.RESTPort = port
-	if strings.TrimSpace(c.DataServer) == "" {
+	if strings.TrimSpace(c.DataServer) == "" && !c.MultiArrayEnabled {
 		c.DataServer = endpointHost(c.Endpoint)
 	}
-	if err := validateDataServer(c.DataServer); err != nil {
-		return err
+	if strings.TrimSpace(c.DataServer) != "" {
+		if err := validateDataServer(c.DataServer); err != nil {
+			return err
+		}
 	}
 	if c.Mode != "node" {
 		c.BasePath = path.Clean(strings.TrimSpace(c.BasePath))
@@ -468,6 +626,65 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("kubelet root and CSI state directory must be absolute, non-root Linux paths")
 		}
 	}
+	if c.JournalEnabled && c.JournalRemoteDir == "" {
+		stateDir := path.Clean(strings.TrimSpace(c.StateDir))
+		if !strings.HasPrefix(stateDir, "/") || stateDir == "/" {
+			return fmt.Errorf("QUMULO_CSI_ENABLE_JOURNAL requires an absolute, non-root persistent QUMULO_CSI_STATE_DIR")
+		}
+		c.StateDir = stateDir
+	}
+	if c.JournalRemoteDir != "" {
+		journalDir, err := validatedVolumePath("QUMULO_CSI_JOURNAL_REMOTE_DIR", c.JournalRemoteDir, false)
+		if err != nil {
+			return err
+		}
+		c.JournalRemoteDir = journalDir
+		if !c.PolicyIfMatchVerified {
+			return fmt.Errorf("remote CSI journaling requires QUMULO_POLICY_IF_MATCH_VERIFIED=true after qualifying conditional writes on the exact Core build")
+		}
+	}
+	if c.DatasetEnabled {
+		if c.DatasetStateDir == "" {
+			c.DatasetStateDir = path.Join(c.StateDir, "dataset-bindings")
+		}
+		stateDir := path.Clean(strings.TrimSpace(c.DatasetStateDir))
+		if !strings.HasPrefix(stateDir, "/") || stateDir == "/" {
+			return fmt.Errorf("QUMULO_CSI_DATASET_STATE_DIR must be an absolute, non-root persistent path")
+		}
+		c.DatasetStateDir = stateDir
+	}
+	c.TraceExporter = strings.ToLower(strings.TrimSpace(c.TraceExporter))
+	if c.TracingEnabled {
+		switch c.TraceExporter {
+		case "", "otlp":
+			c.TraceExporter = "otlp"
+		case "memory":
+		default:
+			return fmt.Errorf("QUMULO_CSI_TRACE_EXPORTER must be otlp or memory when tracing is enabled")
+		}
+	}
+	if c.GuardrailsEnabled {
+		if strings.TrimSpace(c.GuardrailProfile) == "" {
+			c.GuardrailProfile = "standard"
+		}
+		profile, ok := policy.BuiltinProfile(c.GuardrailProfile)
+		if !ok {
+			return fmt.Errorf("QUMULO_CSI_GUARDRAIL_PROFILE %q is not a built-in compliance profile", c.GuardrailProfile)
+		}
+		if (profile.RequireSignedAudit || profile.AuditFailClosed) && !c.AuditEnabled {
+			return fmt.Errorf("guardrail profile %q requires QUMULO_CSI_ENABLE_AUDIT=true", c.GuardrailProfile)
+		}
+	}
+	if c.AuditEnabled {
+		if strings.TrimSpace(c.AuditDir) == "" || strings.TrimSpace(c.AuditSigningKeyFile) == "" {
+			return fmt.Errorf("QUMULO_CSI_ENABLE_AUDIT requires QUMULO_CSI_AUDIT_DIR and QUMULO_CSI_AUDIT_SIGNING_KEY_FILE")
+		}
+		auditDir := path.Clean(strings.TrimSpace(c.AuditDir))
+		if !strings.HasPrefix(auditDir, "/") || auditDir == "/" {
+			return fmt.Errorf("QUMULO_CSI_AUDIT_DIR must be an absolute, non-root persistent path")
+		}
+		c.AuditDir = auditDir
+	}
 	return nil
 }
 
@@ -479,15 +696,21 @@ const (
 )
 
 type volumeOptions struct {
-	OriginalDirectoryID  string
-	RequestName          string
-	Parameters           map[string]string
-	Protocol             protocol
-	Endpoint             string
-	Server               string
-	RESTPort             string
-	FSPath               string
-	ResourceName         string
+	OriginalDirectoryID string
+	RequestName         string
+	Parameters          map[string]string
+	Protocol            protocol
+	Endpoint            string
+	Server              string
+	RESTPort            string
+	ArrayID             string
+	TenantID            string
+	FSPath              string
+	ResourceName        string
+	// MountPath is the single per-PVC subdirectory below ResourceName when
+	// provisioningMode=shared-subdir. Empty preserves per-volume exports.
+	MountPath            string
+	SharedResourceName   string
 	DirectoryMode        string
 	AllowedNetworks      []string
 	AllowAllHosts        bool
@@ -503,8 +726,14 @@ type volumeOptions struct {
 	SMBAccessBasedEnum   bool
 	SMBAllowAllUsers     bool
 	SMBTrustee           qumulo.Identity
-	RequestedCapacity    int64
-	CapacityLimit        int64
+	// Namespace and NamespaceUID bind an optional resolved identity to the
+	// immutable claim and signed handle. Identity is runtime-only plan data.
+	Namespace         string
+	NamespaceUID      string
+	Identity          *MountIdentityPlan
+	SMBFileMode       string
+	RequestedCapacity int64
+	CapacityLimit     int64
 	// ContentSource is the canonical snapshot identity of a restore request.
 	// It is part of the immutable specification fingerprint, so a retry with
 	// a different (or no) source conflicts before any mutation. Nil keeps the
@@ -519,7 +748,7 @@ type volumeOptions struct {
 var modePattern = regexp.MustCompile(`^0[0-7]{3}$`)
 
 var volumeParameterKeys = map[string]struct{}{
-	"protocol": {}, "endpoint": {}, "basePath": {},
+	"protocol": {}, "endpoint": {}, "basePath": {}, "provisioningMode": {},
 	"allowedNetworks": {}, "allowAllHosts": {}, "directoryMode": {},
 	"quotaEnabled": {}, "deleteData": {}, "tenantID": {},
 	"nfsVersion": {}, "nfsExportPrefix": {}, "nfsRequirePrivilegedPort": {},
@@ -552,6 +781,17 @@ func parseVolumeOptions(cfg Config, name string, params map[string]string) (volu
 	if proto != protocolNFS && proto != protocolSMB {
 		return volumeOptions{}, fmt.Errorf("parameter protocol must be nfs or smb")
 	}
+	arrayID, tenantID := "", ""
+	if cfg.MultiArrayEnabled {
+		array, tenant, err := cfg.selectTrustedArray(params)
+		if err != nil {
+			return volumeOptions{}, err
+		}
+		arrayID, tenantID = array.ArrayID, tenant
+		cfg.Endpoint = array.Endpoint
+		cfg.RESTPort = array.RESTPort
+		cfg.DataServer = array.DataServers[0]
+	}
 	if strings.TrimSpace(cfg.Endpoint) == "" {
 		return volumeOptions{}, fmt.Errorf("Qumulo endpoint is required")
 	}
@@ -570,6 +810,13 @@ func parseVolumeOptions(cfg Config, name string, params map[string]string) (volu
 	}
 
 	resourceName := volumeResourceName(name)
+	provisioningMode := strings.ToLower(strings.TrimSpace(params["provisioningMode"]))
+	if provisioningMode == "" {
+		provisioningMode = "per-volume"
+	}
+	if provisioningMode != "per-volume" && provisioningMode != "shared-subdir" {
+		return volumeOptions{}, fmt.Errorf("provisioningMode must be per-volume or shared-subdir")
+	}
 	baseInput := cfg.BasePath
 	if raw, ok := params["basePath"]; ok && raw != "" {
 		baseInput = raw
@@ -696,6 +943,12 @@ func parseVolumeOptions(cfg Config, name string, params map[string]string) (volu
 		}
 	}
 
+	mountPath, sharedResourceName := "", ""
+	if provisioningMode == "shared-subdir" {
+		mountPath = resourceName
+		sharedResourceName = "shared-" + volumeResourceName(base+"/"+string(proto))
+	}
+
 	server := strings.TrimSpace(cfg.DataServer)
 	if server == "" {
 		server = endpointHost(cfg.Endpoint)
@@ -714,14 +967,18 @@ func parseVolumeOptions(cfg Config, name string, params map[string]string) (volu
 		Endpoint:             cfg.Endpoint,
 		Server:               server,
 		RESTPort:             restPort,
+		ArrayID:              arrayID,
+		TenantID:             tenantID,
 		FSPath:               path.Join(base, string(proto), resourceName),
 		ResourceName:         resourceName,
+		MountPath:            mountPath,
+		SharedResourceName:   sharedResourceName,
 		DirectoryMode:        mode,
 		AllowedNetworks:      allowed,
 		AllowAllHosts:        allowAll,
 		QuotaEnabled:         quota,
 		DeleteData:           deleteData,
-		NFSExportPath:        path.Join(nfsPrefix, resourceName),
+		NFSExportPath:        path.Join(nfsPrefix, firstNonEmpty(sharedResourceName, resourceName)),
 		NFSRequirePrivileged: requirePrivileged,
 		NFSVersion:           nfsVersion,
 		NFSRootSquash:        rootSquash,

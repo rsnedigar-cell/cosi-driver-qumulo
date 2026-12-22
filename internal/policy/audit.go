@@ -84,6 +84,13 @@ type AuditHeadLoader interface {
 	LoadAuditHead(ctx context.Context, streamID string) (AuditStreamHead, error)
 }
 
+// AuditChainLoader is implemented by durable sinks that can return the full
+// stream for recovery verification. AuditLogger verifies every event, its
+// signature, and the complete hash chain before accepting a recovered head.
+type AuditChainLoader interface {
+	LoadAuditEvents(ctx context.Context, streamID string) ([]AuditEvent, error)
+}
+
 // AuditEventLookup is implemented by sinks that can look up a previously
 // committed event by its stable operation id (the event's EventID).
 type AuditEventLookup interface {
@@ -468,6 +475,17 @@ func WithAuditStreamID(streamID string) AuditLoggerOption {
 	}
 }
 
+// WithAuditKeyRing supplies verification keys for historical audit events.
+// It is required after signing-key rotation when the current signer alone
+// cannot verify older events. The current signer is also registered.
+func WithAuditKeyRing(ring *KeyRing) AuditLoggerOption {
+	return func(l *AuditLogger) {
+		if ring != nil {
+			l.verifiers = ring
+		}
+	}
+}
+
 // NewAuditLogger builds a signed audit logger. When the sink supports durable
 // stream heads (AuditHeadLoader), the logger recovers the committed head so a
 // restart, failover, or lost acknowledgement can never reuse a sequence or
@@ -525,6 +543,20 @@ func NewAuditLogger(signer AuditSigner, sink AuditSink, opts ...AuditLoggerOptio
 		}
 		if head.Sequence > 0 && head.Hash == "" {
 			return nil, fmt.Errorf("audit sink returned head at sequence %d without a hash", head.Sequence)
+		}
+		if history, ok := sink.(AuditChainLoader); ok {
+			events, err := history.LoadAuditEvents(context.Background(), l.streamID)
+			if err != nil {
+				return nil, fmt.Errorf("load audit history for recovery: %w", err)
+			}
+			if len(events) > 0 {
+				checkpoint := AuditCheckpoint{StreamID: l.streamID, Sequence: head.Sequence, HeadHash: head.Hash}
+				if err := NewAuditVerifierWithCheckpoint(l.verifiers, checkpoint).VerifyChain(events); err != nil {
+					return nil, fmt.Errorf("verify recovered audit chain: %w", err)
+				}
+			} else if head.Sequence != 0 || head.Hash != "" {
+				return nil, fmt.Errorf("%w: durable audit head has no corresponding history", ErrAuditVerification)
+			}
 		}
 		l.sequence = head.Sequence
 		l.prevHash = head.Hash

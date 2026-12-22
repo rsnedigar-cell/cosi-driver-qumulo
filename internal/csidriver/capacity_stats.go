@@ -179,20 +179,37 @@ func runBoundedProbe[T any](executor *ProbeExecutor, ctx context.Context, timeou
 	}
 	ch := make(chan outcome, 1)
 	go func() {
-		defer executor.release(key)
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				ch <- outcome{err: fmt.Errorf("probe panic: %v", recovered)}
-			}
+		var result outcome
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					result = outcome{err: fmt.Errorf("probe panic: %v", recovered)}
+				}
+			}()
+			result.value, result.err = fn(pctx)
 		}()
-		v, err := fn(pctx)
-		ch <- outcome{value: v, err: err}
+		// Publish the result only after releasing the per-mount key. A caller
+		// that receives a completed probe must be able to start its next probe
+		// immediately without racing this goroutine's deferred bookkeeping.
+		executor.release(key)
+		ch <- result
 	}()
 	select {
 	case res := <-ch:
 		return res.value, res.err
 	case <-pctx.Done():
-		return zero, pctx.Err()
+		// Give cooperative probes one short, bounded chance to publish their
+		// cancellation result. This closes the deadline-versus-result race
+		// without weakening the hard bound for an actually stuck NFS syscall:
+		// the key and concurrency slot remain charged until fn really returns.
+		grace := time.NewTimer(50 * time.Millisecond)
+		defer grace.Stop()
+		select {
+		case res := <-ch:
+			return res.value, res.err
+		case <-grace.C:
+			return zero, pctx.Err()
+		}
 	}
 }
 
@@ -965,9 +982,12 @@ func computeFSUsage(blocks, bfree, bavail, files, ffree, blockSize uint64) FSUsa
 
 // ClusterCapacity is the raw capacity reported by a ClusterCapacityProbe.
 type ClusterCapacity struct {
-	TotalBytes     uint64
-	FreeBytes      uint64
-	UsedBytes      uint64
+	TotalBytes uint64
+	FreeBytes  uint64
+	UsedBytes  uint64
+	// UsedBytesSet distinguishes known zero usage from an omitted value. The
+	// zero value preserves the legacy inference used by existing probes.
+	UsedBytesSet   bool
 	MaxVolumeBytes uint64
 }
 
@@ -1037,10 +1057,13 @@ func NewCapacityReporter(probe ClusterCapacityProbe) *CapacityReporter {
 }
 
 type capacitySelection struct {
-	zeroCapacity bool
-	topologyKey  string
-	selectorKey  string
-	probeKey     string
+	zeroCapacity     bool
+	topologyKey      string
+	selectorKey      string
+	probeKey         string
+	topologySegments map[string]string
+	options          volumeOptions
+	hasOptions       bool
 }
 
 func (r *CapacityReporter) config() *Config {
@@ -1109,6 +1132,7 @@ func (r *CapacityReporter) selectCapacityRequest(req *csi.GetCapacityRequest) (c
 		return selection, status.Error(codes.InvalidArgument, err.Error())
 	}
 	selection.topologyKey = topologyKey
+	selection.topologySegments = cloneStringMap(req.GetAccessibleTopology().GetSegments())
 
 	caps := req.GetVolumeCapabilities()
 	for _, capability := range caps {
@@ -1133,6 +1157,8 @@ func (r *CapacityReporter) selectCapacityRequest(req *csi.GetCapacityRequest) (c
 	if err != nil {
 		return selection, status.Error(codes.InvalidArgument, err.Error())
 	}
+	selection.options = opts
+	selection.hasOptions = true
 	if len(caps) > 0 {
 		if err := validateVolumeCapabilities(opts.Protocol, caps); err != nil {
 			return selection, status.Error(codes.InvalidArgument, err.Error())
@@ -1260,7 +1286,7 @@ func (r *CapacityReporter) GetCapacity(ctx context.Context, req *csi.GetCapacity
 	r.inflight[key] = flight
 	r.mu.Unlock()
 
-	go r.runCapacityFlight(ctx, key, selection.probeKey, flight, ttl)
+	go r.runCapacityFlight(ctx, key, selection, flight, ttl)
 	return waitCapacityFlight(ctx, flight)
 }
 
@@ -1276,7 +1302,7 @@ func waitCapacityFlight(ctx context.Context, flight *capacityFlight) (*csi.GetCa
 	}
 }
 
-func (r *CapacityReporter) runCapacityFlight(parent context.Context, key, topologyKey string, flight *capacityFlight, ttl time.Duration) {
+func (r *CapacityReporter) runCapacityFlight(parent context.Context, key string, selection capacitySelection, flight *capacityFlight, ttl time.Duration) {
 	var result capacityResult
 	var err error
 	defer func() {
@@ -1305,7 +1331,15 @@ func (r *CapacityReporter) runCapacityFlight(parent context.Context, key, topolo
 	// caller's cancellation/deadline. Waiters cancel independently.
 	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), r.probeTimeout())
 	defer cancel()
-	cap, perr := r.Probe.GetClusterCapacity(probeCtx, topologyKey)
+	var cap ClusterCapacity
+	var perr error
+	if probe, ok := r.Probe.(interface {
+		GetClusterCapacityForSelection(context.Context, capacitySelection) (ClusterCapacity, error)
+	}); ok {
+		cap, perr = probe.GetClusterCapacityForSelection(probeCtx, selection)
+	} else {
+		cap, perr = r.Probe.GetClusterCapacity(probeCtx, selection.probeKey)
+	}
 	if perr == nil {
 		result = r.compute(cap)
 	} else {
@@ -1330,7 +1364,7 @@ func (r *CapacityReporter) compute(cap ClusterCapacity) capacityResult {
 	if used > total {
 		used = total
 	}
-	if used == 0 && free < total {
+	if used == 0 && free < total && !cap.UsedBytesSet {
 		used = total - free
 	}
 	reserve := reserveBytes(total, r.ReservePercent)

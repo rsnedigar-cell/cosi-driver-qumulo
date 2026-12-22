@@ -957,19 +957,36 @@ type SpanExporter interface {
 	Shutdown(ctx context.Context) error
 }
 
-// MemorySpanExporter is a race-safe in-memory exporter for tests.
+const DefaultMemorySpanExporterCapacity = 1024
+
+// MemorySpanExporter is a race-safe, bounded in-memory exporter for tests and
+// local diagnostics. Once capacity is reached, the oldest spans are discarded
+// so enabling the memory exporter cannot grow process memory without limit.
 type MemorySpanExporter struct {
-	mu     sync.Mutex
-	spans  []SpanData
-	closed bool
+	mu       sync.Mutex
+	spans    []SpanData
+	capacity int
+	dropped  uint64
+	closed   bool
 }
 
-// NewMemorySpanExporter returns an empty memory exporter.
+// NewMemorySpanExporter returns an empty exporter bounded to
+// DefaultMemorySpanExporterCapacity spans.
 func NewMemorySpanExporter() *MemorySpanExporter {
-	return &MemorySpanExporter{}
+	return NewMemorySpanExporterWithCapacity(DefaultMemorySpanExporterCapacity)
 }
 
-// ExportSpans stores copies of spans.
+// NewMemorySpanExporterWithCapacity returns an empty exporter that retains at
+// most capacity spans. Non-positive capacities select the safe default.
+func NewMemorySpanExporterWithCapacity(capacity int) *MemorySpanExporter {
+	if capacity <= 0 {
+		capacity = DefaultMemorySpanExporterCapacity
+	}
+	return &MemorySpanExporter{capacity: capacity, spans: make([]SpanData, 0, capacity)}
+}
+
+// ExportSpans stores copies of spans, evicting the oldest spans at the hard
+// capacity. DroppedSpans reports the number evicted.
 func (m *MemorySpanExporter) ExportSpans(ctx context.Context, spans []SpanData) error {
 	if m == nil {
 		return nil
@@ -984,10 +1001,46 @@ func (m *MemorySpanExporter) ExportSpans(ctx context.Context, spans []SpanData) 
 	if m.closed {
 		return ErrExporterShutdown
 	}
+	capacity := m.capacity
+	if capacity <= 0 {
+		capacity = DefaultMemorySpanExporterCapacity
+	}
 	for _, span := range spans {
+		if len(m.spans) >= capacity {
+			drop := len(m.spans) - capacity + 1
+			for i := 0; i < drop; i++ {
+				m.spans[i] = SpanData{}
+			}
+			copy(m.spans, m.spans[drop:])
+			m.spans = m.spans[:len(m.spans)-drop]
+			m.dropped += uint64(drop)
+		}
 		m.spans = append(m.spans, span.clone())
 	}
 	return nil
+}
+
+// DroppedSpans returns the number of spans evicted at the capacity bound.
+func (m *MemorySpanExporter) DroppedSpans() uint64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dropped
+}
+
+// Capacity returns the maximum number of retained spans.
+func (m *MemorySpanExporter) Capacity() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.capacity <= 0 {
+		return DefaultMemorySpanExporterCapacity
+	}
+	return m.capacity
 }
 
 // Spans returns a defensive copy of exported spans.

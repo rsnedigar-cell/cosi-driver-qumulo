@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/journal"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
@@ -120,7 +121,7 @@ func (d *Driver) restoreIntoClaim(ctx context.Context, backend storageBackend, h
 	}
 	if err == nil {
 		var configured *qumulo.FileAttributes
-		configured, err = backend.SetDirectoryMode(ctx, attempt.Path, attempt.ID, opts.DirectoryMode)
+		configured, err = configureVolumeDirectory(ctx, backend, attempt.Path, attempt.ID, opts.DirectoryMode, opts.Identity)
 		if err == nil && (configured == nil || configured.ID != attempt.ID || configured.Mode != opts.DirectoryMode) {
 			err = errVolumeIdentityChanged
 		}
@@ -183,6 +184,81 @@ func (d *Driver) refuseIfSnapshotsExist(ctx context.Context, backend storageBack
 	}
 	if has {
 		return toGRPCError(errSnapshotsPresent)
+	}
+	return nil
+}
+
+// finishSnapshotReservation reconciles an unfinished attempt before releasing
+// its name. A timed-out create may have committed, so an error by itself never
+// proves that releasing the reservation is safe.
+func (d *Driver) finishSnapshotReservation(parent context.Context, backend storageBackend, name, dirID, suffix, owner string) {
+	if d.snapshotFences == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), journalFinalizeTimeout)
+	defer cancel()
+	reservation, found, err := d.snapshotFences.GetReservation(ctx, name)
+	if err != nil || !found || reservation.SnapshotID != "" || reservation.OwnerID != owner {
+		if err != nil {
+			d.log.Warn("could not inspect snapshot reservation during cleanup", "snapshot", name, "err", err)
+		}
+		return
+	}
+	matched, err := d.snapshotFences.findCoreSnapshotBySuffix(withSnapshotFenceBackend(ctx, backend), dirID, suffix)
+	if err != nil {
+		d.log.Warn("could not prove unfinished snapshot create is absent; retaining reservation", "snapshot", name, "err", err)
+		return
+	}
+	if matched != nil {
+		if !matched.InDelete {
+			if err := d.snapshotFences.FinalizeReservation(ctx, name, owner, matched.IDString()); err != nil {
+				d.log.Warn("could not finalize reconciled snapshot reservation", "snapshot", name, "err", err)
+			}
+		}
+		return
+	}
+	if err := d.snapshotFences.ReleaseReservation(ctx, name, owner); err != nil {
+		d.log.Warn("could not release unfinished snapshot reservation", "snapshot", name, "err", err)
+	}
+}
+
+func (d *Driver) releaseSnapshotFence(parent context.Context, dirID, owner string) {
+	if d.snapshotFences == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), journalFinalizeTimeout)
+	defer cancel()
+	if err := d.snapshotFences.ReleaseSnapshotFence(ctx, dirID, owner); err != nil {
+		d.log.Warn("could not release snapshot fence", "directory", dirID, "err", err)
+	}
+}
+
+// releaseDeletedSnapshotReservation finds the original CSI name by its exact
+// signed Core identity. DeleteSnapshot handles intentionally do not carry the
+// original name or reservation owner in plaintext.
+func (d *Driver) releaseDeletedSnapshotReservation(ctx context.Context, h snapshotHandle) error {
+	if d.snapshotFences == nil {
+		return nil
+	}
+	records, err := d.snapshotFences.store.ListPrefix(ctx, snapshotReservationKeyPrefix)
+	if err != nil {
+		return FenceErrorToGRPC(err)
+	}
+	for _, raw := range records {
+		reservation, err := decodeReservation(raw)
+		if err != nil {
+			return FenceErrorToGRPC(err)
+		}
+		if reservation.released() || reservation.SnapshotID != h.SnapshotID ||
+			reservation.SourceVolumeDirID != h.SourceDirectory || reservation.SnapshotSuffix != h.NameSuffix {
+			continue
+		}
+		if reservation.OwnerID == "" {
+			continue
+		}
+		if err := d.snapshotFences.ReleaseReservation(ctx, reservation.SnapshotName, reservation.OwnerID); err != nil {
+			return FenceErrorToGRPC(err)
+		}
 	}
 	return nil
 }
@@ -267,6 +343,12 @@ func findSnapshotByName(ctx context.Context, backend storageBackend, suffix, dir
 }
 
 func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+	return runJournaled(ctx, d, journal.OpCreateSnapshot, req.GetName(), "", req, func(ctx context.Context) (*csi.CreateSnapshotResponse, error) {
+		return d.createSnapshot(ctx, req)
+	})
+}
+
+func (d *Driver) createSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
 	}
@@ -286,6 +368,19 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if d.cfg.MultiArrayEnabled {
+		array, ok := d.cfg.trustedArrayByID(h.ArrayID)
+		if !ok || !tenantAuthorized(array, h.TenantID) {
+			return nil, status.Error(codes.FailedPrecondition, "snapshot source array or tenant is not trusted")
+		}
+		explicitTenant := false
+		for _, registered := range array.Tenants {
+			explicitTenant = explicitTenant || registered == h.TenantID
+		}
+		if !explicitTenant {
+			return nil, status.Error(codes.FailedPrecondition, "multi-array snapshots require an explicit tenant in the trusted array registry so qs3 IDs remain recoverable after restart")
+		}
+	}
 	unlock := d.lockCreateName("snapshot\x00" + req.GetName())
 	defer unlock()
 	// Serialize with DeleteVolume of the same volume in this controller.
@@ -295,6 +390,31 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
+	owner := ""
+	reservation := SnapshotReservation{}
+	reservationPending := false
+	reservationFinalized := false
+	if d.snapshotFences != nil {
+		ctx = withSnapshotFenceBackend(ctx, backend)
+		owner = "snapshot-" + newRestoreOwnerToken()
+		if err := d.snapshotFences.AcquireSnapshotFence(ctx, h.DirectoryID, owner); err != nil {
+			return nil, FenceErrorToGRPC(err)
+		}
+		defer d.releaseSnapshotFence(ctx, h.DirectoryID, owner)
+		reservation, err = d.snapshotFences.ReserveSnapshotName(ctx, req.GetName(), h.DirectoryID, owner)
+		if err != nil {
+			return nil, FenceErrorToGRPC(err)
+		}
+		reservationPending = reservation.SnapshotID == ""
+		reservationFinalized = !reservationPending
+		if reservationPending {
+			defer func() {
+				if !reservationFinalized {
+					d.finishSnapshotReservation(ctx, backend, req.GetName(), h.DirectoryID, snapshotNameSuffix(req.GetName()), owner)
+				}
+			}()
+		}
+	}
 	if err := backend.EnsureSnapshotFeature(ctx); err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -302,12 +422,22 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 		return nil, toGRPCError(err)
 	}
 	suffix := snapshotNameSuffix(req.GetName())
-	snap, err := findSnapshotByName(ctx, backend, suffix, h.DirectoryID)
-	if err != nil {
-		return nil, toGRPCError(err)
+	var snap *qumulo.Snapshot
+	if reservationFinalized {
+		// A finalized durable reservation is the idempotency authority. Never
+		// mint a second Core snapshot merely because a name lookup was retried.
+		snap, err = backend.GetSnapshot(ctx, reservation.SnapshotID)
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+	} else {
+		snap, err = findSnapshotByName(ctx, backend, suffix, h.DirectoryID)
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
 	}
 	created := false
-	if snap == nil {
+	if snap == nil && !reservationFinalized {
 		snap, err = backend.CreateSnapshot(ctx, h.DirectoryID, suffix)
 		if err != nil {
 			// Reconcile an ambiguous POST that may have committed.
@@ -354,6 +484,8 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 		SnapshotID:      snap.IDString(),
 		SourceDirectory: h.DirectoryID,
 		NameSuffix:      suffix,
+		ArrayID:         h.ArrayID,
+		TenantID:        h.TenantID,
 	}.encode(d.cfg.HandleKey)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -368,6 +500,12 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	if err := publisher.RecordSnapshotPublication(ctx, h, snap, req.GetSourceVolumeId()); err != nil {
 		return nil, toGRPCError(err)
 	}
+	if reservationPending && !reservationFinalized {
+		if err := d.snapshotFences.FinalizeReservation(ctx, req.GetName(), owner, snap.IDString()); err != nil {
+			return nil, FenceErrorToGRPC(err)
+		}
+		reservationFinalized = true
+	}
 	return &csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
 		SnapshotId:     encoded,
 		SourceVolumeId: req.GetSourceVolumeId(),
@@ -379,6 +517,12 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 // DeleteSnapshot stays available while snapshots are disabled so snapshots
 // taken earlier can still be removed safely.
 func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
+	return runJournaled(ctx, d, journal.OpDeleteSnapshot, req.GetSnapshotId(), "", req, func(ctx context.Context) (*csi.DeleteSnapshotResponse, error) {
+		return d.deleteSnapshot(ctx, req)
+	})
+}
+
+func (d *Driver) deleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
 	}
@@ -387,9 +531,15 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 	}
 	h, err := decodeSnapshotHandle(req.GetSnapshotId(), d.cfg)
 	if err != nil {
-		// Signature and format failures stay closed: a forged ID never
-		// reaches Core, even as an idempotent no-op.
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		// DeleteSnapshot is idempotent for an unknown, foreign opaque ID.
+		// Recognized qs1/qs2 handles remain fail-closed on corruption or a bad
+		// signature; silently accepting those would conceal tampering. Unknown
+		// IDs cannot name a snapshot owned by this driver and require no Core
+		// mutation.
+		if strings.HasPrefix(req.GetSnapshotId(), snapshotHandlePrefix) || strings.HasPrefix(req.GetSnapshotId(), snapshotHandleV2Prefix) || strings.HasPrefix(req.GetSnapshotId(), snapshotHandleV3Prefix) {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		return &csi.DeleteSnapshotResponse{}, nil
 	}
 	backend, err := d.connector.Connect(ctx, h.Endpoint, h.RESTPort, req.GetSecrets())
 	if err != nil {
@@ -398,11 +548,17 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 	snap, err := backend.GetSnapshot(ctx, h.SnapshotID)
 	if err != nil {
 		if isSnapshotNotFound(err) {
+			if err := d.releaseDeletedSnapshotReservation(ctx, h); err != nil {
+				return nil, err
+			}
 			return &csi.DeleteSnapshotResponse{}, nil
 		}
 		return nil, toGRPCError(err)
 	}
 	if snap == nil {
+		if err := d.releaseDeletedSnapshotReservation(ctx, h); err != nil {
+			return nil, err
+		}
 		return &csi.DeleteSnapshotResponse{}, nil
 	}
 	if snap.IDString() != h.SnapshotID || snap.SourceFileID != h.SourceDirectory || snap.NameSuffix() != h.NameSuffix {
@@ -416,7 +572,14 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 	// Core accepts deletion (202) before the snapshot disappears. Report
 	// success only once it is gone, so the VolumeSnapshotContent (and the
 	// DeleteVolume guard) outlive the in-delete snapshot.
-	return d.waitSnapshotGone(ctx, backend, h)
+	response, err := d.waitSnapshotGone(ctx, backend, h)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.releaseDeletedSnapshotReservation(ctx, h); err != nil {
+		return nil, err
+	}
+	return response, nil
 }
 
 func (d *Driver) waitSnapshotGone(ctx context.Context, backend storageBackend, h snapshotHandle) (*csi.DeleteSnapshotResponse, error) {
@@ -500,6 +663,8 @@ func sameSnapshotSource(filter, stored volumeHandle, filterRaw, storedRaw string
 		filter.SpecFingerprint == stored.SpecFingerprint &&
 		filter.NFSVersion == stored.NFSVersion &&
 		filter.SMBEncrypted == stored.SMBEncrypted &&
+		filter.Namespace == stored.Namespace &&
+		filter.NamespaceUID == stored.NamespaceUID &&
 		filter.QuotaEnabled == stored.QuotaEnabled &&
 		filter.DeleteData == stored.DeleteData
 }

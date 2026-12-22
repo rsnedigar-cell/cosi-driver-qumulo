@@ -19,6 +19,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/observability"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
@@ -38,6 +39,10 @@ func ListenAndServe(ctx context.Context, d *Driver) error {
 	if err := d.cfg.Validate(); err != nil {
 		return err
 	}
+	if err := d.InitializeEnterprise(ctx); err != nil {
+		return err
+	}
+	defer d.shutdownEnterprise()
 	network, endpoint, err := parseCSIAddress(d.cfg.Address)
 	if err != nil {
 		return err
@@ -103,6 +108,14 @@ func ListenAndServe(ctx context.Context, d *Driver) error {
 		}()
 	}
 	server := newGRPCServer(d)
+	if d.enterprise != nil && d.enterprise.journalReconciler != nil {
+		enterpriseCtx, cancelEnterprise := context.WithCancel(ctx)
+		enterpriseDone := d.startEnterprise(enterpriseCtx)
+		defer func() {
+			cancelEnterprise()
+			<-enterpriseDone
+		}()
+	}
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -262,7 +275,14 @@ func (d *Driver) readinessCheck(ctx context.Context) error {
 }
 
 func newGRPCServer(d *Driver) *grpc.Server {
-	server := grpc.NewServer(grpc.UnaryInterceptor(d.metrics.intercept))
+	serverOptions := []grpc.ServerOption{grpc.ChainUnaryInterceptor(d.metrics.intercept)}
+	if d.enterprise != nil && d.enterprise.tracer != nil {
+		serverOptions = []grpc.ServerOption{grpc.ChainUnaryInterceptor(
+			d.metrics.intercept,
+			observability.UnaryServerTracingInterceptor(d.enterprise.tracer),
+		)}
+	}
+	server := grpc.NewServer(serverOptions...)
 	csi.RegisterIdentityServer(server, d)
 	if d.controllerEnabled() {
 		csi.RegisterControllerServer(server, d)

@@ -29,6 +29,44 @@ func newQumuloConnector(cfg Config, log *slog.Logger) *qumuloConnector {
 	return &qumuloConnector{cfg: cfg, cache: qumulo.NewCache(16), log: log}
 }
 
+type trustedArrayConnector struct {
+	cfg      Config
+	resolver *MultiArrayResolver
+	metrics  *csiMetrics
+}
+
+func newTrustedArrayConnector(cfg Config, log *slog.Logger) *trustedArrayConnector {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &trustedArrayConnector{cfg: cfg, resolver: NewMultiArrayResolver(cfg)}
+}
+
+func (c *trustedArrayConnector) Connect(_ context.Context, endpoint, restPort string, secrets map[string]string) (storageBackend, error) {
+	if _, ok := c.cfg.trustedArrayByAuthority(endpoint, restPort); !ok {
+		return nil, fmt.Errorf("volume endpoint or REST port is not in the trusted array registry")
+	}
+	defaults := c.cfg
+	defaults.Endpoint = endpoint
+	defaults.RESTPort = restPort
+	target, err := ParseArrayTarget(secrets, nil, defaults)
+	if err != nil {
+		return nil, err
+	}
+	array, err := c.cfg.authorizeArrayTarget(target)
+	if err != nil || !sameEndpoint(target.Endpoint, endpoint) || target.RESTPort != restPort {
+		return nil, fmt.Errorf("request credentials are not bound to the selected trusted array")
+	}
+	target.ArrayID = array.ArrayID
+	target.DataServer = array.DataServers[0]
+	target.PolicyIfMatchVerified = c.cfg.PolicyIfMatchVerified
+	conn, err := c.resolver.ConnectionFor(target)
+	if err != nil {
+		return nil, err
+	}
+	return &qumuloBackend{conn: conn, metrics: c.metrics}, nil
+}
+
 func (c *qumuloConnector) Connect(_ context.Context, endpoint, restPort string, secrets map[string]string) (storageBackend, error) {
 	if !sameEndpoint(endpoint, c.cfg.Endpoint) {
 		return nil, fmt.Errorf("volume endpoint does not match this driver instance")
@@ -48,8 +86,9 @@ func (c *qumuloConnector) Connect(_ context.Context, endpoint, restPort string, 
 				InsecureSkipVerify: c.cfg.InsecureSkipTLSVerify,
 				CABundlePEM:        ca,
 			},
-			UserAgent: "qumulo-csi-driver/" + c.cfg.Version,
-			Logger:    c.log,
+			UserAgent:             "qumulo-csi-driver/" + c.cfg.Version,
+			Logger:                c.log,
+			PolicyIfMatchVerified: c.cfg.PolicyIfMatchVerified,
 		})
 	})
 	if err != nil {

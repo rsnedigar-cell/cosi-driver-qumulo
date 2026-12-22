@@ -1,6 +1,7 @@
 package csidriver
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -336,6 +337,24 @@ func (id DRVolumeIdentity) Encode(key []byte) (string, error) {
 	return EncodeDRVolumeIdentity(id, key)
 }
 
+// EncodeDRVolumeIdentityWithEd25519 emits a qv2 identity with an additional
+// asymmetric signature. Controllers still emit the outer HMAC; nodes without
+// shared HMAC material verify only the Ed25519 signature and outer MAC shape.
+func EncodeDRVolumeIdentityWithEd25519(id DRVolumeIdentity, key []byte) (string, error) {
+	encoded, err := EncodeDRVolumeIdentity(id, key)
+	if err != nil {
+		return "", err
+	}
+	unsigned := strings.TrimPrefix(encoded, drIdentityPrefix)
+	privateKey := deriveHandleSigningKey(key)
+	signature := ed25519.Sign(privateKey, []byte(drIdentityPrefix+unsigned))
+	encoded += "." + base64.RawURLEncoding.EncodeToString(signature)
+	if len(encoded) > maxDRIdentityBytes {
+		return "", fmt.Errorf("encoded DR identity exceeds %d bytes", maxDRIdentityBytes)
+	}
+	return encoded, nil
+}
+
 // DecodeDRVolumeIdentity verifies and decodes a qv2 identity against a
 // keyring: keys are tried in order and any match accepts, which is what
 // makes rotation work (sign with the new key, keep the old key in the
@@ -343,6 +362,17 @@ func (id DRVolumeIdentity) Encode(key []byte) (string, error) {
 // are ignored. Every failure -- format, MAC, or field validation -- is an
 // error; a tampered payload can never decode.
 func DecodeDRVolumeIdentity(raw string, keys [][]byte) (DRVolumeIdentity, error) {
+	return decodeDRVolumeIdentity(raw, keys, nil, false)
+}
+
+// DecodeDRVolumeIdentityWithKeyRing verifies qv2 using overlapping HMAC and
+// Ed25519 public keys. Any configured HMAC key makes outer-HMAC verification
+// mandatory; public-key-only operation requires the appended Ed25519 signature.
+func DecodeDRVolumeIdentityWithKeyRing(raw string, hmacKeys, publicKeys [][]byte) (DRVolumeIdentity, error) {
+	return decodeDRVolumeIdentity(raw, hmacKeys, publicKeys, true)
+}
+
+func decodeDRVolumeIdentity(raw string, keys, publicKeys [][]byte, allowPublic bool) (DRVolumeIdentity, error) {
 	if raw == "" || len(raw) > maxDRIdentityBytes {
 		return DRVolumeIdentity{}, fmt.Errorf("invalid DR volume identity")
 	}
@@ -350,7 +380,7 @@ func DecodeDRVolumeIdentity(raw string, keys [][]byte) (DRVolumeIdentity, error)
 		return DRVolumeIdentity{}, fmt.Errorf("invalid DR volume identity")
 	}
 	parts := strings.Split(strings.TrimPrefix(raw, drIdentityPrefix), ".")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	if (len(parts) != 2 && (!allowPublic || len(parts) != 3)) || parts[0] == "" || parts[1] == "" || (len(parts) == 3 && parts[2] == "") {
 		return DRVolumeIdentity{}, fmt.Errorf("invalid DR volume identity")
 	}
 	payloadPart, macPart := parts[0], parts[1]
@@ -361,21 +391,38 @@ func DecodeDRVolumeIdentity(raw string, keys [][]byte) (DRVolumeIdentity, error)
 			usable = append(usable, key)
 		}
 	}
-	if len(usable) == 0 {
+	if len(usable) == 0 && (!allowPublic || len(parts) != 3 || len(publicKeys) == 0) {
 		return DRVolumeIdentity{}, fmt.Errorf("DR identity signing key is unavailable")
 	}
 	suppliedMAC, err := base64.RawURLEncoding.DecodeString(macPart)
 	if err != nil || len(suppliedMAC) != drIdentityMACBytes {
 		return DRVolumeIdentity{}, fmt.Errorf("DR volume identity signature is invalid")
 	}
-	verified := false
+	hmacVerified := false
 	for _, key := range usable {
 		if hmac.Equal(suppliedMAC, signDRIdentity(payloadPart, key)) {
-			verified = true
+			hmacVerified = true
 		}
 	}
-	if !verified {
-		return DRVolumeIdentity{}, fmt.Errorf("DR volume identity signature is invalid")
+	if len(usable) > 0 {
+		if !hmacVerified {
+			return DRVolumeIdentity{}, fmt.Errorf("DR volume identity signature is invalid")
+		}
+	} else {
+		signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+		if err != nil || len(signature) != ed25519.SignatureSize {
+			return DRVolumeIdentity{}, fmt.Errorf("DR volume identity signature is invalid")
+		}
+		verified := false
+		for _, publicKey := range publicKeys {
+			if len(publicKey) == ed25519.PublicKeySize && ed25519.Verify(ed25519.PublicKey(publicKey), []byte(drIdentityPrefix+payloadPart+"."+macPart), signature) {
+				verified = true
+				break
+			}
+		}
+		if !verified {
+			return DRVolumeIdentity{}, fmt.Errorf("DR volume identity signature is invalid")
+		}
 	}
 
 	payload, err := base64.RawURLEncoding.DecodeString(payloadPart)
@@ -625,9 +672,26 @@ func verifyDirectoryIdentity(id DRVolumeIdentity, currentClusterID, currentFileI
 			match.FileIDVerified = true
 			return match, nil
 		}
-		// Same array, no file guard: path-bound acceptance.
+		// Same array without a file guard still requires an actual observed
+		// path. The policy-free entry point supplies no path and therefore
+		// cannot manufacture a path-bound match from a non-empty file ID.
+		if policy == nil {
+			return match, fmt.Errorf("%w: same-array path-bound identity requires an observed directory path", ErrDRIdentityMismatch)
+		}
+		root, err := normalizeDRReplicationRoot(policy.AuthorizedReplicationRoot)
+		if err != nil {
+			return match, err
+		}
+		observed, err := normalizeDRObservedPath(observedDirectoryPath)
+		if err != nil {
+			return match, err
+		}
+		if !strings.HasPrefix(observed, root+"/") || !drObservedPathMatchesIdentity(canonical, root, observed) {
+			return match, fmt.Errorf("%w: observed directory path does not match the same-array volume identity", ErrDRIdentityMismatch)
+		}
 		match.Matched = true
 		match.PathBound = true
+		match.AuthorizedReplicationRoot = root
 		return match, nil
 	}
 
@@ -739,7 +803,7 @@ func drObservedPathMatchesIdentity(id DRVolumeIdentity, root, observed string) b
 	if root != "" {
 		expected = root + "/" + relative
 	}
-	if observed == expected {
+	if id.Mode != DRModeSharedSubdir && observed == expected {
 		return true
 	}
 	if id.Mode == DRModeSharedSubdir {
