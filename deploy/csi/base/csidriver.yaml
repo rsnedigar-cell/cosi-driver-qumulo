@@ -7,6 +7,6 @@ spec:
   podInfoOnMount: false
   fsGroupPolicy: None
   requiresRepublish: false
-  storageCapacity: false
+  storageCapacity: true
   volumeLifecycleModes:
     - Persistent

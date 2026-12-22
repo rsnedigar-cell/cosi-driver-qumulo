@@ -5,17 +5,17 @@
 ### Feature availability in v1.0
 
 The shipped v1.0 binaries (`qumulo-cosi-driver`, `qumulo-csi-driver`, and
-`qumulo-doctor`) link the core COSI/CSI lifecycles described below. Wave B–F
-modules present in the source tree — intent journal/orphan reconciler,
-inventory cache/breaker/admission, shared-subdir provisioning, `qv2:` DR
-handles, multi-array credentials, zero-copy snapshots, checkpointed restore,
-snapshot fence manager, dataset binding, two-key rotation/off-filesystem grant
-store, per-namespace identity/Kerberos/AD, compliance guardrails/Object Lock
-policy engine/signed audit, floating-IP spread/mount profiles/unmount ladder,
-capacity/stats/showback metrics, OpenShift detection/SCC reconciliation, and
-OpenTelemetry tracing — are library modules not linked or enabled at runtime
-in v1.0. See `docs/status.md` and `docs/known-issues.md` for the authoritative
-active vs library-only list.
+`qumulo-doctor`) link the core COSI/CSI lifecycles described below. Enterprise
+journal/dataset, grant rotation/off-filesystem grants, guardrails/signed audit,
+REST resilience, OTLP tracing, multi-array/DR, floating-IP, and topology-aware
+capacity integrations are **opt-in preview**, default off where a switch exists,
+and not live-qualified. A Helm value does not add runtime support to an older
+image. Shared-subdirectory provisioning, zero-copy snapshots, durable per-file
+restore checkpoints, namespace identity/Kerberos/AD, mount profiles/unmount
+ladder, volume stats/showback, and OpenShift runtime/SCC reconciliation remain
+library modules only with no supported runtime surface. See `docs/status.md`
+and `docs/known-issues.md` for the authoritative matrix and the mandatory
+PVC/single-writer or remote-journal HA requirements.
 
 ### Upgrade notes (read before upgrading)
 
@@ -91,6 +91,24 @@ active vs library-only list.
   driver container). Commented-out equivalents ship in the Kustomize
   Deployment. The CSI controller reads none of these and keeps using its
   mounted Secret.
+- **Enterprise Helm preview and persistence:** expose grant rotation/file
+  grants, guardrails/audit, OTLP, REST resilience, CSI journal/dataset,
+  multi-array, floating IPs, and handle verification files through typed values.
+  COSI grant/audit state requires a single-replica PVC; local CSI state requires
+  one `Recreate` PVC-backed replica, while HA is limited to qualified remote
+  journal only. The default CSI controller now has writable bounded scratch at
+  `/var/lib/qumulo-csi`; no enterprise state is placed on `emptyDir`.
+- **CSI storage capacity:** configurable `csi.storageCapacity` aligns the
+  CSIDriver, provisioner capacity flag, and CSIStorageCapacity RBAC for a
+  topology/quota-aware driver build.
+- **OpenShift 4.22/5.0:** API-discovery-based controller ID omission works
+  without SCC reads or cluster-admin, with `openshift.force` for offline
+  renders and explicit optional node `seLinuxOptions`.
+- **Release gates:** all three source versions and `ldflags`-built `--version`
+  outputs are checked (including doctor); per-platform SPDX SBOMs are retained
+  for 90 days and attached to the release. Hygiene scanning now covers
+  generated, vendored, test, and binary-looking files with only exact legacy
+  fixture allowances.
 - **kind e2e harness** (`hack/kind-e2e.sh --cluster`, `hack/e2e/`):
   requires a qualified policy writer or an explicit exclusive writer,
   installs the COSI v0.2.2 CRDs/controller, patches endpoint/TLS from the

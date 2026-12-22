@@ -9,24 +9,18 @@ closed, stop and reconcile the underlying state first.
 ## Feature availability in v1.0
 
 v1.0 ships `/qumulo-cosi-driver`, `/qumulo-csi-driver`, and `/qumulo-doctor`.
-Several Wave B–F modules are present in the source tree as library modules only:
-they have unit tests but are **not linked into the shipped binaries and have
-no config surface**. They are the intent journal/orphan reconciler
-(`internal/journal`),
-inventory cache/circuit breaker/admission control, shared-subdir provisioning,
-`qv2:` DR handles, multi-array credentials, zero-copy snapshot volumes,
-checkpointed restore, the snapshot fence manager, dataset binding, two-key
-grant rotation and the off-filesystem grant store, per-namespace
-identity/Kerberos/AD, the compliance guardrail engine/Object Lock policy
-engine/signed audit, floating-IP spread and mount profiles including the
-escalating unmount ladder, capacity/stats/showback (`GET_CAPACITY` is not
-advertised and `qumulo_namespace_*` series are not emitted), OpenShift
-detection/SCC reconciliation and SELinux node option merging, and
-OpenTelemetry tracing. Feature documentation for those modules is retained for
-reference but does not describe active v1.0 runtime behaviour. See
-[status.md](status.md#feature-availability-in-v1.0) for the full active list.
+Core behavior, opt-in enterprise preview behavior, and library modules only are
+distinct categories. Shared-subdirectory provisioning, zero-copy snapshot
+volumes, checkpointed restore, the snapshot fence manager, per-namespace
+identity/Kerberos/AD, advanced Object Lock transition policy, mount profiles
+and the escalating unmount ladder, volume stats/showback, and OpenShift
+runtime/SCC reconciliation remain library-only: they have no supported runtime
+configuration surface. `GET_VOLUME_STATS` and `qumulo_namespace_*` series are
+not advertised/emitted. Feature documentation for those modules does not
+describe active v1.0 behavior. See
+[status.md](status.md#feature-availability-in-v1.0) for the complete matrix.
 
-Active v1.0 behaviour is the COSI bucket/grant lifecycle (with policy-write
+Active core v1.0 behavior is the COSI bucket/grant lifecycle (with policy-write
 qualification, create receipts, and encrypted grant replay records stored on
 the Qumulo filesystem), the CSI NFS/SMB volume lifecycle with signed `qv1`
 handles (controller signing key; node verification public key only), CSI
@@ -36,19 +30,66 @@ COSI/CSI controller and CSI node (`QUMULO_CSI_METRICS_ADDRESS`), and the
 doctor CLI. v1.0 packages via Helm/Kustomize plus the manual OpenShift node
 SCC and hostPath policy; there is no OLM operator or `QumuloDriver` CRD.
 
+COSI grant rotation/off-filesystem grants, guardrails/signed audit, REST
+cache/breaker/admission, OTLP tracing, and enterprise-wired CSI journal,
+dataset, multi-array/DR, floating-IP and topology-capacity integrations are
+**opt-in preview**, default off, and not live-qualified. A chart value is not a
+claim that an older image consumes it or that a failover/durability design is
+production ready. The persistence and HA restrictions below are mandatory.
+
+## Enterprise preview persistence and HA
+
+- **Every enterprise integration is opt-in.** Default values do not enable
+  journal, dataset, grant rotation, off-filesystem grants, guardrails, audit,
+  tracing, multi-array, or floating-IP behavior. Enabling a value is not a live
+  support statement; qualify the exact image, Core build, Kubernetes version,
+  failure recovery, and tenant/mount policy first.
+- **COSI local state is durable and single-writer.** The COSI Deployment always
+  uses one `Recreate` replica. `cosi.grantRotation.enabled`,
+  `cosi.grantSecretStore.enabled`, and `cosi.audit.enabled` each require
+  `cosi.persistence.enabled=true`; the chart fails rendering rather than
+  putting state on `emptyDir`. Use a writable `ReadWriteOnce`,
+  `ReadWriteOncePod`, or intentionally shared `ReadWriteMany` claim (never
+  `ReadOnlyMany`), back it up, and select a StorageClass with the required
+  data-at-rest protection. The audit signing Secret is separate and must be
+  backed up with the audit log. Helm does not create or back up either.
+- **CSI local state uses one writer.** Local journal or dataset operation
+  requires `csi.controller.persistence.enabled=true` and
+  `csi.controller.replicaCount=1`; the Deployment uses `Recreate` and mounts
+  the claim at `/var/lib/qumulo-csi`. The chart rejects a multi-replica PVC or
+  dataset writer. Do not place two active local writers on a shared RWX claim.
+- **CSI HA requires remote journal only.** With more than one controller
+  replica, disable the dataset/local writers, set
+  `csi.enterprise.journal.remoteDir` on the array, and set
+  `qumulo.policyIfMatchVerified=true` only after qualifying stale `If-Match`
+  rejection on that exact Core build. The chart rejects unverified conditional
+  remote writes. Back up the array-side journal and test recovery; remote
+  conditional writes do not prove complete RPC journaling or failover safety.
+- **The default CSI state volume is scratch.** Without enterprise local state,
+  `/var/lib/qumulo-csi` is a bounded writable `emptyDir` so the read-only root
+  filesystem remains functional. It is not durable journal, dataset, grant,
+  audit, or disaster-recovery state. Moving from scratch to a PVC is an
+  intentional migration, not an automatic state transfer.
+- **Capacity publication is conditional on runtime support.**
+  `csi.storageCapacity=true` aligns `CSIDriver.spec.storageCapacity`,
+  external-provisioner `--enable-capacity=true`, and `csistoragecapacities`
+  RBAC. Use it only with topology/quota-aware `GET_CAPACITY` wiring; whole-
+  cluster free space without topology/quota handling is not sufficient.
+
 ## Shipped tenancy and secret posture
 
 - `CSIDriver.spec.fsGroupPolicy` is `None`; the bundled StorageClasses default
   `directoryMode` to `"0777"` so arbitrary pod UIDs can write the new root.
 - NFS mounts always use `sec=sys` (no Kerberos/AD per-namespace identity is
   active in the shipped binary).
-- COSI issues one S3 access key per account without automatic rotation. A
-  retried Grant replays the saved encrypted record and returns the same
-  credential pair; it does not rotate keys.
-- Grant replay records live **on the Qumulo filesystem** under
+- COSI issues one S3 access key per account without automatic rotation by default.
+  A retried Grant replays the saved encrypted record and returns the same
+  credential pair; it does not rotate keys. Two-key rotation is a separate
+  opt-in preview, not a default readiness claim.
+- Default grant replay records live **on the Qumulo filesystem** under
   `$QUMULO_BASE_PATH/.qumulo-cosi-grants/`, wrapped with `grant.key`
-  (required in v1.0). The off-filesystem grant store and two-key rotation are
-  library-only.
+  (required in v1.0). The off-filesystem grant store is opt-in preview and uses
+  the mandatory COSI PVC described above, not `emptyDir`.
 - The CSI handle signing key (`qumulo-csi-handle-key`) is mounted only on the
   CSI controller. CSI nodes receive only the derived Ed25519 public key in
   `qumulo-csi-handle-verify-pubkey` (key `pubkey`, mode `0440`, non-optional);
@@ -171,9 +212,13 @@ addresses by default (`--redact-ips`); review a bundle before sharing it.
 v1.0 installs on OpenShift with the Helm chart or Kustomize overlays plus the
 node SCC and hostPath admission policy in `deploy/openshift/`. There is no OLM operator,
 no ClusterServiceVersion bundle, and no `QumuloDriver` CRD; no code
-reads a `spec.selinuxContext` field. OpenShift detection and SELinux node
-merge exist only as library code (`internal/csidriver/openshift.go`) and are
-not linked into the shipped binaries.
+reads a `spec.selinuxContext` field. OpenShift runtime detection and SELinux
+node merge exist only as library code (`internal/csidriver/openshift.go`) and
+are not linked into the shipped binaries. Helm independently uses ordinary API
+discovery for `security.openshift.io/v1` to omit fixed controller IDs; offline
+renders can use `--api-versions security.openshift.io/v1` or
+`--set openshift.force=true`. Neither path reads SCC objects or requires
+cluster-admin, and neither activates the library-only runtime reconciler.
 
 - **Controllers must run under `restricted-v2` with namespace-assigned IDs.**
   The stock portable manifests pin `runAsUser: 65532`, `runAsGroup: 65532`,
@@ -182,10 +227,14 @@ not linked into the shipped binaries.
   `openshift.io/sa.scc.supplemental-groups`, and `restricted-v2` then rejects
   the pods. Remove the fixed IDs while keeping `runAsNonRoot: true`, dropped
   capabilities, no privilege escalation, read-only root filesystems, and
-  seccomp `RuntimeDefault`: set Helm `podSecurity.omitFixedIDs=true` (or
-  `csi.openshift.omitFixedIDs=true`), or apply the documented Kustomize
-  overlays in `deploy/openshift/kustomize/{csi,csi-snapshots,cosi}`. Do not
-  grant controllers `privileged` or `anyuid`.
+  seccomp `RuntimeDefault`: Helm auto-detects the OpenShift API by default
+  (`openshift.autoDetect=true`); alternatively set
+  `podSecurity.omitFixedIDs=true` (or `csi.openshift.omitFixedIDs=true`), use
+  `openshift.force=true` for an offline render, or apply the documented
+  Kustomize overlays in `deploy/openshift/kustomize/{csi,csi-snapshots,cosi}`.
+  Do not grant controllers `privileged` or `anyuid`. Set
+  `csi.node.seLinuxOptions` only to a context accepted by the dedicated node
+  SCC; leaving it empty lets SCC admission supply the context.
 - **The CSI node DaemonSet uses the dedicated `qumulo-csi-node` SCC.** It
   intentionally runs privileged with host networking, mounts the kubelet root
   with bidirectional mount propagation, uses seccomp `RuntimeDefault` (the SCC
@@ -212,9 +261,9 @@ not linked into the shipped binaries.
   request options, and container-runtime SELinux labeling of host-mounted
   kubelet paths plus the node SCC is the supported path. Keep SELinux
   enforcing; do not disable it cluster-wide to make a mount work. If a site
-  policy requires an explicit `seLinuxOptions` context on a pod, apply it
-  through OpenShift policy and verify NFS/SMB access and mount propagation
-  rather than overriding mount labels.
+  policy requires an explicit `seLinuxOptions` context on the node container,
+  set `csi.node.seLinuxOptions` consistently with that policy and verify NFS/SMB
+  access and mount propagation rather than overriding mount labels.
 - **SCC and SELinux failures are fail-closed.** A node pod denied by SCC
   admission, or a mount denied because a requested option is outside the
   allowlist, must be corrected in the manifest/SCC binding rather than by
@@ -301,9 +350,10 @@ GitHub `release` environment, and the release tests (`go vet`, `go test -race`,
 csi-sanity harness/workflow tests, and the deploy-topology gate) must pass for
 the tag commit before promotion. COSI, CSI, and doctor images are built once
 into an OCI layout, each `linux/amd64` and `linux/arm64` manifest digest is
-scanned with Trivy and exported as an SPDX SBOM before promotion, and the
-exact scanned index digest is signed before its immutable release tag is
-created. The CSI runtime image is published in the same repository as the
+scanned with Trivy and exported as an SPDX SBOM before promotion. All six
+per-platform SBOMs are retained for 90 days and attached to the GitHub
+release. The exact scanned index digest is signed before its immutable
+release tag is created. The CSI runtime image is published in the same repository as the
 COSI image under the `-csi` tag suffix (`<IMAGE>:<version>-csi`), matching
 Helm, Kustomize, and Makefile contracts; doctor remains in
 `<IMAGE>-doctor`. The packaged Helm chart is produced only after image

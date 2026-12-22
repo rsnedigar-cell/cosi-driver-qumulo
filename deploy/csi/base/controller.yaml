@@ -53,6 +53,7 @@ spec:
             - --leader-election-namespace=$(POD_NAMESPACE)
             - --extra-create-metadata=true
             - --feature-gates=VolumeAttributesClass=false
+            - --enable-capacity=true
             # Provisioner RPC timeout. Snapshot restore copies run as a
             # detached background job bounded by QUMULO_CSI_RESTORE_TIMEOUT
             # (default 2h; snapshots/controller-patch.yaml, Helm
@@ -172,6 +173,10 @@ spec:
             # so kubelet's httpGet /readyz readinessProbe can reach it.
             - name: QUMULO_CSI_METRICS_ADDRESS
               value: ":9091"
+            # Scratch-only default. Enterprise journal/dataset state requires a
+            # single-replica Recreate PVC overlay (or remote-journal-only HA).
+            - name: QUMULO_CSI_STATE_DIR
+              value: /var/lib/qumulo-csi
           ports:
             - name: metrics
               containerPort: 9091
@@ -220,9 +225,16 @@ spec:
             - name: handle-key
               mountPath: /etc/qumulo/handle-key
               readOnly: true
+            - name: state
+              mountPath: /var/lib/qumulo-csi
       volumes:
         - name: socket
           emptyDir: {}
+        - name: state
+          # Scratch only; do not enable local journal/dataset state with this
+          # two-replica base. Use a durable single-writer overlay instead.
+          emptyDir:
+            sizeLimit: 64Mi
         - name: credentials
           secret:
             # Dedicated CSI Secret (not the COSI one); see docs/csi.md.

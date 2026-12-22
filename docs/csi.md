@@ -120,10 +120,13 @@ staging rollout before allowing mixed versions.
 
 Back up the signing Secret with persistent storage metadata. Controllers
 can verify previous full keys via
-`QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES`; never mount those signing keys
-on nodes. Retain every needed verification key and defer signing-key changes
-until all 0.2.0 consumers are gone. Losing a required key prevents use of its
-IDs.
+`QUMULO_CSI_HANDLE_VERIFICATION_KEY_FILES`; Helm exposes this as the ordered
+`csi.handleVerificationKeySecrets` list (each existing Secret contains `key`),
+with read-only mounts only on the controller. Never mount those signing keys
+on nodes. `csi.nextHandleKeySecret` can preload a controller next key, but node
+public-key overlap and any signing switch remain a separate migration step.
+Retain every needed verification key and defer signing-key changes until all
+0.2.0 consumers are gone. Losing a required key prevents use of its IDs.
 
 Create the controller and SMB Secrets separately:
 
@@ -274,6 +277,57 @@ exactly one authentication method. Existing releases that pointed CSI at
 until the dedicated Secret is created. See the chart
 [`values.yaml`](../deploy/helm/cosi-driver-qumulo/values.yaml) and
 [`README.md`](../deploy/helm/cosi-driver-qumulo/README.md).
+
+## Opt-in enterprise preview, state, and capacity
+
+Journal/dataset state, multi-array/DR identity handling, floating-IP selection,
+OTLP tracing, and topology-aware capacity are **preview** capabilities in an
+enterprise-wired image. They are disabled by default where a switch exists and
+are not live-qualified for failover, disaster recovery, or production mounting.
+Do not infer support from a Helm value alone: an older image that does not
+consume the variable is unsupported. Zero-copy snapshot volumes, durable
+per-file restore checkpoints, shared-subdirectory provisioning, namespace
+identity, mount profiles, and the escalating unmount ladder remain
+library-only; this section does not enable them.
+
+The chart enforces these persistence rules:
+
+- Local journal or dataset operation requires a writable PVC through
+  `csi.controller.persistence.enabled=true` and exactly one controller replica.
+  The Deployment uses `Recreate` and mounts the claim at
+  `/var/lib/qumulo-csi`; rendering fails for `emptyDir` local state or a
+  multi-replica dataset/PVC writer.
+- Multiple controller replicas require remote-journal-only operation:
+  `csi.enterprise.journal.remoteDir` must name the array-side directory,
+  dataset/local persistence must be disabled, and
+  `qumulo.policyIfMatchVerified=true` is allowed only after stale `If-Match`
+  rejection is qualified on the exact Core build. Test backup and recovery of
+  the array-side journal; this configuration is not itself a failover proof.
+- Without enterprise local state, `/var/lib/qumulo-csi` is a bounded writable
+  `emptyDir` required by the read-only root filesystem. It is scratch, not
+  durable enterprise state. The chart does not migrate it to a PVC or back up
+  either location.
+- `csi.floatingIPs` renders `QUMULO_CSI_FLOATING_IPS` on nodes. Keep it empty
+  for static endpoint/data-server mounts. Multi-array cannot be combined with
+  `csi.allowUnverifiedNodeHandles=true`; verified handles and trusted
+  array/tenant policy are mandatory.
+
+`csi.storageCapacity=true` aligns `CSIDriver.spec.storageCapacity`, the
+external-provisioner `--enable-capacity=true` argument, and
+`csistoragecapacities` RBAC. Enable it only with topology/quota-aware
+`GET_CAPACITY` runtime wiring; whole-cluster free space without topology/quota
+handling is not sufficient, and the chart cannot advertise the RPC by itself.
+Set it to `false` for an older/custom driver build. Volume stats and the
+showback collector remain library-only, and `metrics.showback.enabled` defaults
+to `false`.
+
+On OpenShift 4.22/5.0, Helm `openshift.autoDetect=true` omits fixed controller
+IDs based only on API discovery; offline renders need
+`--api-versions security.openshift.io/v1` or `openshift.force=true`. Install
+and bind `deploy/openshift/scc-csi-node.yaml` manually. The node container's
+`csi.node.seLinuxOptions` is empty by default so SCC admission supplies its
+context; set it only to a context accepted by site policy. See
+[deploy/openshift/README.md](../deploy/openshift/README.md).
 
 ## StorageClass parameters
 
@@ -677,9 +731,10 @@ kubectl apply -f deploy/csi/example-pvcs.yaml
 kubectl get pvc,pv
 ```
 
-The repository contains an opt-in live Qumulo CSI control-plane integration
-test, but it is not run by the default unit suite. In this release's
-development environment, unit/API-client tests passed; the CSI live test and
-Linux NFS/SMB mount path were not live-verified. Validate both protocols with
-representative pods and your actual identity, network, and failover design
-before production rollout.
+The repository contains opt-in live Qumulo CSI control-plane integration
+tests that are not run by the default unit suite. The core NFS 4.1, NFS 3, and
+encrypted SMB mount paths were live-proven on Core 7.9.2.2 as recorded in
+[status.md](status.md#csi-implementation-and-validation); snapshots remain
+fake-server/unit-tested only, and the enterprise preview integrations above
+are not live-qualified. Validate representative pods and your actual identity,
+network, persistence, and failover design before production rollout.

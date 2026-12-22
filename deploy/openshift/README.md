@@ -7,10 +7,16 @@ no ClusterServiceVersion bundle, and no `QumuloDriver` CRD in the v1.0 release.
 Nothing reads a `QumuloDriver` resource or a
 `spec.selinuxContext` field; do not install an operator bundle for v1.0.
 
-The published support matrix is OpenShift 4.22.x and 5.0.x. OpenShift
-detection and version classification exist only as library code
-(`internal/csidriver/openshift.go`) and are not linked into the shipped
-binaries; installation is explicit and manual.
+The published support matrix is OpenShift 4.22.x and 5.0.x. OpenShift runtime
+detection/version classification and SCC reconciliation exist only as library
+code (`internal/csidriver/openshift.go`) and are not linked into the shipped
+binaries; SCC installation and binding remain explicit and manual. Helm has a
+separate deployment-only detection path: `openshift.autoDetect=true` checks
+Helm's discovered APIs for `security.openshift.io/v1` and omits fixed controller
+IDs. It performs no SCC `get`, impersonation, or cluster-admin operation.
+Offline/template pipelines must supply `--api-versions security.openshift.io/v1`
+or `--set openshift.force=true`, because `helm template` without those inputs
+has no live cluster discovery.
 
 ## SCC posture
 
@@ -68,11 +74,17 @@ Remove the fixed IDs while keeping `runAsNonRoot: true`,
 `allowPrivilegeEscalation: false`, dropped capabilities, read-only root
 filesystems, and seccomp `RuntimeDefault`:
 
-- **Helm:** set `--set podSecurity.omitFixedIDs=true` (or the CSI-scoped alias
-  `--set csi.openshift.omitFixedIDs=true`). This omits the pinned
-  `runAsUser`/`runAsGroup` and `fsGroup`/`fsGroupChangePolicy` fields from the
-  COSI Deployment and CSI controller Deployment while leaving the privileged
-  CSI node DaemonSet intact. Default is `false`.
+- **Helm:** live installs auto-detect the OpenShift API by default
+  (`openshift.autoDetect=true`). For an offline template, add
+  `--api-versions security.openshift.io/v1` or
+  `--set openshift.force=true`. The explicit switches
+  `--set podSecurity.omitFixedIDs=true` and CSI-scoped alias
+  `--set csi.openshift.omitFixedIDs=true` are still supported. All of these
+  omit the pinned `runAsUser`/`runAsGroup` and
+  `fsGroup`/`fsGroupChangePolicy` fields from the COSI Deployment and CSI
+  controller Deployment while leaving the privileged CSI node DaemonSet
+  intact. Set `openshift.autoDetect=false` only when rendering for vanilla
+  Kubernetes against a cluster that also exposes OpenShift APIs.
 - **Kustomize:** use the documented OpenShift overlays in this directory:
   - `deploy/openshift/kustomize/csi` patches `deploy/csi` (CSI controller);
   - `deploy/openshift/kustomize/csi-snapshots` patches `deploy/csi/snapshots`;
@@ -120,9 +132,11 @@ The SELinux option parser and node policy merge helpers in
 `internal/csidriver/openshift.go` are library code, not linked into the
 shipped binary; do not rely on them as an active feature. Keep SELinux
 enforcing; do not disable it cluster-wide to make a mount work. If a site
-policy requires an explicit `seLinuxOptions` context on a pod, apply it
-through OpenShift policy and verify NFS/SMB access and mount propagation
-rather than overriding mount labels.
+policy requires an explicit `seLinuxOptions` context on the node container,
+set Helm `csi.node.seLinuxOptions` to the exact context accepted by that policy
+and verify NFS/SMB access and mount propagation rather than overriding mount
+labels. The default empty mapping lets SCC admission supply the context; do not
+copy labels from an unrelated namespace or workload.
 
 ## Fail-closed behavior
 

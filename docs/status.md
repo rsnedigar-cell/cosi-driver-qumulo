@@ -7,10 +7,14 @@ driver. It is not a Qumulo product and is not a fork of `csi-driver-qumulo`.
 ## Feature availability in v1.0
 
 v1.0 ships three binaries built from `cmd/`: `/qumulo-cosi-driver`,
-`/qumulo-csi-driver`, and `/qumulo-doctor`. Several Wave B–F modules exist in
-the repository as libraries with unit tests but are **not linked into those
-binaries and have no flag, env var, StorageClass parameter, or CRD surface**
-that enables them at runtime. Do not rely on them in a v1.0 deployment.
+`/qumulo-csi-driver`, and `/qumulo-doctor`. Core behavior, opt-in enterprise
+preview behavior, and library-only modules are separate categories below.
+Enterprise values are disabled by default. A Helm value or a unit-tested library
+is **not** a production-readiness or live-qualification claim; verify that the
+selected binary consumes the corresponding environment variable and qualify the
+exact Core/Kubernetes deployment before enabling it. Modules listed as library
+only have no supported flag, env var, StorageClass parameter, or CRD surface and
+must not be relied on at runtime.
 
 **Active in the shipped binaries**
 
@@ -49,41 +53,64 @@ that enables them at runtime. Do not rely on them in a v1.0 deployment.
   node SCC/hostPath policy in `deploy/openshift`. There is no OLM operator
   and no `QumuloDriver` CRD in v1.0.
 
+**Opt-in enterprise preview — off by default; not live-qualified**
+
+These integrations have unit/fake-server coverage and deployment wiring, but
+are not represented as generally available or live-proven. Leave them disabled
+unless the selected release binary documents and consumes the named setting.
+In particular, installing a newer chart does not add enterprise runtime support
+to an older image.
+
+- **COSI grant and policy integrations:** two-key grant rotation, the
+  file-backed off-filesystem grant store, guardrails, signed audit, and
+  OpenTelemetry tracing. The default remains the on-Qumulo encrypted grant
+  replay path with one S3 access key per account and no automatic rotation.
+  Grant-rotation state, file-backed grants, and audit require a persistent
+  single-writer COSI volume and a separately protected audit signing Secret.
+- **REST resilience and telemetry:** the opt-in read cache, circuit breaker,
+  admission control, and OTLP exporter. Strict-consistency policy/ETag,
+  session, version, and raw-file reads are not cacheable. The in-memory trace
+  exporter is for local debugging only, not an unbounded production buffer.
+- **CSI enterprise integrations:** journal/dataset state, multi-array and DR
+  identity handling, floating-IP selection, topology-aware capacity, and
+  OpenTelemetry tracing are preview surfaces in an enterprise-wired image.
+  They have no live failover, disaster-recovery, mount, or capacity
+  qualification claim here. Local journal/dataset state requires one
+  `Recreate` controller with a PVC. Multiple controller replicas are permitted
+  only for remote-journal-only operation with the dataset writer disabled and
+  qualified conditional writes (`QUMULO_POLICY_IF_MATCH_VERIFIED=true`). The
+  default two-replica `/var/lib/qumulo-csi` `emptyDir` is writable scratch only,
+  never durable enterprise state. See [known-issues.md](known-issues.md#enterprise-preview-persistence-and-ha).
+- **Helm storage capacity:** `csi.storageCapacity=true` configures the
+  `CSIDriver`, external-provisioner `--enable-capacity`, and
+  `csistoragecapacities` RBAC as one unit. It is supported only with the
+  topology-aware `GET_CAPACITY` runtime wiring; it does not advertise capacity
+  by itself and must be disabled for an older/custom image without that RPC.
+
 **Present as library modules only — not linked or enabled in v1.0**
 
-- Intent journal and orphan reconciler (`internal/journal`).
-- Inventory cache, circuit breaker, and admission control
-  (`internal/qumulo/cache.go`, `breaker.go`, `admission.go`).
 - Shared-subdirectory provisioning (`internal/csidriver/shared_export.go`).
-- `qv2:` DR identity handles and multi-array credentials
-  (`dr_identity.go`, `multiarray.go`).
 - Zero-copy snapshot volumes, checkpointed restore, and snapshot fence
   manager (`zerocopy_snapshot.go`, `restore_checkpoint.go`,
-  `snapshot_fence.go`).
-- Dataset binding (`internal/dataset/binding.go`).
-- Two-key grant rotation and off-filesystem grant store
-  (`internal/driver/grant_rotation.go`); the shipped path uses the
-  filesystem grant record and single-key replay described above.
+  `snapshot_fence.go`). The shipped snapshot path remains copy/restore, not
+  zero-copy or durable per-file checkpoint resume.
 - Per-namespace identity, Kerberos/AD, and `VOLUME_MOUNT_GROUP`
   (`namespace_identity.go`).
-- Compliance guardrail engine, Object Lock retention/legal-hold transition
-  policy, and signed audit logger (`internal/policy/guardrails.go`,
-  `audit.go`). The base `objectLockEnabled` bucket-create parameter remains
-  active in the COSI driver; the guardrail/audit engine is not wired.
-- Floating-IP spread, mount profiles (`nconnect` profiles etc.), and the
-  escalating unmount ladder (`datapath.go`); the shipped node unpublish path
-  uses a single `umount` after validation.
-- Capacity/stats RPC advertisement and the showback collector
-  (`capacity_stats.go`); `GET_CAPACITY`/`GET_VOLUME_STATS` are not
-  advertised and `qumulo_namespace_*` series are not emitted. Helm gates the
-  quota alerts and namespace-quota panel behind `metrics.showback.enabled`
+- Object Lock retention/legal-hold transition policy beyond the base
+  `objectLockEnabled` bucket-create parameter.
+- Mount profiles (`nconnect` profiles etc.) and the escalating unmount ladder
+  (`datapath.go`); the shipped node unpublish path uses a single `umount`
+  after validation. Floating-IP selection without the mount-profile/unmount
+  modules is the separate preview surface described above.
+- Volume stats and the showback collector (`GET_VOLUME_STATS` and
+  `qumulo_namespace_*` series are not advertised/emitted). Helm gates quota
+  alerts and the namespace-quota panel behind `metrics.showback.enabled`
   (default `false`).
-- OpenShift detection/namespace-range reconciliation and the SELinux node
-  option merge (`internal/csidriver/openshift.go`). OpenShift installs are
-  manual Helm/Kustomize plus the node SCC; `spec.selinuxContext` does not
-  exist in v1.0.
-- OpenTelemetry tracing (`internal/observability`); no exporter or tracing
-  config is wired into either driver.
+- OpenShift runtime detection/namespace-range reconciliation and the SELinux
+  node option merge (`internal/csidriver/openshift.go`). Helm's API-discovery
+  based fixed-ID omission is deployment logic, not activation of those Go
+  libraries. OpenShift still requires the manual node SCC/hostPath policy;
+  `spec.selinuxContext` does not exist in v1.0.
 
 ## COSI validation
 
