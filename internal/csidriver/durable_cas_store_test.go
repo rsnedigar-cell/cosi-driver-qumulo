@@ -37,7 +37,7 @@ func TestFileFenceStoreSharedCASAndPersistence(t *testing.T) {
 	if err != nil || !ok || gotB.SnapshotID != "123" {
 		t.Fatalf("replica B reservation = %+v ok=%v err=%v", gotB, ok, err)
 	}
-	snaps, err := storeB.ListVolumeSnapshots(ctx, "dir-1")
+	snaps, err := storeB.ListVolumeSnapshots(ctx, "", "dir-1")
 	if err != nil || len(snaps) != 1 || snaps[0].ID != 123 {
 		t.Fatalf("ListVolumeSnapshots = %+v err=%v", snaps, err)
 	}
@@ -53,7 +53,7 @@ func TestFileFenceStoreSharedCASAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFileFenceStore C: %v", err)
 	}
-	raw, found, err := storeC.Read(ctx, snapshotReservationKey("snap-a"))
+	raw, found, err := storeC.Read(ctx, snapshotReservationKey("", "snap-a"))
 	if err != nil || !found {
 		t.Fatalf("Read persisted reservation found=%v err=%v", found, err)
 	}

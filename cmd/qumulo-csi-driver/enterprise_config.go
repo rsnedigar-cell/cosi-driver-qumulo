@@ -231,6 +231,9 @@ func (c *csiEnterpriseConfig) applyTo(cfg *csidriver.Config) {
 		cfg.TraceExporter = c.traceExporter
 	}
 	cfg.ShowbackEnabled = c.enableShowback
+	// The flag defaults to the environment value, so this only changes the
+	// list if --floating-ips was given. An empty flag turns the pool off.
+	cfg.FloatingIPs = splitList(c.floatingIPsFlag)
 	cfg.MultiArrayEnabled = c.enableMultiArray
 	cfg.PolicyIfMatchVerified = c.policyIfMatchVerified
 }

@@ -34,18 +34,20 @@ type Driver struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedNodeServer
 
-	cfg            Config
-	connector      backendConnector
-	mounter        mounter
-	log            *slog.Logger
-	createMu       sync.Mutex
-	creates        map[string]*createNameLock
-	pending        map[string]string
-	targetMu       sync.Mutex
-	targets        map[string]*nodeTargetLock
-	metrics        *csiMetrics
-	enterprise     *enterpriseRuntime
-	floatingIPs    *FloatingIPSelector
+	cfg         Config
+	connector   backendConnector
+	mounter     mounter
+	log         *slog.Logger
+	createMu    sync.Mutex
+	creates     map[string]*createNameLock
+	pending     map[string]string
+	targetMu    sync.Mutex
+	targets     map[string]*nodeTargetLock
+	metrics     *csiMetrics
+	enterprise  *enterpriseRuntime
+	floatingIPs *FloatingIPSelector
+	// snapshotFences is unscoped; operations use the ForArray view of the array
+	// named by the signed handle.
 	snapshotFences *SnapshotFenceManager
 
 	showbackMu      sync.Mutex
@@ -240,8 +242,7 @@ func (d *Driver) resolveCreateVolumeIdentity(ctx context.Context, req *csi.Creat
 				if err := validateNamespaceName(namespace); err != nil {
 					return status.Error(codes.InvalidArgument, "showback namespace metadata is invalid: "+err.Error())
 				}
-				opts.Namespace = namespace
-				opts.NamespaceUID = legacyNamespaceUID(namespace)
+				opts.ShowbackNamespace = namespace
 			}
 		}
 		return nil
@@ -519,6 +520,7 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	namespace, namespaceUID := opts.handleNamespace()
 	handle := volumeHandle{
 		Protocol:        opts.Protocol,
 		Endpoint:        opts.Endpoint,
@@ -535,8 +537,8 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		SMBEncrypted:    opts.SMBRequireEncryption,
 		ArrayID:         opts.ArrayID,
 		TenantID:        opts.TenantID,
-		Namespace:       opts.Namespace,
-		NamespaceUID:    opts.NamespaceUID,
+		Namespace:       namespace,
+		NamespaceUID:    namespaceUID,
 		BoundDirectory:  true,
 	}
 	if sourceSnap != nil {
@@ -553,7 +555,9 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	}
 	volumeID := ""
 	if existingVolume {
-		volumeID = d.recordedVolumeHandleID(handle)
+		if id, issued := d.recordedVolumeHandleID(handle); id != "" {
+			volumeID, handle = id, issued
+		}
 	}
 	if volumeID == "" {
 		volumeID, err = handle.encode(d.cfg.HandleKey)
@@ -573,7 +577,7 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		}}
 	}
 	usedBytes := d.showbackVolumeUsage(ctx, backend, attrs.ID)
-	d.recordShowbackVolume(volumeID, opts.Namespace, capacity, usedBytes)
+	d.recordShowbackVolume(volumeID, namespace, capacity, usedBytes)
 	return &csi.CreateVolumeResponse{Volume: vol}, nil
 }
 
@@ -617,7 +621,7 @@ func (d *Driver) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	treeDeleteStarted := false
 	treeDeleteTerminal := false
 	if h.DeleteData {
-		ctx, deletionFence, err = d.beginVolumeDeletion(ctx, backend, h.DirectoryID, req.GetVolumeId())
+		ctx, deletionFence, err = d.beginVolumeDeletion(ctx, backend, h, req.GetVolumeId())
 		if err != nil {
 			return nil, err
 		}
@@ -970,7 +974,17 @@ func (d *Driver) lockCreateName(name string) func() {
 	}
 }
 
+// withoutNamespace drops the namespace fields. What is left still identifies
+// the volume: a namespace that is part of its identity is also covered by
+// SpecFingerprint, and one that only attributes showback metrics must not turn
+// a retry into a different volume.
+func (h volumeHandle) withoutNamespace() volumeHandle {
+	h.Namespace, h.NamespaceUID = "", ""
+	return h
+}
+
 func volumeHandleRecordKey(h volumeHandle) string {
+	h = h.withoutNamespace()
 	raw, err := json.Marshal(struct {
 		volumeHandle
 		BoundDirectory bool `json:"boundDirectory"`
@@ -999,7 +1013,10 @@ func (d *Driver) handleRecordDir() string {
 // the same volume ID even without a configured state directory.
 var processHandleRecords sync.Map
 
-func (d *Driver) recordedVolumeHandleID(h volumeHandle) string {
+// recordedVolumeHandleID returns the volume ID already issued for the volume
+// that h describes, with the handle it encodes, or "" if there is none. The
+// handles can differ in their showback attribution.
+func (d *Driver) recordedVolumeHandleID(h volumeHandle) (string, volumeHandle) {
 	key := volumeHandleRecordKey(h)
 	var candidates []recordedVolumeHandle
 	d.handleMu.Lock()
@@ -1025,7 +1042,7 @@ func (d *Driver) recordedVolumeHandleID(h volumeHandle) string {
 			continue
 		}
 		decoded, err := decodeVolumeHandle(record.VolumeID, d.cfg)
-		if err != nil || decoded != h {
+		if err != nil || decoded.withoutNamespace() != h.withoutNamespace() {
 			continue
 		}
 		d.handleMu.Lock()
@@ -1034,9 +1051,9 @@ func (d *Driver) recordedVolumeHandleID(h volumeHandle) string {
 		}
 		d.handleRecords[key] = record
 		d.handleMu.Unlock()
-		return record.VolumeID
+		return record.VolumeID, decoded
 	}
-	return ""
+	return "", volumeHandle{}
 }
 
 func (d *Driver) rememberVolumeHandleID(h volumeHandle, volumeID string) {

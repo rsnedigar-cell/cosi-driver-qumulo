@@ -120,7 +120,7 @@ data:
           "title": "RPC Error Rate",
           "type": "timeseries"
         },
-        {{- if .Values.metrics.showback.enabled }}
+        {{- if and .Values.csi.enabled .Values.metrics.showback.enabled }}
         {
           "datasource": {
             "type": "prometheus",

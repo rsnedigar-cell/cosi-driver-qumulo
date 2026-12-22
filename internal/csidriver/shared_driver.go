@@ -133,6 +133,7 @@ func (d *Driver) createSharedVolume(ctx context.Context, backend storageBackend,
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	namespace, namespaceUID := opts.handleNamespace()
 	h := volumeHandle{
 		Protocol: opts.Protocol, Endpoint: opts.Endpoint, RESTPort: opts.RESTPort, Server: opts.Server,
 		FSPath: vol.FullPath, DirectoryID: vol.DirectoryID, ResourceID: vol.SharedExportID,
@@ -140,13 +141,15 @@ func (d *Driver) createSharedVolume(ctx context.Context, backend storageBackend,
 		SpecFingerprint: fingerprint, QuotaEnabled: opts.QuotaEnabled, DeleteData: opts.DeleteData,
 		NFSVersion: opts.NFSVersion, SMBEncrypted: opts.SMBRequireEncryption,
 		ArrayID: opts.ArrayID, TenantID: opts.TenantID,
-		Namespace: opts.Namespace, NamespaceUID: opts.NamespaceUID, BoundDirectory: true,
+		Namespace: namespace, NamespaceUID: namespaceUID, BoundDirectory: true,
 	}
 	if err := backend.ValidateVolume(ctx, h); err != nil {
 		return nil, toGRPCError(err)
 	}
-	volumeID := d.recordedVolumeHandleID(h)
-	if volumeID == "" {
+	volumeID, issued := d.recordedVolumeHandleID(h)
+	if volumeID != "" {
+		h = issued
+	} else {
 		volumeID, err = h.encode(d.cfg.HandleKey)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
@@ -154,7 +157,7 @@ func (d *Driver) createSharedVolume(ctx context.Context, backend storageBackend,
 		d.rememberVolumeHandleID(h, volumeID)
 	}
 	usedBytes := d.showbackVolumeUsage(ctx, backend, vol.DirectoryID)
-	d.recordShowbackVolume(volumeID, opts.Namespace, vol.QuotaBytes, usedBytes)
+	d.recordShowbackVolume(volumeID, namespace, vol.QuotaBytes, usedBytes)
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
 		VolumeId: volumeID, CapacityBytes: vol.QuotaBytes, VolumeContext: volumeContextForHandle(h),
 	}}, nil

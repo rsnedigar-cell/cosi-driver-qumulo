@@ -190,73 +190,63 @@ func (d *Driver) refuseIfSnapshotsExist(ctx context.Context, backend storageBack
 
 // finishSnapshotReservation reconciles an unfinished attempt before releasing
 // its name. A timed-out create may have committed, so an error by itself never
-// proves that releasing the reservation is safe.
-func (d *Driver) finishSnapshotReservation(parent context.Context, backend storageBackend, name, dirID, suffix, owner string) {
-	if d.snapshotFences == nil {
-		return
-	}
+// proves that releasing the reservation is safe. fences is the view of the
+// array that backend talks to.
+func (d *Driver) finishSnapshotReservation(parent context.Context, fences *SnapshotFenceManager, backend storageBackend, name, dirID, suffix, owner string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), journalFinalizeTimeout)
 	defer cancel()
-	reservation, found, err := d.snapshotFences.GetReservation(ctx, name)
+	reservation, found, err := fences.GetReservation(ctx, name)
 	if err != nil || !found || reservation.SnapshotID != "" || reservation.OwnerID != owner {
 		if err != nil {
 			d.log.Warn("could not inspect snapshot reservation during cleanup", "snapshot", name, "err", err)
 		}
 		return
 	}
-	matched, err := d.snapshotFences.findCoreSnapshotBySuffix(withSnapshotFenceBackend(ctx, backend), dirID, suffix)
+	matched, err := fences.findCoreSnapshotBySuffix(withSnapshotFenceBackend(ctx, backend), dirID, suffix)
 	if err != nil {
 		d.log.Warn("could not prove unfinished snapshot create is absent; retaining reservation", "snapshot", name, "err", err)
 		return
 	}
 	if matched != nil {
 		if !matched.InDelete {
-			if err := d.snapshotFences.FinalizeReservation(ctx, name, owner, matched.IDString()); err != nil {
+			if err := fences.FinalizeReservation(ctx, name, owner, matched.IDString()); err != nil {
 				d.log.Warn("could not finalize reconciled snapshot reservation", "snapshot", name, "err", err)
 			}
 		}
 		return
 	}
-	if err := d.snapshotFences.ReleaseReservation(ctx, name, owner); err != nil {
+	if err := fences.ReleaseReservation(ctx, name, owner); err != nil {
 		d.log.Warn("could not release unfinished snapshot reservation", "snapshot", name, "err", err)
 	}
 }
 
-func (d *Driver) releaseSnapshotFence(parent context.Context, dirID, owner string) {
-	if d.snapshotFences == nil {
-		return
-	}
+func (d *Driver) releaseSnapshotFence(parent context.Context, fences *SnapshotFenceManager, dirID, owner string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), journalFinalizeTimeout)
 	defer cancel()
-	if err := d.snapshotFences.ReleaseSnapshotFence(ctx, dirID, owner); err != nil {
+	if err := fences.ReleaseSnapshotFence(ctx, dirID, owner); err != nil {
 		d.log.Warn("could not release snapshot fence", "directory", dirID, "err", err)
 	}
 }
 
 // releaseDeletedSnapshotReservation finds the original CSI name by its exact
-// signed Core identity. DeleteSnapshot handles intentionally do not carry the
-// original name or reservation owner in plaintext.
+// signed Core identity on the array the handle names. DeleteSnapshot handles
+// intentionally do not carry the original name or reservation owner in
+// plaintext.
 func (d *Driver) releaseDeletedSnapshotReservation(ctx context.Context, h snapshotHandle) error {
-	if d.snapshotFences == nil {
+	fences := d.snapshotFences.ForArray(h.ArrayID)
+	if fences == nil {
 		return nil
 	}
-	records, err := d.snapshotFences.store.ListPrefix(ctx, snapshotReservationKeyPrefix)
+	reservations, err := fences.reservations(ctx)
 	if err != nil {
 		return FenceErrorToGRPC(err)
 	}
-	for _, raw := range records {
-		reservation, err := decodeReservation(raw)
-		if err != nil {
-			return FenceErrorToGRPC(err)
-		}
-		if reservation.released() || reservation.SnapshotID != h.SnapshotID ||
-			reservation.SourceVolumeDirID != h.SourceDirectory || reservation.SnapshotSuffix != h.NameSuffix {
+	for _, reservation := range reservations {
+		if reservation.SnapshotID != h.SnapshotID || reservation.SourceVolumeDirID != h.SourceDirectory ||
+			reservation.SnapshotSuffix != h.NameSuffix || reservation.OwnerID == "" {
 			continue
 		}
-		if reservation.OwnerID == "" {
-			continue
-		}
-		if err := d.snapshotFences.ReleaseReservation(ctx, reservation.SnapshotName, reservation.OwnerID); err != nil {
+		if err := fences.ReleaseReservation(ctx, reservation.SnapshotName, reservation.OwnerID); err != nil {
 			return FenceErrorToGRPC(err)
 		}
 	}
@@ -394,14 +384,15 @@ func (d *Driver) createSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	reservation := SnapshotReservation{}
 	reservationPending := false
 	reservationFinalized := false
-	if d.snapshotFences != nil {
+	fences := d.snapshotFences.ForArray(h.ArrayID)
+	if fences != nil {
 		ctx = withSnapshotFenceBackend(ctx, backend)
 		owner = "snapshot-" + newRestoreOwnerToken()
-		if err := d.snapshotFences.AcquireSnapshotFence(ctx, h.DirectoryID, owner); err != nil {
+		if err := fences.AcquireSnapshotFence(ctx, h.DirectoryID, owner); err != nil {
 			return nil, FenceErrorToGRPC(err)
 		}
-		defer d.releaseSnapshotFence(ctx, h.DirectoryID, owner)
-		reservation, err = d.snapshotFences.ReserveSnapshotName(ctx, req.GetName(), h.DirectoryID, owner)
+		defer d.releaseSnapshotFence(ctx, fences, h.DirectoryID, owner)
+		reservation, err = fences.ReserveSnapshotName(ctx, req.GetName(), h.DirectoryID, owner)
 		if err != nil {
 			return nil, FenceErrorToGRPC(err)
 		}
@@ -410,7 +401,7 @@ func (d *Driver) createSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 		if reservationPending {
 			defer func() {
 				if !reservationFinalized {
-					d.finishSnapshotReservation(ctx, backend, req.GetName(), h.DirectoryID, snapshotNameSuffix(req.GetName()), owner)
+					d.finishSnapshotReservation(ctx, fences, backend, req.GetName(), h.DirectoryID, snapshotNameSuffix(req.GetName()), owner)
 				}
 			}()
 		}
@@ -501,7 +492,7 @@ func (d *Driver) createSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 		return nil, toGRPCError(err)
 	}
 	if reservationPending && !reservationFinalized {
-		if err := d.snapshotFences.FinalizeReservation(ctx, req.GetName(), owner, snap.IDString()); err != nil {
+		if err := fences.FinalizeReservation(ctx, req.GetName(), owner, snap.IDString()); err != nil {
 			return nil, FenceErrorToGRPC(err)
 		}
 		reservationFinalized = true
@@ -623,7 +614,9 @@ type snapshotPublicationStore interface {
 	RecordSnapshotPublication(context.Context, volumeHandle, *qumulo.Snapshot, string) error
 }
 
-func (d *Driver) validatedSnapshotSource(snap *qumulo.Snapshot, pub snapshotPublication, present bool) (*volumeHandle, error) {
+// validatedSnapshotSource returns the source volume named by the publication
+// record of snap, which was read from array.
+func (d *Driver) validatedSnapshotSource(array snapshotListArray, snap *qumulo.Snapshot, pub snapshotPublication, present bool) (*volumeHandle, error) {
 	if snap == nil || !present {
 		return nil, fmt.Errorf("%w: snapshot %s has no durable publication proof", errSnapshotIdentity, snapIDForError(snap))
 	}
@@ -637,6 +630,9 @@ func (d *Driver) validatedSnapshotSource(snap *qumulo.Snapshot, pub snapshotPubl
 	}
 	if h.DirectoryID != snap.SourceFileID {
 		return nil, fmt.Errorf("%w: snapshot %s source volume ID names another directory", errSnapshotIdentity, snap.IDString())
+	}
+	if d.cfg.MultiArrayEnabled && h.ArrayID != array.ArrayID {
+		return nil, fmt.Errorf("%w: snapshot %s source volume ID names another array", errSnapshotIdentity, snap.IDString())
 	}
 	return &h, nil
 }
@@ -665,13 +661,82 @@ func sameSnapshotSource(filter, stored volumeHandle, filterRaw, storedRaw string
 		filter.SMBEncrypted == stored.SMBEncrypted &&
 		filter.Namespace == stored.Namespace &&
 		filter.NamespaceUID == stored.NamespaceUID &&
+		filter.ArrayID == stored.ArrayID &&
+		filter.TenantID == stored.TenantID &&
 		filter.QuotaEnabled == stored.QuotaEnabled &&
 		filter.DeleteData == stored.DeleteData
 }
 
+// snapshotListArray is one array a listing reads. ArrayID is empty in
+// single-array mode.
+type snapshotListArray struct {
+	ArrayID  string
+	Endpoint string
+	RESTPort string
+}
+
+// snapshotListToken identifies the last snapshot of a page.
+type snapshotListToken struct {
+	arrayID    string
+	snapshotID uint64
+}
+
+// String is the Qumulo snapshot ID, preceded by the array ID and a dot in
+// multi-array mode, where snapshot IDs are unique only within one array.
+func (t snapshotListToken) String() string {
+	id := strconv.FormatUint(t.snapshotID, 10)
+	if t.arrayID == "" {
+		return id
+	}
+	return t.arrayID + "." + id
+}
+
+func parseSnapshotListToken(raw string, multiArray bool) (snapshotListToken, bool) {
+	token, number := snapshotListToken{}, raw
+	if multiArray {
+		var found bool
+		if token.arrayID, number, found = strings.Cut(raw, "."); !found || !trustedArrayIDPattern.MatchString(token.arrayID) {
+			return snapshotListToken{}, false
+		}
+	}
+	if !validSnapshotNumber(number) {
+		return snapshotListToken{}, false
+	}
+	token.snapshotID, _ = strconv.ParseUint(number, 10, 64)
+	return token, true
+}
+
+// snapshotListArrays returns the arrays a listing has to read, in the order of
+// their IDs: the array named by an authenticated filter, or else all of them.
+func (d *Driver) snapshotListArrays(source *volumeHandle, wanted *snapshotHandle) ([]snapshotListArray, error) {
+	if !d.cfg.MultiArrayEnabled {
+		restPort, err := configuredRESTPort(d.cfg.Endpoint, d.cfg.RESTPort)
+		if err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		return []snapshotListArray{{Endpoint: d.cfg.Endpoint, RESTPort: restPort}}, nil
+	}
+	arrays := make([]snapshotListArray, 0, len(d.cfg.TrustedArrays))
+	for _, array := range d.cfg.TrustedArrays {
+		if source != nil && source.ArrayID != array.ArrayID || wanted != nil && wanted.ArrayID != array.ArrayID {
+			continue
+		}
+		arrays = append(arrays, snapshotListArray{ArrayID: array.ArrayID, Endpoint: array.Endpoint, RESTPort: array.RESTPort})
+	}
+	sort.Slice(arrays, func(i, j int) bool { return arrays[i].ArrayID < arrays[j].ArrayID })
+	return arrays, nil
+}
+
 // ListSnapshots lists published, driver-owned, non-deleting snapshots in
-// ascending Qumulo snapshot ID order. starting_token is the Qumulo snapshot
-// ID of the last snapshot returned by the previous page.
+// ascending Qumulo snapshot ID order. starting_token names the last snapshot
+// returned by the previous page; see snapshotListToken.
+//
+// In multi-array mode a snapshot_id or source_volume_id filter reads only the
+// array it was signed for. Without a filter the listing covers every trusted
+// array, one after the other in array ID order, and fails if one of them
+// cannot be read: a silently shortened listing would look like deleted
+// snapshots. Returned IDs carry the array and tenant, exactly as
+// CreateSnapshot issued them.
 //
 // Publication is proven by the committed decision file (not the snapshot name
 // prefix alone) and its durable record supplies the exact signed
@@ -691,12 +756,13 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 	if req.GetMaxEntries() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "max_entries must not be negative")
 	}
-	var after uint64
-	if token := req.GetStartingToken(); token != "" {
-		if !validSnapshotNumber(token) {
+	var after *snapshotListToken
+	if raw := req.GetStartingToken(); raw != "" {
+		token, ok := parseSnapshotListToken(raw, d.cfg.MultiArrayEnabled)
+		if !ok {
 			return nil, status.Error(codes.Aborted, "starting_token is invalid")
 		}
-		after, _ = strconv.ParseUint(token, 10, 64)
+		after = &token
 	}
 	empty := &csi.ListSnapshotsResponse{}
 	var source *volumeHandle
@@ -718,11 +784,63 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 	if source != nil && wanted != nil && source.DirectoryID != wanted.SourceDirectory {
 		return empty, nil
 	}
-	restPort, err := configuredRESTPort(d.cfg.Endpoint, d.cfg.RESTPort)
+	arrays, err := d.snapshotListArrays(source, wanted)
 	if err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
+		return nil, err
 	}
-	backend, err := d.connector.Connect(ctx, d.cfg.Endpoint, restPort, req.GetSecrets())
+	if len(arrays) == 0 {
+		return empty, nil // the filters name different arrays
+	}
+	if len(arrays) > 1 && secretHasOwnCredentials(req.GetSecrets()) {
+		// Each connection sends these credentials to its array, and they
+		// belong to only one of them.
+		return nil, status.Error(codes.InvalidArgument, "a listing across several trusted arrays cannot use credentials from a request Secret; filter by snapshot_id or source_volume_id")
+	}
+	if after != nil {
+		// Arrays before the one in the token were listed on earlier pages.
+		first := sort.Search(len(arrays), func(i int) bool { return arrays[i].ArrayID >= after.arrayID })
+		if first == len(arrays) || arrays[first].ArrayID != after.arrayID {
+			return nil, status.Error(codes.Aborted, "starting_token does not belong to this listing")
+		}
+		arrays = arrays[first:]
+	}
+	resp := &csi.ListSnapshotsResponse{}
+	limit := int(req.GetMaxEntries())
+	var last snapshotListToken
+	for _, array := range arrays {
+		var afterID uint64
+		if after != nil && after.arrayID == array.ArrayID {
+			afterID = after.snapshotID
+		}
+		listed, err := d.listArraySnapshots(ctx, array, afterID, source, wanted, req)
+		if err != nil {
+			if array.ArrayID != "" {
+				d.log.Warn("snapshot listing failed on a trusted array", "array", array.ArrayID, "err", err)
+			}
+			return nil, err
+		}
+		for _, entry := range listed {
+			if limit > 0 && len(resp.Entries) == limit {
+				resp.NextToken = last.String()
+				return resp, nil
+			}
+			resp.Entries = append(resp.Entries, &csi.ListSnapshotsResponse_Entry{Snapshot: entry.snapshot})
+			last = snapshotListToken{arrayID: array.ArrayID, snapshotID: entry.id}
+		}
+	}
+	return resp, nil
+}
+
+// listedSnapshot is a listing entry with the Qumulo snapshot ID it sorts by.
+type listedSnapshot struct {
+	snapshot *csi.Snapshot
+	id       uint64
+}
+
+// listArraySnapshots returns the published snapshots of one array that match
+// the filters and have a Qumulo snapshot ID greater than after.
+func (d *Driver) listArraySnapshots(ctx context.Context, array snapshotListArray, after uint64, source *volumeHandle, wanted *snapshotHandle, req *csi.ListSnapshotsRequest) ([]listedSnapshot, error) {
+	backend, err := d.connector.Connect(ctx, array.Endpoint, array.RESTPort, req.GetSecrets())
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -734,36 +852,39 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 		snap, err := backend.GetSnapshot(ctx, wanted.SnapshotID)
 		if err != nil {
 			if isSnapshotNotFound(err) {
-				return empty, nil
+				return nil, nil
 			}
 			return nil, toGRPCError(err)
 		}
 		if checkSnapshotIdentity(snap, wanted.SnapshotID, wanted.SourceDirectory, wanted.NameSuffix) != nil || uint64(snap.ID) <= after {
-			return empty, nil
+			return nil, nil
 		}
 		records, err := publications.SnapshotPublications(ctx, []qumulo.Snapshot{*snap})
 		if err != nil {
 			return nil, toGRPCError(err)
 		}
 		pub, published := records[snap.IDString()]
-		pubHandle, err := d.validatedSnapshotSource(snap, pub, published)
+		pubHandle, err := d.validatedSnapshotSource(array, snap, pub, published)
 		if err != nil {
 			d.log.Warn("omitting snapshot without durable publication proof from ListSnapshots", "snapshot", snap.IDString(), "err", err)
-			return empty, nil
+			return nil, nil
+		}
+		if d.cfg.MultiArrayEnabled && pubHandle.TenantID != wanted.TenantID {
+			return nil, nil
 		}
 		if source != nil && !sameSnapshotSource(*source, *pubHandle, req.GetSourceVolumeId(), pub.SourceVolumeID) {
-			return empty, nil
+			return nil, nil
 		}
 		creationTime, err := snapshotCreationTime(snap)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-		return &csi.ListSnapshotsResponse{Entries: []*csi.ListSnapshotsResponse_Entry{{Snapshot: &csi.Snapshot{
+		return []listedSnapshot{{id: uint64(snap.ID), snapshot: &csi.Snapshot{
 			SnapshotId:     req.GetSnapshotId(),
 			SourceVolumeId: pub.SourceVolumeID,
 			CreationTime:   creationTime,
 			ReadyToUse:     true,
-		}}}}, nil
+		}}}, nil
 	}
 	directoryID := ""
 	if source != nil {
@@ -789,15 +910,11 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	type listedEntry struct {
-		snapshot *csi.Snapshot
-		id       uint64
-	}
-	valid := make([]listedEntry, 0, len(candidates))
+	valid := make([]listedSnapshot, 0, len(candidates))
 	for i := range candidates {
 		snap := &candidates[i]
 		pub, published := records[snap.IDString()]
-		pubHandle, err := d.validatedSnapshotSource(snap, pub, published)
+		pubHandle, err := d.validatedSnapshotSource(array, snap, pub, published)
 		if err != nil {
 			d.log.Warn("omitting snapshot without durable publication proof from ListSnapshots", "snapshot", snap.IDString(), "err", err)
 			continue
@@ -810,32 +927,27 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 			d.log.Warn("omitting snapshot with an invalid timestamp from ListSnapshots", "snapshot", snap.IDString(), "err", err)
 			continue
 		}
-		id, err := snapshotHandle{
-			Endpoint:        d.cfg.Endpoint,
-			RESTPort:        restPort,
+		handle := snapshotHandle{
+			Endpoint:        array.Endpoint,
+			RESTPort:        array.RESTPort,
 			SnapshotID:      snap.IDString(),
 			SourceDirectory: snap.SourceFileID,
 			NameSuffix:      snap.NameSuffix(),
-		}.encode(d.cfg.HandleKey)
+		}
+		if d.cfg.MultiArrayEnabled {
+			handle.ArrayID, handle.TenantID = array.ArrayID, pubHandle.TenantID
+		}
+		id, err := handle.encode(d.cfg.HandleKey)
 		if err != nil {
 			d.log.Warn("omitting snapshot that cannot be encoded from ListSnapshots", "snapshot", snap.IDString(), "err", err)
 			continue
 		}
-		valid = append(valid, listedEntry{snapshot: &csi.Snapshot{
+		valid = append(valid, listedSnapshot{id: uint64(snap.ID), snapshot: &csi.Snapshot{
 			SnapshotId:     id,
 			SourceVolumeId: pub.SourceVolumeID,
 			CreationTime:   creationTime,
 			ReadyToUse:     true,
-		}, id: uint64(snap.ID)})
+		}})
 	}
-	resp := &csi.ListSnapshotsResponse{}
-	limit := int(req.GetMaxEntries())
-	if limit > 0 && len(valid) > limit {
-		resp.NextToken = strconv.FormatUint(valid[limit-1].id, 10)
-		valid = valid[:limit]
-	}
-	for _, entry := range valid {
-		resp.Entries = append(resp.Entries, &csi.ListSnapshotsResponse_Entry{Snapshot: entry.snapshot})
-	}
-	return resp, nil
+	return valid, nil
 }

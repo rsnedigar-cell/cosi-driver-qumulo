@@ -54,6 +54,11 @@ func validateTrustedArrays(arrays []TrustedArray) error {
 		if err != nil {
 			return fmt.Errorf("trusted array %q endpoint: %w", array.ArrayID, err)
 		}
+		// "08000" and "8000" are one port, and connections use the short form.
+		port, err = normalizeArrayPort(port)
+		if err != nil {
+			return fmt.Errorf("trusted array %q endpoint: %w", array.ArrayID, err)
+		}
 		array.RESTPort = port
 		host, err := canonicalArrayHost(endpointHost(array.Endpoint))
 		if err != nil {

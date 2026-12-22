@@ -19,6 +19,7 @@
 {{- fail "array-backed remote journal conditional writes require qumulo.policyIfMatchVerified=true after qualifying stale If-Match rejection on the target Core build" }}
 {{- end }}
 {{- include "cosi-driver-qumulo.validateMultiArray" . }}
+{{- include "cosi-driver-qumulo.validateFloatingIPs" . }}
 {{- if and .Values.csi.tracing.enabled (eq .Values.csi.tracing.exporter "otlp") (not (or .Values.telemetry.otlpEndpoint .Values.telemetry.otlpTracesEndpoint)) }}
 {{- fail "csi.tracing.exporter=otlp requires telemetry.otlpEndpoint or telemetry.otlpTracesEndpoint" }}
 {{- end }}
@@ -270,7 +271,8 @@ spec:
             {{- end }}
             {{- with .Values.csi.floatingIPs }}
             # The controller signs one of these addresses into each new volume
-            # handle; nodes get the same list and refuse any other address.
+            # handle. Nodes get the same list and refuse any other address except
+            # the static data server, which volumes older than the pool use.
             - name: QUMULO_CSI_FLOATING_IPS
               value: {{ join "," . | quote }}
             {{- end }}

@@ -69,6 +69,12 @@ import (
 //   - DeleteSnapshot: once Core deletion is confirmed gone,
 //     ReleaseReservation frees the name for reuse.
 //
+// Qumulo assigns directory and snapshot IDs per cluster, so in multi-array
+// mode the same IDs name different objects on different arrays. Every record
+// and key therefore belongs to one array: callers use the view returned by
+// ForArray with the array ID from the signed handle. Single-array mode has no
+// array ID and keeps the original keys and record encoding.
+//
 // OwnerID tokens must be unique per snapshot-creation attempt (for
 // example a fresh random token per RPC). Re-reserving with the same
 // OwnerID returns the caller's own in-flight reservation.
@@ -131,6 +137,9 @@ var (
 // reservation with a SnapshotID is finalized and that ID is the one and
 // only Core snapshot for the name.
 type SnapshotReservation struct {
+	// ArrayID is the trusted array that SourceVolumeDirID and SnapshotID belong
+	// to. It is empty in single-array mode.
+	ArrayID           string    `json:"array_id,omitempty"`
 	SnapshotName      string    `json:"snapshot_name"`
 	SourceVolumeDirID string    `json:"source_volume_dir_id"`
 	SnapshotSuffix    string    `json:"snapshot_suffix"`
@@ -150,6 +159,12 @@ func (r SnapshotReservation) released() bool {
 	return r.OwnerID == "" && r.SnapshotID == ""
 }
 
+// finalizedFor reports a reservation that records an existing snapshot of
+// directory dirID on array arrayID.
+func (r SnapshotReservation) finalizedFor(arrayID, dirID string) bool {
+	return r.SnapshotID != "" && r.ArrayID == arrayID && r.SourceVolumeDirID == dirID
+}
+
 func (r SnapshotReservation) leaseExpired(now time.Time) bool {
 	return !r.LeaseUntil.After(now)
 }
@@ -161,7 +176,9 @@ func (r SnapshotReservation) leaseExpired(now time.Time) bool {
 //
 // ListVolumeSnapshots returns the driver-managed snapshots that exist
 // on a source directory (for example by listing Core snapshots and
-// filtering to the driver prefix). An error never means "no snapshots":
+// filtering to the driver prefix). Directory IDs are unique only within
+// one array, so implementations must confine the answer to arrayID, which
+// is empty in single-array mode. An error never means "no snapshots":
 // callers fail closed.
 type SnapshotFenceStore interface {
 	// CreateExclusive stores value only if key does not exist, failing
@@ -176,8 +193,9 @@ type SnapshotFenceStore interface {
 	Delete(ctx context.Context, key string) error
 	// ListPrefix returns a snapshot copy of every key with prefix.
 	ListPrefix(ctx context.Context, prefix string) (map[string][]byte, error)
-	// ListVolumeSnapshots returns driver-managed snapshots on dirID.
-	ListVolumeSnapshots(ctx context.Context, dirID string) ([]qumulo.Snapshot, error)
+	// ListVolumeSnapshots returns driver-managed snapshots of directory
+	// dirID on array arrayID.
+	ListVolumeSnapshots(ctx context.Context, arrayID, dirID string) ([]qumulo.Snapshot, error)
 }
 
 // MemoryFenceStore is a thread-safe in-memory SnapshotFenceStore for
@@ -298,9 +316,10 @@ func (s *MemoryFenceStore) ListPrefix(ctx context.Context, prefix string) (map[s
 }
 
 // ListVolumeSnapshots returns the driver-managed snapshots known for
-// dirID: seeded snapshots whose driver suffix matches, plus finalized
-// reservations, deduplicated by snapshot ID and sorted by ID.
-func (s *MemoryFenceStore) ListVolumeSnapshots(ctx context.Context, dirID string) ([]qumulo.Snapshot, error) {
+// dirID on arrayID: seeded snapshots whose driver suffix matches, plus
+// finalized reservations, deduplicated by snapshot ID and sorted by ID.
+// Seeded snapshots name no array and belong to single-array mode.
+func (s *MemoryFenceStore) ListVolumeSnapshots(ctx context.Context, arrayID, dirID string) ([]qumulo.Snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -308,7 +327,7 @@ func (s *MemoryFenceStore) ListVolumeSnapshots(ctx context.Context, dirID string
 	defer s.mu.RUnlock()
 	byID := map[string]qumulo.Snapshot{}
 	for _, snap := range s.snapshots {
-		if snap.SourceFileID != dirID {
+		if arrayID != "" || snap.SourceFileID != dirID {
 			continue
 		}
 		if !strings.HasPrefix(snap.NameSuffix(), qumuloSnapshotPrefix) {
@@ -317,14 +336,14 @@ func (s *MemoryFenceStore) ListVolumeSnapshots(ctx context.Context, dirID string
 		byID[snap.IDString()] = snap
 	}
 	for key, raw := range s.kv {
-		if !strings.HasPrefix(key, snapshotReservationKeyPrefix) {
+		if !strings.HasPrefix(key, snapshotReservationPrefix(arrayID)) {
 			continue
 		}
 		var res SnapshotReservation
 		if err := json.Unmarshal(raw, &res); err != nil {
 			continue
 		}
-		if res.SnapshotID == "" || res.SourceVolumeDirID != dirID {
+		if !res.finalizedFor(arrayID, dirID) {
 			continue
 		}
 		if _, dup := byID[res.SnapshotID]; dup {
@@ -385,6 +404,7 @@ type volumeFenceHolder struct {
 // volume directory. State is derived from the deleting lease and the
 // holders on every read, so an expired lease never fences forever.
 type volumeFenceRecord struct {
+	ArrayID            string                       `json:"array_id,omitempty"`
 	DirID              string                       `json:"dir_id"`
 	State              SnapshotFenceState           `json:"state"`
 	Holders            map[string]volumeFenceHolder `json:"holders,omitempty"`
@@ -468,7 +488,8 @@ type SnapshotFenceManagerOptions struct {
 // concurrent use.
 type SnapshotFenceManager struct {
 	store    SnapshotFenceStore
-	mu       sync.Mutex // serializes in-process fence updates; the store CAS arbitrates across replicas
+	arrayID  string      // confines this view to one array; empty in single-array mode
+	mu       *sync.Mutex // serializes in-process fence updates; the store CAS arbitrates across replicas
 	leaseTTL time.Duration
 	now      func() time.Time
 }
@@ -485,7 +506,7 @@ func NewSnapshotFenceManagerWithOptions(store SnapshotFenceStore, opts SnapshotF
 		// replicas or restarts. Refuse it unless explicitly test-marked.
 		store = nil
 	}
-	m := &SnapshotFenceManager{store: store, leaseTTL: opts.LeaseTTL, now: opts.Now}
+	m := &SnapshotFenceManager{store: store, mu: &sync.Mutex{}, leaseTTL: opts.LeaseTTL, now: opts.Now}
 	if m.leaseTTL <= 0 {
 		m.leaseTTL = defaultSnapshotFenceLeaseTTL
 	}
@@ -493,6 +514,28 @@ func NewSnapshotFenceManagerWithOptions(store SnapshotFenceStore, opts SnapshotF
 		m.now = time.Now
 	}
 	return m
+}
+
+// ForArray returns a view of m whose reservations and fences belong to the
+// trusted array arrayID, as signed into the volume or snapshot handle. A view
+// neither sees nor changes another array's records, so identical directory or
+// snapshot IDs on two arrays cannot block or release each other. The array ID
+// is the identity because, unlike the endpoint spelling, it never changes; the
+// trusted array registry maps it to exactly one REST authority.
+//
+// An empty arrayID is single-array mode. Records written there name no array.
+// Multi-array mode refuses the handles they were written for, so no view
+// guesses an owner for them. The volume checks against the array's own snapshot
+// list do not depend on these records.
+//
+// ForArray on a nil manager returns nil: fencing is not configured.
+func (m *SnapshotFenceManager) ForArray(arrayID string) *SnapshotFenceManager {
+	if m == nil {
+		return nil
+	}
+	view := *m
+	view.arrayID = arrayID
+	return &view
 }
 
 func (m *SnapshotFenceManager) ttl() time.Duration {
@@ -513,15 +556,33 @@ func (m *SnapshotFenceManager) checkStore() error {
 	if m.store == nil {
 		return fmt.Errorf("%w: snapshot fence store is nil", ErrFenceInvalidArgument)
 	}
+	if m.arrayID != "" && !trustedArrayIDPattern.MatchString(m.arrayID) {
+		return fmt.Errorf("%w: snapshot fence array ID is invalid", ErrFenceInvalidArgument)
+	}
 	return nil
 }
 
-func snapshotReservationKey(snapshotName string) string {
-	return snapshotReservationKeyPrefix + snapshotName
+// arrayKeyPrefix confines a key prefix to one array: "volume-fence/" becomes
+// "volume-fence@<array ID>/". Array IDs contain neither "@" nor "/", so keys of
+// different arrays, and of single-array mode, never share a prefix whatever the
+// snapshot name is.
+func arrayKeyPrefix(prefix, arrayID string) string {
+	if arrayID == "" {
+		return prefix
+	}
+	return strings.TrimSuffix(prefix, "/") + "@" + arrayID + "/"
 }
 
-func volumeFenceKey(dirID string) string {
-	return volumeFenceKeyPrefix + dirID
+func snapshotReservationPrefix(arrayID string) string {
+	return arrayKeyPrefix(snapshotReservationKeyPrefix, arrayID)
+}
+
+func snapshotReservationKey(arrayID, snapshotName string) string {
+	return snapshotReservationPrefix(arrayID) + snapshotName
+}
+
+func volumeFenceKey(arrayID, dirID string) string {
+	return arrayKeyPrefix(volumeFenceKeyPrefix, arrayID) + dirID
 }
 
 func encodeReservation(r SnapshotReservation) ([]byte, error) {
@@ -551,26 +612,62 @@ func decodeFenceRecord(raw []byte) (volumeFenceRecord, error) {
 	return r, nil
 }
 
+// decodeOwnReservation decodes a record stored under this array's keys and
+// refuses one that names another array.
+func (m *SnapshotFenceManager) decodeOwnReservation(raw []byte) (SnapshotReservation, error) {
+	res, err := decodeReservation(raw)
+	if err != nil {
+		return SnapshotReservation{}, err
+	}
+	if res.ArrayID != m.arrayID {
+		return SnapshotReservation{}, fmt.Errorf("corrupt snapshot reservation: record names array %q, want %q", res.ArrayID, m.arrayID)
+	}
+	return res, nil
+}
+
 func (m *SnapshotFenceManager) readReservation(ctx context.Context, snapshotName string) (SnapshotReservation, []byte, bool, error) {
-	raw, found, err := m.store.Read(ctx, snapshotReservationKey(snapshotName))
+	raw, found, err := m.store.Read(ctx, snapshotReservationKey(m.arrayID, snapshotName))
 	if err != nil || !found {
 		return SnapshotReservation{}, raw, found, err
 	}
-	res, err := decodeReservation(raw)
+	res, err := m.decodeOwnReservation(raw)
 	if err != nil {
 		return SnapshotReservation{}, raw, true, err
 	}
 	return res, raw, true, nil
 }
 
+// reservations returns every live (non-released) reservation of this array.
+func (m *SnapshotFenceManager) reservations(ctx context.Context) ([]SnapshotReservation, error) {
+	records, err := m.store.ListPrefix(ctx, snapshotReservationPrefix(m.arrayID))
+	if err != nil {
+		return nil, err
+	}
+	live := make([]SnapshotReservation, 0, len(records))
+	for _, raw := range records {
+		res, err := m.decodeOwnReservation(raw)
+		if err != nil {
+			return nil, err
+		}
+		if !res.released() {
+			live = append(live, res)
+		}
+	}
+	return live, nil
+}
+
 func (m *SnapshotFenceManager) readFence(ctx context.Context, dirID string) (volumeFenceRecord, []byte, bool, error) {
-	raw, found, err := m.store.Read(ctx, volumeFenceKey(dirID))
+	empty := volumeFenceRecord{ArrayID: m.arrayID, DirID: dirID, Holders: map[string]volumeFenceHolder{}}
+	raw, found, err := m.store.Read(ctx, volumeFenceKey(m.arrayID, dirID))
 	if err != nil || !found {
-		return volumeFenceRecord{DirID: dirID, Holders: map[string]volumeFenceHolder{}}, raw, found, err
+		return empty, raw, found, err
 	}
 	rec, err := decodeFenceRecord(raw)
 	if err != nil {
-		return volumeFenceRecord{DirID: dirID, Holders: map[string]volumeFenceHolder{}}, raw, true, err
+		return empty, raw, true, err
+	}
+	if rec.ArrayID != m.arrayID {
+		return empty, raw, true, fmt.Errorf("corrupt volume fence record: record names array %q, want %q", rec.ArrayID, m.arrayID)
 	}
 	if rec.DirID == "" {
 		rec.DirID = dirID
@@ -588,9 +685,9 @@ func (m *SnapshotFenceManager) writeFence(ctx context.Context, dirID string, raw
 		return err
 	}
 	if !found {
-		return m.store.CreateExclusive(ctx, volumeFenceKey(dirID), encoded)
+		return m.store.CreateExclusive(ctx, volumeFenceKey(m.arrayID, dirID), encoded)
 	}
-	return m.store.UpdateIfMatch(ctx, volumeFenceKey(dirID), raw, encoded)
+	return m.store.UpdateIfMatch(ctx, volumeFenceKey(m.arrayID, dirID), raw, encoded)
 }
 
 func fenceLostRace(err error) bool {
@@ -618,7 +715,7 @@ func (m *SnapshotFenceManager) findCoreSnapshotBySuffix(ctx context.Context, dir
 	if strings.TrimSpace(suffix) == "" {
 		return nil, nil
 	}
-	snaps, err := m.store.ListVolumeSnapshots(ctx, dirID)
+	snaps, err := m.store.ListVolumeSnapshots(ctx, m.arrayID, dirID)
 	if err != nil {
 		return nil, err
 	}
@@ -689,10 +786,11 @@ func (m *SnapshotFenceManager) ReserveSnapshotName(ctx context.Context, snapshot
 	if err := m.checkStore(); err != nil {
 		return SnapshotReservation{}, err
 	}
-	key := snapshotReservationKey(snapshotName)
+	key := snapshotReservationKey(m.arrayID, snapshotName)
 	for attempt := 0; attempt < snapshotFenceCASAttempts; attempt++ {
 		now := m.nowTime()
 		desired := SnapshotReservation{
+			ArrayID:           m.arrayID,
 			SnapshotName:      snapshotName,
 			SourceVolumeDirID: sourceDirID,
 			SnapshotSuffix:    snapshotNameSuffix(snapshotName),
@@ -839,7 +937,7 @@ func (m *SnapshotFenceManager) FinalizeReservation(ctx context.Context, snapshot
 	if err := m.checkStore(); err != nil {
 		return err
 	}
-	key := snapshotReservationKey(snapshotName)
+	key := snapshotReservationKey(m.arrayID, snapshotName)
 	for attempt := 0; attempt < snapshotFenceCASAttempts; attempt++ {
 		existing, raw, found, err := m.readReservation(ctx, snapshotName)
 		if err != nil {
@@ -887,7 +985,7 @@ func (m *SnapshotFenceManager) ReleaseReservation(ctx context.Context, snapshotN
 	if err := m.checkStore(); err != nil {
 		return err
 	}
-	key := snapshotReservationKey(snapshotName)
+	key := snapshotReservationKey(m.arrayID, snapshotName)
 	for attempt := 0; attempt < snapshotFenceCASAttempts; attempt++ {
 		existing, raw, found, err := m.readReservation(ctx, snapshotName)
 		if err != nil {
@@ -900,6 +998,7 @@ func (m *SnapshotFenceManager) ReleaseReservation(ctx context.Context, snapshotN
 			return fmt.Errorf("%w: snapshot %q is owned by another attempt", ErrFenceOwnershipLost, snapshotName)
 		}
 		tombstone := SnapshotReservation{
+			ArrayID:           existing.ArrayID,
 			SnapshotName:      existing.SnapshotName,
 			SourceVolumeDirID: existing.SourceVolumeDirID,
 			SnapshotSuffix:    existing.SnapshotSuffix,
@@ -942,19 +1041,12 @@ func (m *SnapshotFenceManager) GetReservation(ctx context.Context, snapshotName 
 // closed until the reservation is finalized, released, or reclaimed
 // by a takeover through ReserveSnapshotName.
 func (m *SnapshotFenceManager) hasInFlightReservation(ctx context.Context, dirID string) (bool, error) {
-	records, err := m.store.ListPrefix(ctx, snapshotReservationKeyPrefix)
+	reservations, err := m.reservations(ctx)
 	if err != nil {
 		return false, err
 	}
-	for _, raw := range records {
-		res, err := decodeReservation(raw)
-		if err != nil {
-			return false, err
-		}
-		if res.released() || res.SourceVolumeDirID != dirID {
-			continue
-		}
-		if res.SnapshotID == "" {
+	for _, res := range reservations {
+		if res.SourceVolumeDirID == dirID && res.SnapshotID == "" {
 			return true, nil
 		}
 	}
@@ -1087,7 +1179,7 @@ func (m *SnapshotFenceManager) clearDeletingFenceLocked(ctx context.Context, dir
 // completion instead). The caller must hold m.mu and the fence must
 // already be stored as deleting for ownerID.
 func (m *SnapshotFenceManager) verifyNoSnapshotsUnderDeletionFenceLocked(ctx context.Context, dirID, ownerID string) error {
-	snaps, err := m.store.ListVolumeSnapshots(ctx, dirID)
+	snaps, err := m.store.ListVolumeSnapshots(ctx, m.arrayID, dirID)
 	if err != nil {
 		_ = m.clearDeletingFenceLocked(ctx, dirID, ownerID)
 		return fmt.Errorf("cannot prove volume directory %q has no driver snapshots under its deletion fence: %w", dirID, err)
@@ -1348,7 +1440,7 @@ func (m *SnapshotFenceManager) CheckVolumeDeletionAllowed(ctx context.Context, d
 	}
 	// (a) Driver-managed snapshots already in Core (or finalized
 	// reservations known to the store).
-	snaps, err := m.store.ListVolumeSnapshots(ctx, dirID)
+	snaps, err := m.store.ListVolumeSnapshots(ctx, m.arrayID, dirID)
 	if err != nil {
 		return fmt.Errorf("cannot prove volume directory %q has no driver snapshots: %w", dirID, err)
 	}
@@ -1367,16 +1459,12 @@ func (m *SnapshotFenceManager) CheckVolumeDeletionAllowed(ctx context.Context, d
 	// (c) Unfinished snapshot reservations targeting this directory,
 	// plus (defense in depth) finalized reservations the store's
 	// ListVolumeSnapshots did not surface.
-	records, err := m.store.ListPrefix(ctx, snapshotReservationKeyPrefix)
+	reservations, err := m.reservations(ctx)
 	if err != nil {
 		return fmt.Errorf("cannot prove volume directory %q has no snapshot reservations: %w", dirID, err)
 	}
-	for _, raw := range records {
-		res, err := decodeReservation(raw)
-		if err != nil {
-			return fmt.Errorf("cannot prove volume directory %q has no snapshot reservations: %w", dirID, err)
-		}
-		if res.released() || res.SourceVolumeDirID != dirID {
+	for _, res := range reservations {
+		if res.SourceVolumeDirID != dirID {
 			continue
 		}
 		if res.SnapshotID != "" {

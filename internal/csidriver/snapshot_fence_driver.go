@@ -27,8 +27,8 @@ type driverSnapshotFenceStore struct {
 	SnapshotFenceStore
 }
 
-func (s *driverSnapshotFenceStore) ListVolumeSnapshots(ctx context.Context, dirID string) ([]qumulo.Snapshot, error) {
-	stored, err := s.SnapshotFenceStore.ListVolumeSnapshots(ctx, dirID)
+func (s *driverSnapshotFenceStore) ListVolumeSnapshots(ctx context.Context, arrayID, dirID string) ([]qumulo.Snapshot, error) {
+	stored, err := s.SnapshotFenceStore.ListVolumeSnapshots(ctx, arrayID, dirID)
 	if err != nil {
 		return nil, err
 	}
@@ -88,17 +88,17 @@ type volumeDeletionFence struct {
 // deleting, keeps it, and a failed lookup proves nothing and fails the call.
 // Releasing a record never permits a deletion by itself: the live listings in
 // CheckVolumeDeletionAllowed and deleteVolume still have to come back empty.
-func (d *Driver) reconcileFinalizedReservations(ctx context.Context, backend storageBackend, dirID string) error {
-	records, err := d.snapshotFences.store.ListPrefix(ctx, snapshotReservationKeyPrefix)
+//
+// fences must be the view of the array that backend talks to. Another array's
+// not-found answer says nothing about this one's snapshots, even when the
+// directory and snapshot IDs are the same.
+func (d *Driver) reconcileFinalizedReservations(ctx context.Context, fences *SnapshotFenceManager, backend storageBackend, dirID string) error {
+	reservations, err := fences.reservations(ctx)
 	if err != nil {
 		return FenceErrorToGRPC(err)
 	}
-	for _, raw := range records {
-		reservation, err := decodeReservation(raw)
-		if err != nil {
-			return FenceErrorToGRPC(err)
-		}
-		if reservation.SnapshotID == "" || reservation.OwnerID == "" || reservation.SourceVolumeDirID != dirID {
+	for _, reservation := range reservations {
+		if reservation.OwnerID == "" || !reservation.finalizedFor(fences.arrayID, dirID) {
 			continue
 		}
 		_, err = backend.GetSnapshot(ctx, reservation.SnapshotID)
@@ -108,10 +108,10 @@ func (d *Driver) reconcileFinalizedReservations(ctx context.Context, backend sto
 		if !isSnapshotNotFound(err) {
 			return toGRPCError(fmt.Errorf("cannot prove reserved snapshot %s is gone: %w", reservation.SnapshotID, err))
 		}
-		if err := d.snapshotFences.ReleaseReservation(ctx, reservation.SnapshotName, reservation.OwnerID); err != nil {
+		if err := fences.ReleaseReservation(ctx, reservation.SnapshotName, reservation.OwnerID); err != nil {
 			return FenceErrorToGRPC(err)
 		}
-		d.log.Info("released a stale snapshot reservation; the array no longer has the snapshot", "snapshot", reservation.SnapshotName, "id", reservation.SnapshotID, "directory", dirID)
+		d.log.Info("released a stale snapshot reservation; the array no longer has the snapshot", "snapshot", reservation.SnapshotName, "id", reservation.SnapshotID, "directory", dirID, "array", fences.arrayID)
 	}
 	return nil
 }
@@ -122,25 +122,26 @@ func (d *Driver) reconcileFinalizedReservations(ctx context.Context, backend sto
 // deleteVolume and createSnapshot are what order operations across replicas.
 // The deterministic owner lets a retry or journal reconciler resume a
 // non-terminal tree deletion instead of wedging it behind a fresh,
-// unrecoverable owner token.
-func (d *Driver) beginVolumeDeletion(ctx context.Context, backend storageBackend, dirID, volumeID string) (context.Context, *volumeDeletionFence, error) {
-	if d.snapshotFences == nil {
+// unrecoverable owner token. backend must be connected to h's array.
+func (d *Driver) beginVolumeDeletion(ctx context.Context, backend storageBackend, h volumeHandle, volumeID string) (context.Context, *volumeDeletionFence, error) {
+	fences, dirID := d.snapshotFences.ForArray(h.ArrayID), h.DirectoryID
+	if fences == nil {
 		return ctx, nil, nil
 	}
 	ctx = withSnapshotFenceBackend(ctx, backend)
 	owner := snapshotDeletionOwner(volumeID)
-	if err := d.reconcileFinalizedReservations(ctx, backend, dirID); err != nil {
+	if err := d.reconcileFinalizedReservations(ctx, fences, backend, dirID); err != nil {
 		return ctx, nil, err
 	}
-	if err := d.snapshotFences.CheckVolumeDeletionAllowed(ctx, dirID, d.cfg.SnapshotsEnabled); err != nil {
+	if err := fences.CheckVolumeDeletionAllowed(ctx, dirID, d.cfg.SnapshotsEnabled); err != nil {
 		return ctx, nil, FenceErrorToGRPC(err)
 	}
-	if err := d.snapshotFences.BeginVolumeDeletion(ctx, dirID, owner); err != nil {
+	if err := fences.BeginVolumeDeletion(ctx, dirID, owner); err != nil {
 		return ctx, nil, FenceErrorToGRPC(err)
 	}
 	opCtx, cancel := context.WithCancel(ctx)
 	fence := &volumeDeletionFence{
-		manager: d.snapshotFences,
+		manager: fences,
 		dirID:   dirID,
 		owner:   owner,
 		cancel:  cancel,

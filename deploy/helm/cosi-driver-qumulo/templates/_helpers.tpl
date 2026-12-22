@@ -151,17 +151,90 @@ the namespace-assigned identity. */ -}}
 {{- printf "%s-csi-trusted-arrays" $prefix -}}
 {{- end -}}
 
-{{- /* REST authority as host:port in one comparable spelling: lowercase, without
-scheme, trailing slash or IPv6 brackets. A port inside the endpoint wins over
-restPort, as it does in the driver. */ -}}
-{{- define "cosi-driver-qumulo.arrayAuthority" -}}
+{{- /* REST address as host:port: lowercase, without scheme, trailing slash or
+trailing dot, IPv6 in brackets. A port inside the endpoint wins over restPort,
+as it does in the driver. */ -}}
+{{- define "cosi-driver-qumulo.arrayEndpoint" -}}
 {{- $host := .endpoint | lower | trimPrefix "https://" | trimSuffix "/" -}}
 {{- $port := .restPort | default "8000" -}}
 {{- if regexMatch "^([^:]+|\\[[^]]+\\]):[0-9]+$" $host -}}
 {{- $port = regexFind "[0-9]+$" $host -}}
 {{- $host = regexReplaceAll ":[0-9]+$" $host "" -}}
 {{- end -}}
-{{- printf "%s:%s" (trimAll "[]" $host | trimSuffix ".") $port -}}
+{{- $host = trimAll "[]" $host | trimSuffix "." -}}
+{{- if contains ":" $host -}}
+{{- $host = printf "[%s]" $host -}}
+{{- end -}}
+{{- printf "%s:%s" $host (regexReplaceAll "^0+([0-9])" $port "${1}") -}}
+{{- end -}}
+
+{{- /* The same address in one comparable spelling: IPv6 groups are written out,
+so 2001:db8::1 and 2001:db8:0:0:0:0:0:1 are equal, as they are in the driver. */ -}}
+{{- define "cosi-driver-qumulo.arrayAuthority" -}}
+{{- $authority := include "cosi-driver-qumulo.arrayEndpoint" . -}}
+{{- if hasPrefix "[" $authority -}}
+{{- $halves := regexFind "[0-9a-f:.]+" $authority | splitList "::" -}}
+{{- $groups := first $halves | splitList ":" | compact -}}
+{{- if gt (len $halves) 1 -}}
+{{- $tail := last $halves | splitList ":" | compact -}}
+{{- range until (max 0 (sub 8 (add (len $groups) (len $tail))) | int) -}}
+{{- $groups = append $groups "0" -}}
+{{- end -}}
+{{- $groups = concat $groups $tail -}}
+{{- end -}}
+{{- $short := list -}}
+{{- range $groups -}}
+{{- $short = append $short (regexReplaceAll "^0+([0-9a-f])" . "${1}") -}}
+{{- end -}}
+{{- $authority = printf "[%s]:%s" (join ":" $short) (regexFind "[0-9]+$" $authority) -}}
+{{- end -}}
+{{- $authority -}}
+{{- end -}}
+
+{{- /* endpoint parameter of the bundled StorageClasses in multi-array mode. The
+driver must find exactly one array with it, so it names the REST port if another
+trusted array has the same host. */ -}}
+{{- define "cosi-driver-qumulo.storageClassEndpoint" -}}
+{{- $own := dict "endpoint" .Values.qumulo.endpoint "restPort" .Values.qumulo.restPort -}}
+{{- $host := include "cosi-driver-qumulo.arrayAuthority" $own | regexFind "^.*:" -}}
+{{- $sameHost := 0 -}}
+{{- range .Values.csi.enterprise.multiArray.trustedArrays -}}
+{{- if eq $host (include "cosi-driver-qumulo.arrayAuthority" (dict "endpoint" .endpoint "restPort" .restPort) | regexFind "^.*:") -}}
+{{- $sameHost = add1 $sameHost -}}
+{{- end -}}
+{{- end -}}
+{{- if gt (int $sameHost) 1 -}}
+{{- include "cosi-driver-qumulo.arrayEndpoint" $own -}}
+{{- else -}}
+{{- .Values.qumulo.endpoint -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* "true" if the argument is an IPv4 or IPv6 literal, else empty. */ -}}
+{{- define "cosi-driver-qumulo.isIPLiteral" -}}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" -}}
+{{- $ipv4 := printf "(%s[.]){3}%s" $octet $octet -}}
+{{- $group := "[0-9A-Fa-f]{1,4}" -}}
+{{- /* IPv6 may end in an IPv4 address, which stands for two groups. */ -}}
+{{- $ipv6 := regexReplaceAll (printf ":%s$" $ipv4) . ":0:0" -}}
+{{- if regexMatch (printf "^%s$" $ipv4) . -}}
+true
+{{- else if regexMatch (printf "^%s(:%s){7}$" $group $group) $ipv6 -}}
+true
+{{- else if regexMatch (printf "^(%s(:%s)*)?::(%s(:%s)*)?$" $group $group $group $group) $ipv6 -}}
+{{- if le (len (regexFindAll $group $ipv6 -1)) 7 -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* Both workloads refuse to start with any other entry. */ -}}
+{{- define "cosi-driver-qumulo.validateFloatingIPs" -}}
+{{- range .Values.csi.floatingIPs -}}
+{{- if not (include "cosi-driver-qumulo.isIPLiteral" .) -}}
+{{- fail (printf "csi.floatingIPs entry %q is not an IPv4 or IPv6 address: hostnames are not resolved, list the addresses themselves" .) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- /* Multi-array settings the CSI binary refuses at startup, or can never
@@ -179,18 +252,36 @@ the message does not depend on which template Helm happens to render first. */ -
 {{- if .Values.csi.floatingIPs -}}
 {{- fail "csi.floatingIPs requires single-array mode: with csi.enterprise.multiArray.enabled=true, list the floating addresses in each trusted array's dataServers instead" -}}
 {{- end -}}
-{{- $endpoint := include "cosi-driver-qumulo.arrayAuthority" (dict "endpoint" .Values.qumulo.endpoint "restPort" .Values.qumulo.restPort) -}}
+{{- $own := dict "endpoint" .Values.qumulo.endpoint "restPort" .Values.qumulo.restPort -}}
+{{- $endpoint := include "cosi-driver-qumulo.arrayAuthority" $own -}}
 {{- $listed := false -}}
+{{- $ids := dict -}}
+{{- $authorities := dict -}}
 {{- range $arrays -}}
+{{- if hasKey $ids .arrayID -}}
+{{- fail (printf "csi.enterprise.multiArray.trustedArrays has more than one entry with arrayID %q: each array needs its own ID" .arrayID) -}}
+{{- end -}}
+{{- $_ := set $ids .arrayID true -}}
+{{- $array := dict "endpoint" .endpoint "restPort" .restPort -}}
+{{- $address := include "cosi-driver-qumulo.arrayEndpoint" $array -}}
+{{- $port := regexFind "[0-9]+$" $address -}}
+{{- if or (gt (len $port) 5) (lt (int $port) 1) (gt (int $port) 65535) -}}
+{{- fail (printf "csi.enterprise.multiArray.trustedArrays entry %q has REST port %s: it must be from 1 through 65535" .arrayID $port) -}}
+{{- end -}}
+{{- $authority := include "cosi-driver-qumulo.arrayAuthority" $array -}}
+{{- if hasKey $authorities $authority -}}
+{{- fail (printf "csi.enterprise.multiArray.trustedArrays entries %q and %q have the same REST address (%s): list each array once" (get $authorities $authority) .arrayID $address) -}}
+{{- end -}}
+{{- $_ := set $authorities $authority .arrayID -}}
 {{- if and $.Values.csi.snapshots.enabled (has "*" .tenants) -}}
 {{- fail (printf "csi.snapshots.enabled=true requires explicit tenants for trusted array %q: a snapshot ID holds only a digest of its tenant, which the wildcard \"*\" cannot be matched against" .arrayID) -}}
 {{- end -}}
-{{- if eq $endpoint (include "cosi-driver-qumulo.arrayAuthority" (dict "endpoint" .endpoint "restPort" .restPort)) -}}
+{{- if eq $endpoint $authority -}}
 {{- $listed = true -}}
 {{- end -}}
 {{- end -}}
 {{- if not $listed -}}
-{{- fail (printf "csi.enterprise.multiArray.trustedArrays must include the array at qumulo.endpoint (%s): the CSI controller checks that array for readiness and never becomes ready without it" $endpoint) -}}
+{{- fail (printf "csi.enterprise.multiArray.trustedArrays must include the array at qumulo.endpoint (%s): the CSI controller checks that array for readiness and never becomes ready without it" (include "cosi-driver-qumulo.arrayEndpoint" $own)) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

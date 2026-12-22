@@ -236,7 +236,7 @@ csi:
   # Advertise topology-aware capacity and let external-provisioner maintain
   # CSIStorageCapacity objects. Matching RBAC and --enable-capacity are rendered
   # from this switch. Disable only for older clusters or a custom driver build
-  # without the GET_CAPACITY capability.
+  # without the GET_CAPACITY capability, and for multi-array mode.
   storageCapacity: true
   # Legacy migration escape hatch; keep false. It cannot be combined with the
   # multi-array preview because array/tenant verification must remain mandatory.
@@ -295,7 +295,9 @@ csi:
       # start without it, so the render fails while this list is empty. It is
       # rendered into a ConfigMap and mounted on the controller AND the nodes
       # (QUMULO_CSI_TRUSTED_ARRAYS_FILE). It must include the array at
-      # qumulo.endpoint, and it never holds credentials. See docs/csi.md.
+      # qumulo.endpoint, and it never holds credentials. Each arrayID and each
+      # REST address may appear once. Also set csi.storageCapacity=false: it
+      # defaults to true and does not work in this mode. See docs/csi.md.
       #
       # trustedArrays:
       #   - arrayID: primary                      # signed into volume IDs; never rename or reuse
@@ -304,7 +306,7 @@ csi:
       #     dataServers: [qumulo-data.example.com]  # new volumes mount the first entry
       #     tenants: [team-a, team-b]             # allowed PVC namespaces; "*" = all (not with snapshots)
       trustedArrays: []
-  # Literal IP addresses to spread new volumes across. The controller signs one
+  # IPv4 or IPv6 addresses (no hostnames) to spread new volumes across. The controller signs one
   # of them into each new volume ID and nodes mount it, so both workloads get
   # the same list. Volumes created before the pool was set keep mounting the
   # static data server (csi.dataServer, else the qumulo.endpoint host). Do not
@@ -350,7 +352,8 @@ csi:
   controller:
     replicaCount: 2
     # Without this PVC, /var/lib/qumulo-csi is bounded scratch space private to
-    # each pod. It then holds only snapshot fence records and floating-IP choices.
+    # each pod. It then holds only snapshot fence records, floating-IP choices and
+    # handle records (the volume ID already issued for each volume).
     # Local journal/dataset state requires this PVC and replicaCount=1. Setting
     # persistence.enabled always forces the single-writer Recreate design;
     # multi-replica HA is supported only for a remote-journal-only configuration.

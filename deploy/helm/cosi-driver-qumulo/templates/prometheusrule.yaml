@@ -39,7 +39,7 @@ spec:
           annotations:
             summary: "CSI RPC error rate is above 5% for {{`{{ $labels.method }}`}} on release {{`{{ $labels.release }}`}}"
             description: "The Qumulo CSI controller is returning non-OK gRPC responses at an elevated rate."
-    {{- if .Values.metrics.showback.enabled }}
+    {{- if and .Values.csi.enabled .Values.metrics.showback.enabled }}
     - name: {{ include "cosi-driver-qumulo.fullname" . }}.capacity
       rules:
         - alert: QumuloNamespaceQuotaWarning

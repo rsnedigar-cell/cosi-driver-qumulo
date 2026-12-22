@@ -178,6 +178,13 @@ the mandatory PVC/single-writer or remote-journal HA requirements.
   snapshot and drops the record if it is gone. If the array cannot answer, the
   deletion still fails and is retried. See
   [snapshot fence state](docs/known-issues.md#snapshot-fence-state).
+- **Multi-array snapshots stay apart.** Snapshot fence records were keyed by
+  directory ID, which two arrays can share. Deleting a volume on one array could
+  release the snapshot record of a volume on another. Records now belong to one
+  array. Single-array records are unchanged.
+- **`ListSnapshots` covers every trusted array.** In multi-array mode it listed
+  only the array at `qumulo.endpoint`, with IDs the driver refused. See
+  [ListSnapshots](docs/csi.md#snapshots-and-listsnapshots).
 - **Multi-array mode starts.** With `csi.enterprise.multiArray.enabled=true` both
   CSI workloads exited at startup, because the chart had no value for the
   trusted array registry. The new `csi.enterprise.multiArray.trustedArrays` is
@@ -187,11 +194,19 @@ the mandatory PVC/single-writer or remote-journal HA requirements.
 - **Floating IPs work.** The chart gave `csi.floatingIPs` only to the nodes, so
   the controller kept signing the static data server and the nodes refused
   every volume. Both now get the pool. Nodes also accept the static data server,
-  so volumes created before the pool was set keep mounting.
+  so volumes created before the pool was set keep mounting. The CSI driver flag
+  `--floating-ips` was parsed but had no effect; it now overrides
+  `QUMULO_CSI_FLOATING_IPS`.
 - **Showback metrics are switched on.** `metrics.showback.enabled=true` rendered
   quota alerts and a panel, but nothing exported their series. It now also sets
   `QUMULO_CSI_ENABLE_SHOWBACK` on the CSI controller, and the ServiceMonitor
-  keeps the PVC namespace of each series.
+  keeps the PVC namespace of each series. Turning showback on or off no longer
+  makes a `CreateVolume` retry fail with `AlreadyExists`, and the chart renders
+  no showback resources without the CSI driver.
+- **The chart refuses more settings the driver cannot start with.** Rendering
+  fails for duplicate array IDs or REST addresses, REST ports outside 1-65535,
+  and `csi.floatingIPs` entries that are not IP addresses. If two trusted arrays
+  have the same host, the bundled StorageClasses name the REST port.
 - **CSI Kustomize snapshots overlay repaired.** `deploy/csi/snapshots`
   loaded its ancestor `../` and kustomize rejected the cycle. The shared
   resources and the CSI image tag now live in `deploy/csi/base/`:

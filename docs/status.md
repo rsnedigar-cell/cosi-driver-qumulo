@@ -9,8 +9,9 @@ driver. It is not a Qumulo product and is not a fork of `csi-driver-qumulo`.
 v1.0 ships three binaries built from `cmd/`: `/qumulo-cosi-driver`,
 `/qumulo-csi-driver`, and `/qumulo-doctor`. Core behavior, opt-in enterprise
 preview behavior, and library-only modules are separate categories below.
-Enterprise values are disabled by default. A Helm value or a unit-tested library
-is **not** a production-readiness or live-qualification claim; verify that the
+Enterprise previews are disabled by default, with one exception: topology-aware
+capacity (`csi.storageCapacity`) defaults to `true`. A Helm value or a
+unit-tested library is **not** a production-readiness or live-qualification claim; verify that the
 selected binary consumes the corresponding environment variable and qualify the
 exact Core/Kubernetes deployment before enabling it. Modules listed as library
 only have no supported flag, env var, StorageClass parameter, or CRD surface and
@@ -37,6 +38,7 @@ must not be relied on at runtime.
   (unit-tested against the simulator/fake Qumulo server; not live-qualified).
   `ListSnapshots` is implemented and advertised (`LIST_SNAPSHOTS`) when
   snapshots are enabled; with snapshots disabled it returns `Unimplemented`.
+  In multi-array mode an unfiltered listing covers every trusted array.
   The shipped tenancy posture is `fsGroupPolicy: None`, default
   `directoryMode: "0777"`, NFS `sec=sys`, no per-namespace Kerberos/AD
   identity mapping, and no `VOLUME_MOUNT_GROUP` support.
@@ -66,11 +68,13 @@ must not be relied on at runtime.
   node SCC/hostPath policy in `deploy/openshift`. There is no OLM operator
   and no `QumuloDriver` CRD in v1.0.
 
-**Opt-in enterprise preview — off by default; not live-qualified**
+**Enterprise preview — opt-in except storage capacity; not live-qualified**
 
 These integrations have unit/fake-server coverage and deployment wiring, but
-are not represented as generally available or live-proven. Leave them disabled
-unless the selected release binary documents and consumes the named setting.
+are not represented as generally available or live-proven. All of them are off by
+default except storage capacity (`csi.storageCapacity`), which is on. Leave the
+others disabled unless the selected release binary documents and consumes the
+named setting.
 In particular, installing a newer chart does not add enterprise runtime support
 to an older image.
 
@@ -95,11 +99,12 @@ to an older image.
   qualified conditional writes (`QUMULO_POLICY_IF_MATCH_VERIFIED=true`). The
   default two-replica `/var/lib/qumulo-csi` `emptyDir` is writable scratch only,
   never durable enterprise state. See [known-issues.md](known-issues.md#enterprise-preview-persistence-and-ha).
-- **Helm storage capacity:** `csi.storageCapacity=true` configures the
-  `CSIDriver`, external-provisioner `--enable-capacity`, and
+- **Helm storage capacity (on by default):** `csi.storageCapacity=true`
+  configures the `CSIDriver`, external-provisioner `--enable-capacity`, and
   `csistoragecapacities` RBAC as one unit. It is supported only with the
   topology-aware `GET_CAPACITY` runtime wiring; it does not advertise capacity
-  by itself and must be disabled for an older/custom image without that RPC.
+  by itself and must be disabled for an older/custom image without that RPC. It
+  must also be disabled by hand for multi-array mode, where `GetCapacity` fails.
 
 **Present as library modules only — not linked or enabled in v1.0**
 

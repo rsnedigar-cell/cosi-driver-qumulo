@@ -2,9 +2,9 @@ package csidriver
 
 import (
 	"context"
-	"encoding/json"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -281,7 +281,6 @@ func (b *qumuloBackend) CleanupRestoreStaging(ctx context.Context, h volumeHandl
 	}
 	return b.TreeDelete(ctx, root.ID)
 }
-
 
 func isPosixOnlyQumuloACL(acl *qumulo.ACL, attrs *qumulo.FileAttributes) bool {
 	if acl == nil || attrs == nil {

@@ -57,10 +57,10 @@ type restoreMetadata struct {
 	Links    flexInt64        `json:"num_links"`
 	Extended map[string]*bool `json:"extended_attributes"`
 
-	acl restoreACL
-	Access   string           `json:"access_time"`
-	Modified string           `json:"modification_time"`
-	Created  string           `json:"creation_time"`
+	acl      restoreACL
+	Access   string `json:"access_time"`
+	Modified string `json:"modification_time"`
+	Created  string `json:"creation_time"`
 }
 
 // Query both sides by ID. A successful mode patch alone says nothing about

@@ -239,7 +239,7 @@ func (s *fileCASStore) listPrefix(ctx context.Context, prefix string) (map[strin
 // filesystem CAS. It never serializes state through process-local memory.
 type FileFenceStore struct {
 	cas     *fileCASStore
-	lister  func(context.Context, string) ([]qumulo.Snapshot, error)
+	lister  func(ctx context.Context, arrayID, dirID string) ([]qumulo.Snapshot, error)
 	listerM sync.RWMutex
 }
 
@@ -253,8 +253,9 @@ func NewFileFenceStore(dir string) (*FileFenceStore, error) {
 }
 
 // SetSnapshotLister optionally supplies a Core-backed lister merged with
-// finalized reservation records by ListVolumeSnapshots.
-func (s *FileFenceStore) SetSnapshotLister(fn func(context.Context, string) ([]qumulo.Snapshot, error)) {
+// finalized reservation records by ListVolumeSnapshots. The lister must query
+// the array it is given; arrayID is empty in single-array mode.
+func (s *FileFenceStore) SetSnapshotLister(fn func(ctx context.Context, arrayID, dirID string) ([]qumulo.Snapshot, error)) {
 	s.listerM.Lock()
 	s.lister = fn
 	s.listerM.Unlock()
@@ -293,13 +294,13 @@ func (s *FileFenceStore) ListPrefix(ctx context.Context, prefix string) (map[str
 	return s.cas.listPrefix(ctx, prefix)
 }
 
-func (s *FileFenceStore) ListVolumeSnapshots(ctx context.Context, dirID string) ([]qumulo.Snapshot, error) {
+func (s *FileFenceStore) ListVolumeSnapshots(ctx context.Context, arrayID, dirID string) ([]qumulo.Snapshot, error) {
 	s.listerM.RLock()
 	lister := s.lister
 	s.listerM.RUnlock()
 	byID := map[string]qumulo.Snapshot{}
 	if lister != nil {
-		snaps, err := lister(ctx, dirID)
+		snaps, err := lister(ctx, arrayID, dirID)
 		if err != nil {
 			return nil, err
 		}
@@ -309,7 +310,7 @@ func (s *FileFenceStore) ListVolumeSnapshots(ctx context.Context, dirID string) 
 			}
 		}
 	}
-	records, err := s.ListPrefix(ctx, snapshotReservationKeyPrefix)
+	records, err := s.ListPrefix(ctx, snapshotReservationPrefix(arrayID))
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +319,7 @@ func (s *FileFenceStore) ListVolumeSnapshots(ctx context.Context, dirID string) 
 		if err := json.Unmarshal(raw, &res); err != nil {
 			continue
 		}
-		if res.SnapshotID == "" || res.SourceVolumeDirID != dirID {
+		if !res.finalizedFor(arrayID, dirID) {
 			continue
 		}
 		if _, dup := byID[res.SnapshotID]; dup {

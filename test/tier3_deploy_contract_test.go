@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path"
@@ -1018,10 +1019,145 @@ csi:
 		"snapshots with a wildcard tenant": {[]string{"-f", values, "--set", "csi.snapshots.enabled=true", "--set", "csi.enterprise.multiArray.trustedArrays[1].tenants[0]=*"}, `requires explicit tenants for trusted array "second"`},
 		"array at qumulo.endpoint missing": {[]string{"-f", values, "--set", "qumulo.endpoint=other.example.com"}, "must include the array at qumulo.endpoint (other.example.com:8000)"},
 		"unknown registry field":           {[]string{"-f", values, "--set", "csi.enterprise.multiArray.trustedArrays[0].username=svc"}, "username"},
+		"duplicate array ID":               {[]string{"-f", values, "--set", "csi.enterprise.multiArray.trustedArrays[1].arrayID=primary"}, `more than one entry with arrayID "primary"`},
+		"REST port above 65535":            {[]string{"-f", values, "--set-string", "csi.enterprise.multiArray.trustedArrays[1].restPort=99999"}, "restPort"},
+		"REST port 65536":                  {[]string{"-f", values, "--set-string", "csi.enterprise.multiArray.trustedArrays[1].restPort=65536"}, "restPort"},
+		"REST port 0":                      {[]string{"-f", values, "--set-string", "csi.enterprise.multiArray.trustedArrays[1].restPort=0"}, "restPort"},
+		"negative REST port":               {[]string{"-f", values, "--set-string", "csi.enterprise.multiArray.trustedArrays[1].restPort=-1"}, "restPort"},
+		"REST port in the endpoint":        {[]string{"-f", values, "--set", "csi.enterprise.multiArray.trustedArrays[1].endpoint=qumulo-b.example.com:99999"}, `entry "second" has REST port 99999`},
+		"REST port 0 in the endpoint":      {[]string{"-f", values, "--set", "csi.enterprise.multiArray.trustedArrays[1].endpoint=qumulo-b.example.com:0"}, `entry "second" has REST port 0`},
+		"process REST port above 65535":    {[]string{"--set-string", "qumulo.restPort=99999"}, "restPort"},
 	} {
 		if out, err := renderCSIChart(t, tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: render error = %v, want %q\n%s", name, err, tc.want, out)
 		}
+	}
+}
+
+// trustedArraysValues writes a values file with one trusted array per REST
+// address, given as endpoint and optional port. qumulo.endpoint is the first.
+func trustedArraysValues(t *testing.T, addresses ...[2]string) []string {
+	t.Helper()
+	var arrays []map[string]any
+	for i, address := range addresses {
+		array := map[string]any{
+			"arrayID": fmt.Sprintf("array-%d", i), "endpoint": address[0],
+			"dataServers": []string{fmt.Sprintf("data-%d.example.com", i)}, "tenants": []string{"team-a"},
+		}
+		if address[1] != "" {
+			array["restPort"] = address[1]
+		}
+		arrays = append(arrays, array)
+	}
+	qumulo := map[string]any{"endpoint": addresses[0][0]}
+	if addresses[0][1] != "" {
+		qumulo["restPort"] = addresses[0][1]
+	}
+	raw, err := json.Marshal(map[string]any{
+		"qumulo": qumulo,
+		"csi":    map[string]any{"enterprise": map[string]any{"multiArray": map[string]any{"enabled": true, "trustedArrays": arrays}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "arrays.json")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// renderCSIChart sets qumulo.endpoint itself, and --set beats a file.
+	return []string{"-f", file, "--set", "qumulo.endpoint=" + addresses[0][0]}
+}
+
+// Two entries for one REST address are the same array under two IDs. The
+// driver refuses them in any spelling, so the render has to as well.
+func TestHelmMultiArrayDuplicateAuthority(t *testing.T) {
+	first := [2]string{"qumulo.example.com", ""}
+	for name, tc := range map[string][2][2]string{
+		"same endpoint":        {first, {"qumulo.example.com", ""}},
+		"explicit port":        {first, {"qumulo.example.com", "8000"}},
+		"port in the endpoint": {first, {"qumulo.example.com:8000", "9443"}},
+		"leading zero":         {first, {"qumulo.example.com:08000", ""}},
+		"scheme and case":      {first, {"https://QUMULO.example.com/", ""}},
+		"trailing dot":         {first, {"qumulo.example.com.", ""}},
+		"IPv6 brackets":        {{"2001:db8::1", ""}, {"[2001:db8::1]:8000", ""}},
+		"IPv6 spelling":        {{"2001:db8::1", ""}, {"https://[2001:DB8:0:0:0:0:0:0001]", ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := renderCSIChart(t, trustedArraysValues(t, tc[0], tc[1])...)
+			if err == nil || !strings.Contains(err.Error(), `entries "array-0" and "array-1" have the same REST address`) {
+				t.Errorf("render error = %v\n%s", err, out)
+			}
+			// The chart and the driver have to agree.
+			t.Setenv("QUMULO_ENDPOINT", tc[0][0])
+			cfg := csidriver.ConfigFromEnv("test")
+			cfg.HandleKey, cfg.MultiArrayEnabled = []byte("0123456789abcdef0123456789abcdef"), true
+			for i, address := range tc {
+				cfg.TrustedArrays = append(cfg.TrustedArrays, csidriver.TrustedArray{
+					ArrayID: fmt.Sprintf("array-%d", i), Endpoint: address[0], RESTPort: address[1],
+					DataServers: []string{"data.example.com"}, Tenants: []string{"team-a"},
+				})
+			}
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "is duplicated") {
+				t.Errorf("driver validation = %v, want a duplicate authority", err)
+			}
+		})
+	}
+}
+
+// A StorageClass has to select exactly one trusted array. The host is enough
+// unless another array has the same host on a different REST port.
+func TestHelmMultiArrayStorageClassAuthority(t *testing.T) {
+	for name, tc := range map[string]struct {
+		arrays [][2]string
+		want   string
+	}{
+		"different hosts":         {[][2]string{{"qumulo.example.com", ""}, {"qumulo-b.example.com", ""}}, "qumulo.example.com"},
+		"other host on same port": {[][2]string{{"qumulo.example.com", "9443"}, {"qumulo-b.example.com", "9443"}}, "qumulo.example.com"},
+		"shared host":             {[][2]string{{"qumulo.example.com", ""}, {"qumulo.example.com", "9443"}}, "qumulo.example.com:8000"},
+		"shared host on own port": {[][2]string{{"https://qumulo.example.com/", "9443"}, {"qumulo.example.com", "8000"}}, "qumulo.example.com:9443"},
+		"port in the endpoint":    {[][2]string{{"qumulo.example.com:9443", ""}, {"qumulo.example.com", ""}}, "qumulo.example.com:9443"},
+		"shared IPv6 address":     {[][2]string{{"2001:db8::1", ""}, {"2001:db8::1", "9443"}}, "[2001:db8::1]:8000"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			objects := renderCSIObjects(t, trustedArraysValues(t, tc.arrays...)...)
+			var controller csidriver.Config
+			for _, w := range csiWorkloads {
+				cfg := renderedDriverConfig(t, objects, w)
+				if w.mode == "controller" {
+					controller = cfg
+					controller.StateDir = "" // the directory exists only in the pod
+				}
+				if len(cfg.TrustedArrays) != len(tc.arrays) {
+					t.Fatalf("%s trusts %+v, want %d arrays", w.container, cfg.TrustedArrays, len(tc.arrays))
+				}
+			}
+			classes := objectsOfKind(objects, "StorageClass")
+			if len(classes) != 2 {
+				t.Fatalf("render has %d StorageClasses, want NFS and SMB", len(classes))
+			}
+			for _, class := range classes {
+				endpoint := fmt.Sprint(mapField(t, class, "parameters")["endpoint"])
+				if endpoint != tc.want {
+					t.Errorf("StorageClass %v endpoint = %q, want %q", mapField(t, class, "metadata")["name"], endpoint, tc.want)
+				}
+				// The tenant is checked once an array is selected, so the refusal
+				// names the array the driver picked for this class.
+				params := map[string]string{"csi.storage.k8s.io/pvc/namespace": "unlisted"}
+				for key, value := range mapField(t, class, "parameters") {
+					params[key] = fmt.Sprint(value)
+				}
+				_, err := csidriver.New(controller, nil).CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+					Name: "pvc-1", Parameters: params, CapacityRange: &csi.CapacityRange{RequiredBytes: 1 << 30},
+					VolumeCapabilities: []*csi.VolumeCapability{{
+						AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+						AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+					}},
+				})
+				if err == nil || !strings.Contains(err.Error(), `not authorized for trusted array "array-0"`) {
+					t.Errorf("endpoint %q: CreateVolume error = %v, want array-0 to be selected", endpoint, err)
+				}
+			}
+		})
 	}
 }
 
@@ -1035,6 +1171,7 @@ func TestHelmFloatingIPPoolContract(t *testing.T) {
 	}{
 		"default": {nil, nil},
 		"pool":    {[]string{"--set-string", "csi.floatingIPs={192.0.2.10,192.0.2.11}"}, []string{"192.0.2.10", "192.0.2.11"}},
+		"IPv6":    {[]string{"--set-string", "csi.floatingIPs={192.0.2.10,2001:db8::a}"}, []string{"192.0.2.10", "2001:db8::a"}},
 	} {
 		objects := renderCSIObjects(t, append([]string{"--set", "csi.dataServer=qumulo-data.example.com"}, tc.args...)...)
 		for _, w := range csiWorkloads {
@@ -1045,6 +1182,29 @@ func TestHelmFloatingIPPoolContract(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The driver refuses every pool entry that is not an IP address, so the render
+// must agree with its parser.
+func TestHelmFloatingIPsAreAddressLiterals(t *testing.T) {
+	for _, value := range []string{
+		"192.0.2.10", "198.51.100.255", "2001:db8::10", "2001:DB8:0:0:0:0:0:10", "2001:db8:1:2:3:4:5::",
+		"::ffff:192.0.2.10", "2001:db8::192.0.2.10", "2001:db8:1:2:3:4:192.0.2.10",
+		"floating.example.com", "cafe", "bad.cafe", "192.0.2", "192.0.2.256", "192.0.2.010", "192.0.2.10.1", "192.0.2.10:8000",
+		"2001:db8", "2001:db8::1::2", "2001:db8:1:2:3:4:5:6:7", "2001:db8:1:2:3:4:5:6::", "2001:db8::12345", "2001:db8:::1", "[2001:db8::10]", "fe80::1%eth0",
+	} {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+			want := net.ParseIP(value) != nil
+			_, err := renderCSIChart(t, "--set-string", "csi.floatingIPs[0]="+value)
+			if (err == nil) != want {
+				t.Fatalf("render error = %v, want success=%t", err, want)
+			}
+			if err != nil && !strings.Contains(err.Error(), "floatingIPs") {
+				t.Fatalf("render error does not name the setting: %v", err)
+			}
+		})
 	}
 }
 
@@ -1131,13 +1291,13 @@ func TestObservabilityChartContract(t *testing.T) {
 	}
 
 	rules := readRepoFile(t, root, "deploy/helm/cosi-driver-qumulo/templates/prometheusrule.yaml")
-	if !strings.Contains(rules, "{{- if .Values.metrics.showback.enabled }}") {
-		t.Error("prometheusrule.yaml must gate quota alerts on metrics.showback.enabled")
+	if !strings.Contains(rules, "{{- if and .Values.csi.enabled .Values.metrics.showback.enabled }}") {
+		t.Error("prometheusrule.yaml must gate quota alerts on csi.enabled and metrics.showback.enabled")
 	}
 	dashboard := readRepoFile(t, root, "deploy/helm/cosi-driver-qumulo/templates/grafana-dashboard-configmap.yaml")
-	if !strings.Contains(dashboard, "{{- if .Values.metrics.showback.enabled }}") ||
+	if !strings.Contains(dashboard, "{{- if and .Values.csi.enabled .Values.metrics.showback.enabled }}") ||
 		!strings.Contains(dashboard, "Namespace Quota Utilization") {
-		t.Error("grafana dashboard must gate the namespace-quota panel on metrics.showback.enabled")
+		t.Error("grafana dashboard must gate the namespace-quota panel on csi.enabled and metrics.showback.enabled")
 	}
 
 	// When helm is available, verify the default render emits no showback
@@ -1186,6 +1346,42 @@ func TestObservabilityChartContract(t *testing.T) {
 				want := enabled && labels["app.kubernetes.io/component"] == "csi-controller"
 				if got := endpoint["honorLabels"] == true; got != want {
 					t.Errorf("showback=%t: ServiceMonitor %v honorLabels = %t, want %t", enabled, mapField(t, monitor, "metadata")["name"], got, want)
+				}
+			}
+		}
+		// The CSI controller is the only collector. Without it showback renders
+		// nothing, and what is left of the dashboard is still valid JSON.
+		for _, csiEnabled := range []bool{false, true} {
+			objects := renderCSIObjects(t, "--set", fmt.Sprintf("csi.enabled=%t", csiEnabled),
+				"--set", "metrics.showback.enabled=true", "--set", "metrics.serviceMonitor.enabled=true",
+				"--set", "metrics.prometheusRule.enabled=true", "--set", "metrics.grafanaDashboard.enabled=true")
+			dashboards := 0
+			for _, configMap := range objectsOfKind(objects, "ConfigMap") {
+				data, _ := configMap["data"].(map[string]any)
+				for name, content := range data {
+					if !strings.HasSuffix(name, "-dashboard.json") {
+						continue
+					}
+					dashboards++
+					if !json.Valid([]byte(fmt.Sprint(content))) {
+						t.Errorf("csi.enabled=%t: dashboard is not valid JSON", csiEnabled)
+					}
+				}
+			}
+			if rules := objectsOfKind(objects, "PrometheusRule"); dashboards != 1 || len(rules) != 1 {
+				t.Errorf("csi.enabled=%t: %d dashboards and %d PrometheusRules, want one each", csiEnabled, dashboards, len(rules))
+			}
+			for _, object := range objects {
+				raw, err := yaml.Marshal(object)
+				if err != nil {
+					t.Fatal(err)
+				}
+				showback := strings.Contains(string(raw), "qumulo_namespace_") || strings.Contains(string(raw), "honorLabels") || strings.Contains(string(raw), "QUMULO_CSI_ENABLE_SHOWBACK")
+				if showback && !csiEnabled {
+					t.Errorf("csi.enabled=false renders showback in %v %v", object["kind"], mapField(t, object, "metadata")["name"])
+				}
+				if kind := object["kind"]; csiEnabled && !showback && kind == "PrometheusRule" {
+					t.Errorf("csi.enabled=true renders no showback in %v", kind)
 				}
 			}
 		}
@@ -1254,6 +1450,13 @@ func TestDocsTruthfulnessAndFeatureAvailability(t *testing.T) {
 		"docs/csi.md": {
 			"| `provisioningmode` | `per-volume` |",
 			"disabling does not lift the guard",
+			"set `csi.storagecapacity=false` yourself",
+			"an unfiltered listing covers every trusted array",
+		},
+		"SECURITY.md": {
+			"two **opt-in previews**, both off by default",
+			"rotation runs only while the driver handles a grant call",
+			"existing grants are not migrated",
 		},
 		"deploy/helm/cosi-driver-qumulo/values.yaml": {
 			"qumulo_csi_enable_showback=true on the csi controller",

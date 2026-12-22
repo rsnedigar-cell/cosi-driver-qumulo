@@ -73,7 +73,7 @@ func TestPrintedHandleVerifyPubKeyVerifiesControllerHandle(t *testing.T) {
 	root := secureTempDir(t)
 	nodeCfg := Config{
 		Name: DefaultDriverName, Version: "test", Mode: "node", NodeID: "node-a",
-		Address: "unix://" + filepath.Join(root, "csi.sock"),
+		Address:  "unix://" + filepath.Join(root, "csi.sock"),
 		Endpoint: "q.example", DataServer: "q-data.example", RESTPort: "8000",
 		KubeletRoot: root, StateDir: filepath.Join(root, "state"),
 		HandleVerifyPubKeyFile: pubKeyFile,
@@ -96,7 +96,7 @@ func TestPrintedHandleVerifyPubKeyVerifiesControllerHandle(t *testing.T) {
 
 	controllerCfg := Config{
 		Name: DefaultDriverName, Version: "test", Mode: "controller",
-		Address: "unix://" + filepath.Join(root, "controller.sock"),
+		Address:  "unix://" + filepath.Join(root, "controller.sock"),
 		Endpoint: "q.example", DataServer: "q-data.example", RESTPort: "8000",
 		BasePath: "/k8s-volumes", HandleKey: controllerKey,
 	}
@@ -118,9 +118,9 @@ func TestPrintedHandleVerifyPubKeyVerifiesControllerHandle(t *testing.T) {
 	d := New(nodeCfg, nil)
 	d.mounter = &fakeMounter{}
 	if _, err := d.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
-		VolumeId:         volumeID,
+		VolumeId:          volumeID,
 		StagingTargetPath: filepath.Join(root, "pods", "pod-a", "volumes", "staging"),
-		VolumeCapability: mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+		VolumeCapability:  mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
 	}); err != nil {
 		t.Fatalf("NodeStageVolume with printed pubkey: %v", err)
 	}

@@ -30,12 +30,15 @@ func (d *Driver) showbackVolumeUsage(ctx context.Context, backend storageBackend
 	return uint64(aggregates.Capacity)
 }
 
+// recordShowbackVolume replaces the contribution of one volume. namespace is
+// empty for a volume whose ID was issued while showback was off; a volume that
+// this process already attributes then keeps its namespace.
 func (d *Driver) recordShowbackVolume(volumeID, namespace string, quotaBytes int64, usedBytes uint64) {
 	if d == nil || !d.cfg.ShowbackEnabled {
 		return
 	}
 	volumeID = strings.TrimSpace(volumeID)
-	if volumeID == "" || validateShowbackNamespace(namespace) != nil {
+	if volumeID == "" {
 		return
 	}
 	if quotaBytes < 0 {
@@ -50,7 +53,14 @@ func (d *Driver) recordShowbackVolume(volumeID, namespace string, quotaBytes int
 	if d.showbackVolumes == nil {
 		d.showbackVolumes = map[string]showbackVolumeContribution{}
 	}
-	if _, exists := d.showbackVolumes[volumeID]; !exists && len(d.showbackVolumes) >= defaultMaxTrackedVolumes {
+	existing, exists := d.showbackVolumes[volumeID]
+	if namespace == "" {
+		namespace = existing.namespace
+	}
+	if validateShowbackNamespace(namespace) != nil {
+		return
+	}
+	if !exists && len(d.showbackVolumes) >= defaultMaxTrackedVolumes {
 		d.log.Warn("showback volume contribution limit reached", "limit", defaultMaxTrackedVolumes)
 		return
 	}

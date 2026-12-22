@@ -732,8 +732,13 @@ type volumeOptions struct {
 	SMBTrustee           qumulo.Identity
 	// Namespace and NamespaceUID bind an optional resolved identity to the
 	// immutable claim and signed handle. Identity is runtime-only plan data.
-	Namespace         string
-	NamespaceUID      string
+	Namespace    string
+	NamespaceUID string
+	// ShowbackNamespace only attributes metrics. It is signed into the handle
+	// so that later RPCs can attribute the volume too, but it is not part of
+	// the immutable claim: turning showback on or off must not make the retry
+	// of an unfinished CreateVolume look like a different request.
+	ShowbackNamespace string
 	Identity          *MountIdentityPlan
 	SMBFileMode       string
 	RequestedCapacity int64
@@ -747,6 +752,15 @@ type volumeOptions struct {
 	// not yet verified. Such a claim is never returned as a usable volume.
 	RestorePending bool
 	LegacyPending  bool // preview build already exported unverified data
+}
+
+// handleNamespace returns the namespace fields of the volume handle: the
+// resolved identity or, without one, the showback attribution.
+func (o volumeOptions) handleNamespace() (namespace, uid string) {
+	if o.Namespace == "" && o.ShowbackNamespace != "" {
+		return o.ShowbackNamespace, legacyNamespaceUID(o.ShowbackNamespace)
+	}
+	return o.Namespace, o.NamespaceUID
 }
 
 var modePattern = regexp.MustCompile(`^0[0-7]{3}$`)

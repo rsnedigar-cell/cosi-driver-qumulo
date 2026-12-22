@@ -8,6 +8,7 @@
 {{- end }}
 {{- end }}
 {{- include "cosi-driver-qumulo.validateMultiArray" . }}
+{{- include "cosi-driver-qumulo.validateFloatingIPs" . }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:

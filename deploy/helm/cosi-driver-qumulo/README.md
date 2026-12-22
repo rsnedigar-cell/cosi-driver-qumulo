@@ -117,8 +117,8 @@ set `image.digest=sha256:...`; a digest takes precedence over `image.tag`.
 
 ## Opt-in enterprise preview and durable state
 
-Enterprise integrations are **preview, disabled by default, and not
-live-qualified**. A chart value is not a promise that an older image consumes
+Enterprise integrations are **preview and not live-qualified**. Each is disabled
+by default except topology-aware capacity (`csi.storageCapacity`). A chart value is not a promise that an older image consumes
 the corresponding variable. Use a release image with the documented runtime
 wiring and qualify the exact Core/Kubernetes deployment before production use.
 The principal values are:

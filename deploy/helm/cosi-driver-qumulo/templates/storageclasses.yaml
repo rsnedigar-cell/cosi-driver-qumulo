@@ -15,7 +15,8 @@ parameters:
   {{- if .Values.csi.enterprise.multiArray.enabled }}
   # Multi-array provisioning picks the array by endpoint. Always set it:
   # StorageClass parameters cannot be changed once a second array is added.
-  endpoint: {{ .Values.qumulo.endpoint | quote }}
+  # The REST port is included if another trusted array has the same host.
+  endpoint: {{ include "cosi-driver-qumulo.storageClassEndpoint" . | quote }}
   {{- end }}
   basePath: {{ .Values.csi.basePath | quote }}
   allowedNetworks: {{ join "," .Values.csi.allowedNetworks | quote }}
@@ -48,7 +49,8 @@ parameters:
   {{- if .Values.csi.enterprise.multiArray.enabled }}
   # Multi-array provisioning picks the array by endpoint. Always set it:
   # StorageClass parameters cannot be changed once a second array is added.
-  endpoint: {{ .Values.qumulo.endpoint | quote }}
+  # The REST port is included if another trusted array has the same host.
+  endpoint: {{ include "cosi-driver-qumulo.storageClassEndpoint" . | quote }}
   {{- end }}
   basePath: {{ .Values.csi.basePath | quote }}
   allowedNetworks: {{ join "," .Values.csi.allowedNetworks | quote }}

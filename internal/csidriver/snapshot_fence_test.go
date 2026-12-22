@@ -62,7 +62,7 @@ type failingListStore struct {
 	*MemoryFenceStore
 }
 
-func (failingListStore) ListVolumeSnapshots(context.Context, string) ([]qumulo.Snapshot, error) {
+func (failingListStore) ListVolumeSnapshots(context.Context, string, string) ([]qumulo.Snapshot, error) {
 	return nil, errors.New("core listing unavailable")
 }
 
@@ -718,7 +718,7 @@ type snapshotAppearingFenceStore struct {
 }
 
 func (s *snapshotAppearingFenceStore) seedAfterFenceWrite(key string, err error) {
-	if err != nil || s.seeded || key != volumeFenceKey(s.dirID) {
+	if err != nil || s.seeded || key != volumeFenceKey("", s.dirID) {
 		return
 	}
 	s.seeded = true

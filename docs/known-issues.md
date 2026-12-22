@@ -40,7 +40,8 @@ production ready. The persistence and HA restrictions below are mandatory.
 
 ## Enterprise preview persistence and HA
 
-- **Every enterprise integration is opt-in.** Default values do not enable
+- **Every enterprise integration except storage capacity is opt-in.**
+  `csi.storageCapacity` defaults to `true`. Default values do not enable
   journal, dataset, grant rotation, off-filesystem grants, guardrails, audit,
   tracing, multi-array, floating-IP, or showback behavior. Enabling a value is
   not a live support statement; qualify the exact image, Core build, Kubernetes version,
@@ -69,9 +70,12 @@ production ready. The persistence and HA restrictions below are mandatory.
 - **The default CSI state volume is scratch.** Without enterprise local state,
   `/var/lib/qumulo-csi` is a bounded writable `emptyDir` so the read-only root
   filesystem remains functional. It is private to each controller pod and holds
-  only [snapshot fence records](#snapshot-fence-state) and floating-IP choices,
-  never journal, dataset, grant, or audit state. Moving from scratch to a PVC is
-  an intentional migration, not an automatic state transfer.
+  only [snapshot fence records](#snapshot-fence-state), floating-IP choices and
+  handle records, never journal, dataset, grant, or audit state. A handle record
+  keeps the volume ID that was issued for a volume, so that a repeated
+  `CreateVolume` returns the same one even if the signing key or the showback
+  setting has changed since. Moving from scratch to a PVC is an intentional
+  migration, not an automatic state transfer.
 - **Capacity publication is conditional on runtime support.**
   `csi.storageCapacity=true` aligns `CSIDriver.spec.storageCapacity`,
   external-provisioner `--enable-capacity=true`, and `csistoragecapacities`
@@ -325,6 +329,11 @@ The array therefore decides. Before the record of a finished snapshot can block
 if it is gone. If the array cannot answer, `DeleteVolume` fails and is retried.
 `DeleteVolume` also lists the volume's snapshots on the array before it claims
 the volume and again after, and `CreateSnapshot` refuses a claimed volume.
+
+In multi-array mode every record belongs to one array. Arrays number their
+directories and snapshots independently, so equal IDs on two arrays are common;
+they do not block or release each other. The same snapshot name can be used once
+per array.
 
 Two gaps remain while records are private to each replica:
 

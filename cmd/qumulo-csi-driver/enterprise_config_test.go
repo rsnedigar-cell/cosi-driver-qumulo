@@ -3,9 +3,11 @@ package main
 import (
 	"flag"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/csidriver"
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/observability"
 )
 
@@ -112,6 +114,41 @@ func TestCSIEnterpriseConfigFlagsOverrideEnvironment(t *testing.T) {
 	if !cfg.enableJournal || cfg.journalRemoteDir != "/journal" || cfg.otlpEndpoint != "https://flag-otel.example.com" ||
 		!cfg.policyIfMatchVerified || len(cfg.floatingIPs) != 1 || cfg.floatingIPs[0] != "198.51.100.20" {
 		t.Fatalf("CSI enterprise flags not applied: %+v", cfg)
+	}
+}
+
+func TestCSIFloatingIPsFlagReachesTheDriver(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+		want []string
+	}{
+		{name: "unset"},
+		{name: "environment", env: "192.0.2.10, 2001:db8::10", want: []string{"192.0.2.10", "2001:db8::10"}},
+		{name: "flag", args: []string{"--floating-ips", "198.51.100.20,198.51.100.21"}, want: []string{"198.51.100.20", "198.51.100.21"}},
+		{name: "flag over environment", env: "192.0.2.10", args: []string{"--floating-ips=198.51.100.20"}, want: []string{"198.51.100.20"}},
+		{name: "empty flag over environment", env: "192.0.2.10", args: []string{"--floating-ips="}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearCSIEnterpriseEnv(t)
+			t.Setenv(envCSIFloatingIPs, tc.env)
+			enterprise := csiEnterpriseConfigFromEnv()
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			enterprise.bindFlags(fs)
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			if err := enterprise.validate(false); err != nil {
+				t.Fatal(err)
+			}
+			cfg := csidriver.ConfigFromEnv("test")
+			enterprise.applyTo(&cfg)
+			if !slices.Equal(cfg.FloatingIPs, tc.want) {
+				t.Fatalf("driver floating IPs = %v, want %v", cfg.FloatingIPs, tc.want)
+			}
+		})
 	}
 }
 

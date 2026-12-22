@@ -305,10 +305,11 @@ The chart enforces these persistence rules:
   the array-side journal; this configuration is not itself a failover proof.
 - Without enterprise local state, `/var/lib/qumulo-csi` is a bounded writable
   `emptyDir` required by the read-only root filesystem. It is private to each
-  controller pod and holds only snapshot fence records and floating-IP choices;
-  see [Snapshot fence state](known-issues.md#snapshot-fence-state). It is
-  scratch, not durable enterprise state. The chart does not migrate it to a PVC
-  or back up either location.
+  controller pod and holds only snapshot fence records, floating-IP choices and
+  handle records; see
+  [Enterprise preview persistence and HA](known-issues.md#enterprise-preview-persistence-and-ha).
+  It is scratch, not durable enterprise state. The chart does not migrate it to
+  a PVC or back up either location.
 
 `csi.storageCapacity=true` aligns `CSIDriver.spec.storageCapacity`, the
 external-provisioner `--enable-capacity=true` argument, and
@@ -363,7 +364,9 @@ volumes that depend on it. A change to the list restarts both workloads. The
 list holds no credentials.
 
 Rendering fails when the list is empty or lacks the array at `qumulo.endpoint`,
-and when the mode is combined with `csi.allowUnverifiedNodeHandles`, with
+when two entries have the same `arrayID` or the same REST address (host and
+port, in any spelling), and when a port is not from 1 through 65535. It also
+fails when the mode is combined with `csi.allowUnverifiedNodeHandles`, with
 `csi.floatingIPs`, or with snapshots and a `"*"` tenant.
 
 Before you enable it:
@@ -372,19 +375,23 @@ Before you enable it:
   name no array, so the driver refuses them in this mode, including for
   deletion.
 - **Create a StorageClass for each additional array** and set its `endpoint`
-  parameter. The bundled classes use the array at `qumulo.endpoint`. On an
-  existing release, delete the bundled classes first: they gain that parameter,
-  and Kubernetes does not allow StorageClass parameters to change.
+  parameter. If two arrays have the same host on different REST ports, include
+  the port, for example `qumulo.example.com:9443`; the host alone selects
+  neither. The bundled classes use the array at `qumulo.endpoint` and add its
+  port in that case. On an existing release, delete the bundled classes before
+  you enable the mode, or before you add an array with the same host: their
+  `endpoint` changes, and Kubernetes does not allow StorageClass parameters to
+  change.
 - **Plan the credentials.** The controller uses its mounted Secret and CA for
   every array. A StorageClass can name other Secrets for its array, but the
   shipped RBAC does not let the CSI sidecars read Secrets, so you must grant
   that access yourself.
-- **Set `csi.storageCapacity=false`.** `GetCapacity` fails for StorageClasses in
-  this mode, so pods that use a `WaitForFirstConsumer` class would not be
-  scheduled.
-- **Do not rely on `ListSnapshots`.** It covers only the array at
-  `qumulo.endpoint` and returns IDs that the driver refuses in this mode.
-  Creating, restoring and deleting snapshots uses the right array.
+- **Set `csi.storageCapacity=false` yourself.** It defaults to `true`, and
+  enabling multi-array mode does not change it. `GetCapacity` fails for
+  StorageClasses in this mode, so pods that use a `WaitForFirstConsumer` class
+  would not be scheduled.
+- **Expect snapshot listings to need every array.** See
+  [Snapshots and ListSnapshots](#snapshots-and-listsnapshots).
 
 ### Floating-IP pool
 
@@ -392,7 +399,9 @@ Before you enable it:
 one for each new volume, which spreads volumes across the pool, and signs it
 into the volume ID. Nodes then mount that address. Both sides need the list, so
 the chart sets `QUMULO_CSI_FLOATING_IPS` on the controller and on every node. If
-an entry is not an IP address, neither starts.
+an entry is not an IPv4 or IPv6 address, for example a hostname, rendering
+fails, and the driver does not start with such a list. Without the chart you can
+also pass `--floating-ips`, which overrides the variable.
 
 - Volumes created before you set the pool keep using the static data server:
   `csi.dataServer`, or the `qumulo.endpoint` host if that is empty. Nodes accept
@@ -428,6 +437,14 @@ Treat the numbers as approximate:
 
 For live usage of each mounted volume, use kubelet's `kubelet_volume_stats_*`
 metrics. Nodes supply them through `GET_VOLUME_STATS`, which is always on.
+
+You can turn showback on or off at any time. It does not change what the driver
+compares when a `CreateVolume` is repeated, so provisioning that is in progress
+continues. Volumes that were provisioned while showback was off are not counted,
+even if they are expanded later.
+
+Without the CSI driver (`csi.enabled=false`) nothing collects these series, and
+the chart renders no showback alerts, panel or scrape settings.
 
 The chart's ServiceMonitor keeps the `namespace` label of these series. If you
 scrape with your own configuration, set `honor_labels: true`; otherwise
@@ -816,8 +833,15 @@ record, support filtering by `snapshot_id` or `source_volume_id`, and
 paginate with opaque tokens. Listing with snapshots disabled returns
 `Unimplemented`, and the disabled controller advertises no snapshot
 capabilities; `DeleteSnapshot` alone stays available to clean up snapshots
-taken earlier. In [multi-array mode](#multi-array-mode) a listing covers only
-the array at `qumulo.endpoint`, and the driver refuses the IDs it returns.
+taken earlier.
+
+In [multi-array mode](#multi-array-mode) an unfiltered listing covers every
+trusted array, one after the other in `arrayID` order, and pages continue from
+one array to the next. A `snapshot_id` or `source_volume_id` filter reads only
+the array that the ID was issued for. The returned IDs are the ones that
+`CreateSnapshot` issued. If one array cannot be read, an unfiltered listing fails
+instead of returning fewer snapshots. It also refuses credentials from a request
+Secret with `InvalidArgument`, because they would be sent to every array.
 
 Cloning, group snapshots, snapshot expiry/scheduling, raw
 block volumes, Windows node mounting, tenant-aware preview APIs, and volume

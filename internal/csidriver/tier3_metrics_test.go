@@ -34,7 +34,7 @@ func TestNodeAndAllModesServeMetricsAndHealthz(t *testing.T) {
 			state := filepath.Join(root, "state")
 			cfg := Config{
 				Name: DefaultDriverName, Version: "test", Mode: mode, NodeID: "node-a",
-				Address: "unix://" + filepath.Join(root, "csi.sock"),
+				Address:  "unix://" + filepath.Join(root, "csi.sock"),
 				Endpoint: "q.example", DataServer: "q-data.example", RESTPort: "8000",
 				KubeletRoot: root, StateDir: state, BasePath: "/k8s",
 				HandleKey: testHandleKey, MetricsAddress: addr,
