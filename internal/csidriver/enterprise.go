@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -28,12 +29,15 @@ const (
 // tests, or a command that owns a richer fact/inventory provider. Supplying a
 // module is itself an opt-in; nil options preserve the legacy driver behavior.
 type EnterpriseOptions struct {
-	JournalStore   journal.Store
-	DatasetBackend dataset.DatasetBackend
-	DatasetStore   dataset.BindingStore
-	Guardrails     *policy.GuardrailEngine
-	AuditLogger    *policy.AuditLogger
-	Tracer         *observability.Tracer
+	JournalStore       journal.Store
+	SnapshotFenceStore SnapshotFenceStore
+	IdentityResolver   *NamespaceIdentityResolver
+	CapacityProbe      ClusterCapacityProbe
+	DatasetBackend     dataset.DatasetBackend
+	DatasetStore       dataset.BindingStore
+	Guardrails         *policy.GuardrailEngine
+	AuditLogger        *policy.AuditLogger
+	Tracer             *observability.Tracer
 	// NegotiatedTLSVersion optionally supplies a live handshake probe for
 	// guardrail tests or embedders. Nil uses the driver's real TLS dialer.
 	NegotiatedTLSVersion func(context.Context) (string, error)
@@ -46,6 +50,7 @@ type enterpriseRuntime struct {
 	journalReconciler *journal.OrphanReconciler
 	journalOwner      string
 	journalLease      time.Duration
+	identityResolver  *NamespaceIdentityResolver
 	datasetBinder     *dataset.Binder
 	guardrails        *policy.GuardrailEngine
 	audit             *policy.AuditLogger
@@ -55,13 +60,14 @@ type enterpriseRuntime struct {
 
 func newEnterpriseRuntime(d *Driver, opts EnterpriseOptions) *enterpriseRuntime {
 	r := &enterpriseRuntime{
-		journalStore:  opts.JournalStore,
-		journalOwner:  "csi-" + newRestoreOwnerToken(),
-		journalLease:  defaultJournalLeaseDuration,
-		guardrails:    opts.Guardrails,
-		audit:         opts.AuditLogger,
-		tracer:        opts.Tracer,
-		negotiatedTLS: opts.NegotiatedTLSVersion,
+		journalStore:     opts.JournalStore,
+		journalOwner:     "csi-" + newRestoreOwnerToken(),
+		journalLease:     defaultJournalLeaseDuration,
+		identityResolver: opts.IdentityResolver,
+		guardrails:       opts.Guardrails,
+		audit:            opts.AuditLogger,
+		tracer:           opts.Tracer,
+		negotiatedTLS:    opts.NegotiatedTLSVersion,
 	}
 	if r.negotiatedTLS == nil {
 		r.negotiatedTLS = d.probeNegotiatedTLSVersion
@@ -69,6 +75,18 @@ func newEnterpriseRuntime(d *Driver, opts EnterpriseOptions) *enterpriseRuntime 
 	setErr := func(err error) {
 		if err != nil && r.initErr == nil {
 			r.initErr = err
+		}
+	}
+	if r.journalStore == nil && d.cfg.JournalEnabled && d.cfg.JournalRemoteDir == "" && d.controllerEnabled() {
+		stateDir := filepath.Clean(strings.TrimSpace(d.cfg.StateDir))
+		if !filepath.IsAbs(stateDir) || stateDir == string(filepath.Separator) {
+			setErr(fmt.Errorf("local CSI journal requires an absolute, non-root persistent state directory"))
+		} else {
+			store, err := journal.NewLocalStore(filepath.Join(stateDir, "journal"))
+			setErr(err)
+			if err == nil {
+				r.journalStore = store
+			}
 		}
 	}
 	if r.tracer == nil && d.cfg.TracingEnabled {
@@ -121,6 +139,13 @@ func newEnterpriseRuntime(d *Driver, opts EnterpriseOptions) *enterpriseRuntime 
 		}
 	}
 	return r
+}
+
+func (d *Driver) namespaceIdentityResolver() *NamespaceIdentityResolver {
+	if d == nil || d.enterprise == nil {
+		return nil
+	}
+	return d.enterprise.identityResolver
 }
 
 // DatasetBinder returns the configured real dataset binder, or nil when the

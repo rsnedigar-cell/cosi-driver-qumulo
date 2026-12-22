@@ -52,12 +52,15 @@ type Config struct {
 	CAFile                 string
 	InsecureSkipTLSVerify  bool
 	DefaultAllowedNetworks []string
-	StateDir               string
-	KubeletRoot            string
-	HandleKeyFile          string
-	HandleKey              []byte
-	HandleKeyID            string
-	HandleVerifyPubKey     []byte
+	// FloatingIPs optionally constrains published data-plane endpoints to a
+	// fixed pool. The selected address is signed into every volume handle.
+	FloatingIPs        []string
+	StateDir           string
+	KubeletRoot        string
+	HandleKeyFile      string
+	HandleKey          []byte
+	HandleKeyID        string
+	HandleVerifyPubKey []byte
 	// HandleVerifyPubKeyExplicit records whether HandleVerifyPubKey came
 	// from operator configuration (env/flag/file) rather than being derived
 	// from HandleKey. An auto-derived key must never mask an HMAC mismatch.
@@ -94,6 +97,9 @@ type Config struct {
 	// Qumulo filesystem so controller replicas recover the same intents; the
 	// remaining durable paths must be on persistent, private volumes supplied
 	// by the deployment.
+	// JournalEnabled opts into a durable local intent journal below StateDir.
+	// JournalRemoteDir, when set, selects the existing remote journal instead.
+	JournalEnabled        bool
 	JournalRemoteDir      string
 	DatasetEnabled        bool
 	DatasetStateDir       string
@@ -105,6 +111,7 @@ type Config struct {
 	TracingEnabled        bool
 	TraceExporter         string
 	ShowbackEnabled       bool
+	CapacityProbeEnabled  bool
 	PolicyIfMatchVerified bool
 	// SnapshotsEnabled gates CSI snapshot support as one unit: capability
 	// advertisement, CreateSnapshot, ListSnapshots, restore from a snapshot
@@ -170,6 +177,7 @@ func ConfigFromEnv(version string) Config {
 		CAFile:                     strings.TrimSpace(os.Getenv("QUMULO_CA_FILE")),
 		InsecureSkipTLSVerify:      envBool("QUMULO_INSECURE_SKIP_TLS_VERIFY", false),
 		DefaultAllowedNetworks:     splitList(os.Getenv("QUMULO_CSI_ALLOWED_NETWORKS")),
+		FloatingIPs:                splitList(os.Getenv("QUMULO_CSI_FLOATING_IPS")),
 		StateDir:                   firstEnv("QUMULO_CSI_STATE_DIR", "/var/lib/qumulo-csi"),
 		KubeletRoot:                firstEnv("KUBELET_ROOT_DIR", "/var/lib/kubelet"),
 		HandleKeyFile:              handleKeyFile,
@@ -191,6 +199,7 @@ func ConfigFromEnv(version string) Config {
 		MultiArrayEnabled:          envBool("QUMULO_CSI_ENABLE_MULTI_ARRAY", false),
 		DebugReflection:            envBool("QUMULO_CSI_DEBUG_REFLECTION", false),
 		MetricsAddress:             strings.TrimSpace(os.Getenv("QUMULO_CSI_METRICS_ADDRESS")),
+		JournalEnabled:             envBool("QUMULO_CSI_ENABLE_JOURNAL", false),
 		JournalRemoteDir:           strings.TrimSpace(os.Getenv("QUMULO_CSI_JOURNAL_REMOTE_DIR")),
 		DatasetEnabled:             envBool("QUMULO_CSI_ENABLE_DATASET", false),
 		DatasetStateDir:            strings.TrimSpace(os.Getenv("QUMULO_CSI_DATASET_STATE_DIR")),
@@ -202,6 +211,7 @@ func ConfigFromEnv(version string) Config {
 		TracingEnabled:             envBool("QUMULO_CSI_ENABLE_TRACING", false),
 		TraceExporter:              firstEnv("QUMULO_CSI_TRACE_EXPORTER", "otlp"),
 		ShowbackEnabled:            envBool("QUMULO_CSI_ENABLE_SHOWBACK", false),
+		CapacityProbeEnabled:       envBool("QUMULO_CSI_ENABLE_CAPACITY", true),
 		PolicyIfMatchVerified:      envBool("QUMULO_POLICY_IF_MATCH_VERIFIED", false),
 		RestoreTimeout:             DefaultRestoreTimeout,
 	}
@@ -235,9 +245,9 @@ func ConfigFromEnv(version string) Config {
 		cfg.HandleVerifyPubKeys = append(cfg.HandleVerifyPubKeys, pub)
 	}
 	for _, key := range []string{
-		"QUMULO_CSI_ENABLE_DATASET", "QUMULO_CSI_ENABLE_GUARDRAILS",
+		"QUMULO_CSI_ENABLE_JOURNAL", "QUMULO_CSI_ENABLE_DATASET", "QUMULO_CSI_ENABLE_GUARDRAILS",
 		"QUMULO_CSI_ENABLE_AUDIT", "QUMULO_CSI_ENABLE_TRACING",
-		"QUMULO_CSI_ENABLE_SHOWBACK", "QUMULO_POLICY_IF_MATCH_VERIFIED", "QUMULO_CSI_ENABLE_MULTI_ARRAY",
+		"QUMULO_CSI_ENABLE_SHOWBACK", "QUMULO_CSI_ENABLE_CAPACITY", "QUMULO_POLICY_IF_MATCH_VERIFIED", "QUMULO_CSI_ENABLE_MULTI_ARRAY",
 	} {
 		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
 			if _, err := strconv.ParseBool(raw); err != nil {
@@ -283,8 +293,10 @@ func ConfigFromEnv(version string) Config {
 		cfg.InsecureSkipTLSVerify = false
 		cfg.DefaultAllowedNetworks = nil
 		cfg.SnapshotsEnabled = false
+		cfg.JournalEnabled = false
 		cfg.JournalRemoteDir = ""
 		cfg.DatasetEnabled = false
+		cfg.CapacityProbeEnabled = false
 		cfg.GuardrailsEnabled = false
 		cfg.AuditEnabled = false
 		cfg.PolicyIfMatchVerified = false
@@ -481,6 +493,17 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	if len(c.FloatingIPs) > 0 {
+		if c.MultiArrayEnabled {
+			return fmt.Errorf("QUMULO_CSI_FLOATING_IPS currently requires single-array mode; configure floating addresses in each trusted array's dataServers instead")
+		}
+		if c.Mode != "node" && strings.TrimSpace(c.StateDir) == "" {
+			return fmt.Errorf("QUMULO_CSI_FLOATING_IPS requires a persistent QUMULO_CSI_STATE_DIR on controllers")
+		}
+		if _, err := NewFloatingIPSelector(c.FloatingIPs); err != nil {
+			return fmt.Errorf("QUMULO_CSI_FLOATING_IPS: %w", err)
+		}
+	}
 	if c.RestoreTimeout == 0 {
 		c.RestoreTimeout = DefaultRestoreTimeout
 	}
@@ -495,8 +518,10 @@ func (c *Config) Validate() error {
 		c.InsecureSkipTLSVerify = false
 		c.DefaultAllowedNetworks = nil
 		c.SnapshotsEnabled = false
+		c.JournalEnabled = false
 		c.JournalRemoteDir = ""
 		c.DatasetEnabled = false
+		c.CapacityProbeEnabled = false
 		c.GuardrailsEnabled = false
 		c.AuditEnabled = false
 		c.PolicyIfMatchVerified = false
@@ -601,6 +626,13 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("kubelet root and CSI state directory must be absolute, non-root Linux paths")
 		}
 	}
+	if c.JournalEnabled && c.JournalRemoteDir == "" {
+		stateDir := path.Clean(strings.TrimSpace(c.StateDir))
+		if !strings.HasPrefix(stateDir, "/") || stateDir == "/" {
+			return fmt.Errorf("QUMULO_CSI_ENABLE_JOURNAL requires an absolute, non-root persistent QUMULO_CSI_STATE_DIR")
+		}
+		c.StateDir = stateDir
+	}
 	if c.JournalRemoteDir != "" {
 		journalDir, err := validatedVolumePath("QUMULO_CSI_JOURNAL_REMOTE_DIR", c.JournalRemoteDir, false)
 		if err != nil {
@@ -694,8 +726,14 @@ type volumeOptions struct {
 	SMBAccessBasedEnum   bool
 	SMBAllowAllUsers     bool
 	SMBTrustee           qumulo.Identity
-	RequestedCapacity    int64
-	CapacityLimit        int64
+	// Namespace and NamespaceUID bind an optional resolved identity to the
+	// immutable claim and signed handle. Identity is runtime-only plan data.
+	Namespace         string
+	NamespaceUID      string
+	Identity          *MountIdentityPlan
+	SMBFileMode       string
+	RequestedCapacity int64
+	CapacityLimit     int64
 	// ContentSource is the canonical snapshot identity of a restore request.
 	// It is part of the immutable specification fingerprint, so a retry with
 	// a different (or no) source conflicts before any mutation. Nil keeps the

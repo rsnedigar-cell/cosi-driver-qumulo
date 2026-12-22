@@ -36,6 +36,9 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := d.verifyFloatingIPHandle(h); err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
 	if err := validateVolumeCapabilities(h.Protocol, []*csi.VolumeCapability{req.GetVolumeCapability()}); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -83,6 +86,9 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := d.verifyFloatingIPHandle(h); err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
 	if err := validateVolumeCapabilities(h.Protocol, []*csi.VolumeCapability{req.GetVolumeCapability()}); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -91,6 +97,10 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	}
 	if len(req.GetVolumeContext()) > 0 && !volumeContextCompatible(req.GetVolumeContext(), volumeContextForHandle(h)) {
 		return nil, status.Error(codes.InvalidArgument, "volume context does not match the signed volume handle")
+	}
+	identityPlan, err := d.resolveNodeMountIdentity(ctx, req, h)
+	if err != nil {
+		return nil, err
 	}
 	publishFingerprint, err := nodePublishFingerprint(req)
 	if err != nil {
@@ -142,13 +152,30 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 			base = append(base, "seal")
 		}
 	}
+	if identityPlan != nil {
+		switch h.Protocol {
+		case protocolNFS:
+			for i, option := range base {
+				if option == "sec=sys" {
+					base[i] = "sec=" + identityPlan.NFSSecFlavor
+				}
+			}
+		case protocolSMB:
+			// Resolver-owned identity cannot be overridden by StorageClass or
+			// kubelet mount flags.
+			if err := rejectControlledMountOptions(flags, "uid", "gid", "file_mode", "dir_mode"); err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+			base = append(base, identityPlan.SMBMountOptions...)
+		}
+	}
 
 	record, mounted, err := d.mounter.Lookup(ctx, req.GetTargetPath())
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if mounted {
-		if err := validateExistingMount(h, record, req.GetReadonly(), flags); err != nil {
+		if err := validateExistingMountWithIdentity(h, record, req.GetReadonly(), flags, identityPlan); err != nil {
 			return nil, status.Errorf(codes.AlreadyExists, "target is already mounted incompatibly: %v", err)
 		}
 		persistedFingerprint, err := readPublishState(d.cfg, req.GetTargetPath())
@@ -162,6 +189,9 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 			return nil, status.Error(codes.AlreadyExists, "target is already mounted with different publish arguments")
 		}
 		targetState.publishFingerprint = publishFingerprint
+		if err := d.recordFloatingIPPublication(req.GetVolumeId(), h); err != nil {
+			return nil, status.Error(codes.Internal, "record verified floating-IP publication: "+err.Error())
+		}
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
 	targetState.publishFingerprint = ""
@@ -196,7 +226,7 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	if err != nil || !mounted {
 		verificationErr = fmt.Errorf("verify mounted volume: mounted=%t error=%v", mounted, err)
 		code = codes.Internal
-	} else if err := validateExistingMount(h, record, req.GetReadonly(), flags); err != nil {
+	} else if err := validateExistingMountWithIdentity(h, record, req.GetReadonly(), flags, identityPlan); err != nil {
 		verificationErr = fmt.Errorf("mounted volume failed verification: %w", err)
 	}
 	if verificationErr != nil {
@@ -207,6 +237,9 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 		}
 		targetState.publishFingerprint = ""
 		return nil, status.Error(code, verificationErr.Error())
+	}
+	if err := d.recordFloatingIPPublication(req.GetVolumeId(), h); err != nil {
+		return nil, status.Error(codes.Internal, "record verified floating-IP publication: "+err.Error())
 	}
 	return &csi.NodePublishVolumeResponse{}, nil
 }
@@ -278,9 +311,13 @@ func (d *Driver) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRe
 	// Network filesystems are published directly; STAGE_UNSTAGE and node-side
 	// expansion are intentionally not advertised. Volume stats are served by
 	// statfs on the published target and verified against mountinfo.
-	return &csi.NodeGetCapabilitiesResponse{Capabilities: []*csi.NodeServiceCapability{
+	capabilities := []*csi.NodeServiceCapability{
 		{Type: &csi.NodeServiceCapability_Rpc{Rpc: &csi.NodeServiceCapability_RPC{Type: csi.NodeServiceCapability_RPC_GET_VOLUME_STATS}}},
-	}}, nil
+	}
+	if d.namespaceIdentityResolver() != nil {
+		capabilities = append(capabilities, NodeCapabilitiesAdvertisingVolumeMountGroup()...)
+	}
+	return &csi.NodeGetCapabilitiesResponse{Capabilities: capabilities}, nil
 }
 
 func (d *Driver) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
@@ -292,6 +329,41 @@ func (d *Driver) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.Nod
 
 func (d *Driver) NodeExpandVolume(context.Context, *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "network filesystem volumes do not require node-side expansion")
+}
+
+func (d *Driver) resolveNodeMountIdentity(ctx context.Context, req *csi.NodePublishVolumeRequest, h volumeHandle) (*MountIdentityPlan, error) {
+	resolver := d.namespaceIdentityResolver()
+	if resolver == nil {
+		return nil, nil
+	}
+	if h.Namespace == "" || h.NamespaceUID == "" {
+		return nil, status.Error(codes.FailedPrecondition, "volume handle has no signed namespace identity")
+	}
+	plan, err := resolver.ResolveVolumeMountGroupForVolume(ctx, h.Namespace, h.NamespaceUID, req.GetVolumeId(), req.GetVolumeCapability().GetMount().GetVolumeMountGroup(), h.Protocol)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "resolve volume mount group: "+err.Error())
+	}
+	return plan, nil
+}
+
+func (d *Driver) verifyFloatingIPHandle(h volumeHandle) error {
+	if d == nil || d.floatingIPs == nil {
+		return nil
+	}
+	if !d.floatingIPs.AcceptsExistingMountSource(h.Server) {
+		return fmt.Errorf("published volume endpoint is outside the configured floating-IP pool")
+	}
+	return nil
+}
+
+func (d *Driver) recordFloatingIPPublication(volumeID string, h volumeHandle) error {
+	if d == nil || d.floatingIPs == nil {
+		return nil
+	}
+	if err := d.verifyFloatingIPHandle(h); err != nil {
+		return err
+	}
+	return d.floatingIPs.RecordSelection(volumeID, d.cfg.NodeID, h.Server)
 }
 
 func mountSource(h volumeHandle) string {
@@ -333,6 +405,7 @@ type nodePublishFingerprintData struct {
 	AccessMode        int32    `json:"accessMode"`
 	MountFlags        []string `json:"mountFlags"`
 	ReadOnly          bool     `json:"readOnly"`
+	VolumeMountGroup  string   `json:"volumeMountGroup,omitempty"`
 	PublishContext    []string `json:"publishContext"`
 	VolumeContext     []string `json:"volumeContext"`
 }
@@ -349,6 +422,7 @@ func nodePublishFingerprint(req *csi.NodePublishVolumeRequest) (string, error) {
 		AccessMode:        int32(req.GetVolumeCapability().GetAccessMode().GetMode()),
 		MountFlags:        flags,
 		ReadOnly:          req.GetReadonly(),
+		VolumeMountGroup:  req.GetVolumeCapability().GetMount().GetVolumeMountGroup(),
 		PublishContext:    canonicalMapEntries(req.GetPublishContext()),
 		VolumeContext:     canonicalMapEntries(req.GetVolumeContext()),
 	}

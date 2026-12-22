@@ -188,6 +188,10 @@ type storageBackend interface {
 	PrepareRestoreCleanup(ctx context.Context, h volumeHandle, from restoreClaimState) error
 }
 
+type directoryIdentityBackend interface {
+	SetDirectoryIdentity(context.Context, string, string, MountIdentityPlan) (*qumulo.FileAttributes, error)
+}
+
 type qumuloBackend struct {
 	conn    *qumulo.Connection
 	metrics *csiMetrics
@@ -274,6 +278,36 @@ func (b *qumuloBackend) SetDirectoryMode(ctx context.Context, fsPath, id, mode s
 		}
 	}
 	return b.conn.FileAttributes(ctx, fsPath)
+}
+
+// SetDirectoryIdentity applies the resolved namespace plan only after the
+// volume's export/share claim has been won. Synthetic, unprovisioned AuthIDs
+// are never sent as owners; numeric UID/GID is the safe fallback.
+func (b *qumuloBackend) SetDirectoryIdentity(ctx context.Context, fsPath, id string, plan MountIdentityPlan) (*qumulo.FileAttributes, error) {
+	attrs, err := b.conn.FileAttributes(ctx, fsPath)
+	if err != nil || attrs == nil || attrs.ID != id {
+		return nil, fmt.Errorf("%w: directory identity changed before setting namespace ownership", errVolumeIdentityChanged)
+	}
+	owner := strconv.FormatUint(uint64(plan.UID), 10)
+	if plan.AuthIDProvisioned && plan.QumuloIdentity.AuthID != "" {
+		owner = plan.QumuloIdentity.AuthID
+	}
+	group := strconv.FormatUint(uint64(plan.GID), 10)
+	body := map[string]string{"mode": plan.DirectoryMode, "owner": owner, "group": group}
+	if attrs.Mode != body["mode"] || attrs.Owner != owner || attrs.Group != group {
+		if _, err := b.conn.DoJSON(ctx, http.MethodPatch, "/v1/files/"+url.PathEscape(id)+"/info/attributes", nil, nil, body, nil); err != nil {
+			return nil, err
+		}
+	}
+	attrs, err = b.conn.FileAttributes(ctx, fsPath)
+	if err != nil {
+		return nil, err
+	}
+	if attrs == nil || attrs.ID != id || attrs.Mode != plan.DirectoryMode ||
+		(attrs.Owner != "" && attrs.Owner != owner) || (attrs.Group != "" && attrs.Group != group) {
+		return nil, fmt.Errorf("%w: live directory namespace ownership or mode differs after update", errVolumeIdentityChanged)
+	}
+	return attrs, nil
 }
 
 // CheckVolume enforces CSI's name-idempotency rule before creating a
@@ -399,6 +433,10 @@ func (b *qumuloBackend) EnsureQuota(ctx context.Context, fileID string, limit in
 	return b.conn.EnsureQuotaAtLeast(ctx, fileID, limit)
 }
 
+func (b *qumuloBackend) GetQuota(ctx context.Context, fileID string) (*qumulo.Quota, error) {
+	return b.conn.GetQuota(ctx, fileID)
+}
+
 func (b *qumuloBackend) EnsureNFS(ctx context.Context, opts volumeOptions) (storageResource, error) {
 	description, err := claimDescription(opts)
 	if err != nil {
@@ -424,6 +462,20 @@ func (b *qumuloBackend) EnsureNFS(ctx context.Context, opts volumeOptions) (stor
 		desired.Restrictions[0].UserMapping = qumulo.NFSMapRoot
 		desired.Restrictions[0].MapToUser = &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: opts.NFSAnonymousUID}
 		desired.Restrictions[0].MapToGroup = &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: opts.NFSAnonymousGID}
+	}
+	if plan := opts.Identity; plan != nil {
+		restriction := &desired.Restrictions[0]
+		if plan.NFSSecFlavor == "krb5p" {
+			restriction.RequiredAuthenticationMode = qumulo.NFSAuthKRB5P
+		} else {
+			restriction.RequiredAuthenticationMode = qumulo.NFSAuthNone
+		}
+		restriction.UserMapping = qumulo.NFSMapAll
+		restriction.MapToUser = &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityUID, IDValue: strconv.FormatUint(uint64(plan.UID), 10)}
+		restriction.MapToGroup = &qumulo.NFSIdentity{IDType: qumulo.NFSIdentityGID, IDValue: strconv.FormatUint(uint64(plan.GID), 10)}
+		if plan.AuthSysAuthorized && len(plan.AuthSysTrustedClients) > 0 {
+			restriction.HostRestrictions = append([]string(nil), plan.AuthSysTrustedClients...)
+		}
 	}
 	for attempt := 0; ; attempt++ {
 		export, _, err := b.conn.ClaimNFSExport(ctx, desired, false)
@@ -465,6 +517,18 @@ func (b *qumuloBackend) EnsureSMB(ctx context.Context, opts volumeOptions) (stor
 	if !opts.AllowAllHosts {
 		networkPermissions[0].AddressRanges = append([]string(nil), opts.AllowedNetworks...)
 	}
+	fileMode := opts.SMBFileMode
+	if fileMode == "" {
+		fileMode = "0666"
+	}
+	shareDirectoryMode := opts.DirectoryMode
+	if opts.Identity != nil {
+		if parsed, err := strconv.ParseUint(opts.DirectoryMode, 8, 32); err == nil {
+			// SMB create modes accept only permission bits; setgid is applied to
+			// the filesystem directory itself, not emitted in this share field.
+			shareDirectoryMode = fmt.Sprintf("%04o", parsed&0o777)
+		}
+	}
 	desired := qumulo.SMBShareRequest{
 		ShareName:   opts.ResourceName,
 		FSPath:      opts.FSPath,
@@ -476,8 +540,8 @@ func (b *qumuloBackend) EnsureSMB(ctx context.Context, opts volumeOptions) (stor
 		}},
 		NetworkPermissions:            networkPermissions,
 		AccessBasedEnumerationEnabled: opts.SMBAccessBasedEnum,
-		DefaultFileCreateMode:         "0666",
-		DefaultDirectoryCreateMode:    opts.DirectoryMode,
+		DefaultFileCreateMode:         fileMode,
+		DefaultDirectoryCreateMode:    shareDirectoryMode,
 		BytesPerSector:                "512",
 		RequireEncryption:             opts.SMBRequireEncryption,
 	}
@@ -1079,6 +1143,13 @@ type immutableVolumeSpec struct {
 	SMBAccessBasedEnum   bool            `json:"smbAccessBasedEnumeration,omitempty"`
 	SMBAllowAllUsers     bool            `json:"smbAllowAllUsers,omitempty"`
 	SMBTrustee           qumulo.Identity `json:"smbTrustee,omitempty"`
+	Namespace            string          `json:"namespace,omitempty"`
+	NamespaceUID         string          `json:"namespaceUID,omitempty"`
+	IdentityUID          uint32          `json:"identityUID,omitempty"`
+	IdentityGID          uint32          `json:"identityGID,omitempty"`
+	IdentityAuthID       string          `json:"identityAuthID,omitempty"`
+	NFSSecFlavor         string          `json:"nfsSecFlavor,omitempty"`
+	SMBFileMode          string          `json:"smbFileMode,omitempty"`
 	InitialCapacity      int64           `json:"initialCapacity"`
 	InitialCapacityLimit int64           `json:"initialCapacityLimit,omitempty"`
 	// ContentSource is omitted for plain volumes so their fingerprint, and
@@ -1095,15 +1166,22 @@ func volumeSpecFingerprint(opts volumeOptions) (string, error) {
 		RESTPort: opts.RESTPort, FSPath: opts.FSPath, ResourceName: opts.ResourceName,
 		MountPath: opts.MountPath, SharedResourceName: opts.SharedResourceName, DirectoryMode: opts.DirectoryMode,
 		AllowedNetworks: networks, AllowAllHosts: opts.AllowAllHosts, QuotaEnabled: opts.QuotaEnabled, DeleteData: opts.DeleteData,
+		Namespace: opts.Namespace, NamespaceUID: opts.NamespaceUID,
 		InitialCapacity: opts.RequestedCapacity, InitialCapacityLimit: opts.CapacityLimit,
 		ContentSource: opts.ContentSource,
+	}
+	if plan := opts.Identity; plan != nil {
+		spec.IdentityUID, spec.IdentityGID, spec.NFSSecFlavor = plan.UID, plan.GID, plan.NFSSecFlavor
+		if plan.AuthIDProvisioned {
+			spec.IdentityAuthID = plan.QumuloIdentity.AuthID
+		}
 	}
 	if opts.Protocol == protocolNFS {
 		spec.NFSExportPath, spec.NFSRequirePrivileged, spec.NFSVersion = opts.NFSExportPath, opts.NFSRequirePrivileged, opts.NFSVersion
 		spec.NFSRootSquash, spec.NFSAnonymousUID, spec.NFSAnonymousGID = opts.NFSRootSquash, opts.NFSAnonymousUID, opts.NFSAnonymousGID
 	} else {
 		spec.SMBRequireEncryption, spec.SMBAccessBasedEnum = opts.SMBRequireEncryption, opts.SMBAccessBasedEnum
-		spec.SMBAllowAllUsers, spec.SMBTrustee = opts.SMBAllowAllUsers, opts.SMBTrustee
+		spec.SMBAllowAllUsers, spec.SMBTrustee, spec.SMBFileMode = opts.SMBAllowAllUsers, opts.SMBTrustee, opts.SMBFileMode
 	}
 	raw, err := json.Marshal(spec)
 	if err != nil {

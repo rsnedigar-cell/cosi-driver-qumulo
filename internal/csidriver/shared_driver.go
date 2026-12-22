@@ -139,7 +139,8 @@ func (d *Driver) createSharedVolume(ctx context.Context, backend storageBackend,
 		ResourceName: firstNonEmpty(vol.ExportPath, vol.ShareName), MountPath: vol.SubdirName,
 		SpecFingerprint: fingerprint, QuotaEnabled: opts.QuotaEnabled, DeleteData: opts.DeleteData,
 		NFSVersion: opts.NFSVersion, SMBEncrypted: opts.SMBRequireEncryption,
-		ArrayID: opts.ArrayID, TenantID: opts.TenantID, BoundDirectory: true,
+		ArrayID: opts.ArrayID, TenantID: opts.TenantID,
+		Namespace: opts.Namespace, NamespaceUID: opts.NamespaceUID, BoundDirectory: true,
 	}
 	if err := backend.ValidateVolume(ctx, h); err != nil {
 		return nil, toGRPCError(err)
@@ -152,6 +153,8 @@ func (d *Driver) createSharedVolume(ctx context.Context, backend storageBackend,
 		}
 		d.rememberVolumeHandleID(h, volumeID)
 	}
+	usedBytes := d.showbackVolumeUsage(ctx, backend, vol.DirectoryID)
+	d.recordShowbackVolume(volumeID, opts.Namespace, vol.QuotaBytes, usedBytes)
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
 		VolumeId: volumeID, CapacityBytes: vol.QuotaBytes, VolumeContext: volumeContextForHandle(h),
 	}}, nil

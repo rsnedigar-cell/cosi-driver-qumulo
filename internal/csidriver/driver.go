@@ -34,17 +34,22 @@ type Driver struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedNodeServer
 
-	cfg        Config
-	connector  backendConnector
-	mounter    mounter
-	log        *slog.Logger
-	createMu   sync.Mutex
-	creates    map[string]*createNameLock
-	pending    map[string]string
-	targetMu   sync.Mutex
-	targets    map[string]*nodeTargetLock
-	metrics    *csiMetrics
-	enterprise *enterpriseRuntime
+	cfg            Config
+	connector      backendConnector
+	mounter        mounter
+	log            *slog.Logger
+	createMu       sync.Mutex
+	creates        map[string]*createNameLock
+	pending        map[string]string
+	targetMu       sync.Mutex
+	targets        map[string]*nodeTargetLock
+	metrics        *csiMetrics
+	enterprise     *enterpriseRuntime
+	floatingIPs    *FloatingIPSelector
+	snapshotFences *SnapshotFenceManager
+
+	showbackMu      sync.Mutex
+	showbackVolumes map[string]showbackVolumeContribution
 
 	handleMu      sync.Mutex
 	handleRecords map[string]recordedVolumeHandle
@@ -149,8 +154,38 @@ func NewWithEnterpriseOptions(cfg Config, log *slog.Logger, opts EnterpriseOptio
 		snapshotDeleteWait: 15 * time.Second,
 	}
 	d.enterprise = newEnterpriseRuntime(d, opts)
+	if len(cfg.FloatingIPs) > 0 {
+		var selectorOptions []any
+		if d.controllerEnabled() && strings.TrimSpace(cfg.StateDir) != "" {
+			selectorOptions = append(selectorOptions, WithFloatingIPSelectionFile(filepath.Join(cfg.StateDir, "floating-ip-selections.json")))
+		}
+		selector, err := NewFloatingIPSelector(cfg.FloatingIPs, selectorOptions...)
+		if err != nil && d.enterprise.initErr == nil {
+			d.enterprise.initErr = err
+		}
+		d.floatingIPs = selector
+	}
+	fenceStore := opts.SnapshotFenceStore
+	if fenceStore == nil && d.controllerEnabled() && strings.TrimSpace(cfg.StateDir) != "" {
+		store, err := NewFileFenceStore(filepath.Join(cfg.StateDir, "snapshot-fences"))
+		if err != nil {
+			if d.enterprise.initErr == nil {
+				d.enterprise.initErr = err
+			}
+		} else {
+			fenceStore = store
+		}
+	}
+	if fenceStore != nil {
+		d.snapshotFences = NewSnapshotFenceManager(&driverSnapshotFenceStore{SnapshotFenceStore: fenceStore})
+	}
 	if d.enterprise.journalStore != nil {
 		d.configureJournalReconciler()
+	}
+	if opts.CapacityProbe != nil {
+		d.SetClusterCapacityProbe(opts.CapacityProbe)
+	} else if cfg.CapacityProbeEnabled && d.controllerEnabled() {
+		d.SetClusterCapacityProbe(newQumuloClusterCapacityProbe(d))
 	}
 	if cfg.ShowbackEnabled {
 		d.ShowbackCollector()
@@ -196,6 +231,60 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	})
 }
 
+func (d *Driver) resolveCreateVolumeIdentity(ctx context.Context, req *csi.CreateVolumeRequest, opts *volumeOptions) error {
+	resolver := d.namespaceIdentityResolver()
+	if resolver == nil {
+		if d.cfg.ShowbackEnabled {
+			namespace := strings.TrimSpace(req.GetParameters()["csi.storage.k8s.io/pvc/namespace"])
+			if namespace != "" {
+				if err := validateNamespaceName(namespace); err != nil {
+					return status.Error(codes.InvalidArgument, "showback namespace metadata is invalid: "+err.Error())
+				}
+				opts.Namespace = namespace
+				opts.NamespaceUID = legacyNamespaceUID(namespace)
+			}
+		}
+		return nil
+	}
+	if opts.MountPath != "" {
+		return status.Error(codes.InvalidArgument, "namespace identity requires per-volume provisioning; shared-subdirectory exports have a different identity boundary")
+	}
+	params := req.GetParameters()
+	namespace := strings.TrimSpace(params["csi.storage.k8s.io/pvc/namespace"])
+	if namespace == "" {
+		return status.Error(codes.InvalidArgument, "namespace identity requires csi.storage.k8s.io/pvc/namespace metadata")
+	}
+	namespaceUID := firstNonEmpty(
+		params["csi.storage.k8s.io/pvc/namespaceUID"],
+		params["csi.storage.k8s.io/pvc/namespace/uid"],
+	)
+	plan, err := resolver.ResolveVolumeMountGroupWithUID(ctx, namespace, namespaceUID, "", opts.Protocol)
+	if err != nil {
+		return status.Error(codes.FailedPrecondition, "resolve namespace mount identity: "+err.Error())
+	}
+	opts.Namespace = plan.Namespace
+	opts.NamespaceUID = plan.NamespaceUID
+	opts.Identity = plan
+	opts.DirectoryMode = plan.DirectoryMode
+	if opts.Protocol == protocolSMB {
+		opts.SMBTrustee = plan.SMBTrustee
+		opts.SMBAllowAllUsers = false
+		opts.SMBFileMode = plan.FileMode
+	}
+	return nil
+}
+
+func configureVolumeDirectory(ctx context.Context, backend storageBackend, fsPath, id, legacyMode string, plan *MountIdentityPlan) (*qumulo.FileAttributes, error) {
+	if plan == nil {
+		return backend.SetDirectoryMode(ctx, fsPath, id, legacyMode)
+	}
+	identityBackend, ok := backend.(directoryIdentityBackend)
+	if !ok {
+		return nil, fmt.Errorf("storage backend cannot apply namespace directory ownership")
+	}
+	return identityBackend.SetDirectoryIdentity(ctx, fsPath, id, *plan)
+}
+
 func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest) (response *csi.CreateVolumeResponse, returnErr error) {
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
@@ -223,6 +312,16 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	opts, err := parseVolumeOptions(d.cfg, req.GetName(), req.GetParameters())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := d.resolveCreateVolumeIdentity(ctx, req, &opts); err != nil {
+		return nil, err
+	}
+	if d.floatingIPs != nil {
+		selected, err := d.floatingIPs.Select(req.GetName())
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		opts.Server = selected
 	}
 	if sourceSnap != nil {
 		if !sameEndpoint(sourceSnap.Endpoint, opts.Endpoint) || sourceSnap.RESTPort != opts.RESTPort ||
@@ -393,7 +492,7 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	d.createMu.Lock()
 	delete(d.pending, opts.FSPath)
 	d.createMu.Unlock()
-	configuredAttrs, err := backend.SetDirectoryMode(ctx, opts.FSPath, attrs.ID, opts.DirectoryMode)
+	configuredAttrs, err := configureVolumeDirectory(ctx, backend, opts.FSPath, attrs.ID, opts.DirectoryMode, opts.Identity)
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -436,6 +535,8 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		SMBEncrypted:    opts.SMBRequireEncryption,
 		ArrayID:         opts.ArrayID,
 		TenantID:        opts.TenantID,
+		Namespace:       opts.Namespace,
+		NamespaceUID:    opts.NamespaceUID,
 		BoundDirectory:  true,
 	}
 	if sourceSnap != nil {
@@ -471,6 +572,8 @@ func (d *Driver) createVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: req.GetVolumeContentSource().GetSnapshot().GetSnapshotId()},
 		}}
 	}
+	usedBytes := d.showbackVolumeUsage(ctx, backend, attrs.ID)
+	d.recordShowbackVolume(volumeID, opts.Namespace, capacity, usedBytes)
 	return &csi.CreateVolumeResponse{Volume: vol}, nil
 }
 
@@ -480,7 +583,12 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	})
 }
 
-func (d *Driver) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+func (d *Driver) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (response *csi.DeleteVolumeResponse, returnErr error) {
+	defer func() {
+		if returnErr == nil {
+			d.removeShowbackVolume(req.GetVolumeId())
+		}
+	}()
 	if !d.controllerEnabled() {
 		return nil, status.Error(codes.Unimplemented, "controller service is disabled")
 	}
@@ -505,6 +613,26 @@ func (d *Driver) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
+	var deletionFence *volumeDeletionFence
+	treeDeleteStarted := false
+	treeDeleteTerminal := false
+	if h.DeleteData {
+		ctx, deletionFence, err = d.beginVolumeDeletion(ctx, backend, h.DirectoryID, req.GetVolumeId())
+		if err != nil {
+			return nil, err
+		}
+		if deletionFence != nil {
+			defer func() {
+				if completeErr := deletionFence.finish(treeDeleteStarted, treeDeleteTerminal); completeErr != nil {
+					if returnErr == nil {
+						response, returnErr = nil, FenceErrorToGRPC(completeErr)
+					} else {
+						d.log.Warn("could not complete volume deletion fence", "directory", h.DirectoryID, "err", completeErr)
+					}
+				}
+			}()
+		}
+	}
 	if h.MountPath != "" {
 		if err := d.refuseIfSnapshotsExist(ctx, backend, h.DirectoryID); err != nil {
 			return nil, err
@@ -513,9 +641,11 @@ func (d *Driver) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 		if !ok {
 			return nil, status.Error(codes.FailedPrecondition, "storage backend cannot safely delete a shared-subdirectory volume")
 		}
+		treeDeleteStarted = h.DeleteData
 		if err := shared.DeleteSharedVolume(ctx, h, h.DeleteData); err != nil {
 			return nil, toGRPCError(err)
 		}
+		treeDeleteTerminal = treeDeleteStarted
 		return &csi.DeleteVolumeResponse{}, nil
 	}
 	if !h.DeleteData {
@@ -573,9 +703,11 @@ func (d *Driver) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	if err := d.refuseIfSnapshotsExist(ctx, backend, h.DirectoryID); err != nil {
 		return nil, err
 	}
+	treeDeleteStarted = true
 	if err := backend.TreeDelete(ctx, attrs.ID); err != nil {
 		return nil, toGRPCError(err)
 	}
+	treeDeleteTerminal = true
 	if err := backend.CleanupRestoreStaging(ctx, h); err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -689,6 +821,8 @@ func (d *Driver) controllerExpandVolume(ctx context.Context, req *csi.Controller
 	if limit := req.GetCapacityRange().GetLimitBytes(); limit > 0 && capacity > limit {
 		return nil, status.Errorf(codes.OutOfRange, "current volume capacity %d exceeds requested limit %d", capacity, limit)
 	}
+	usedBytes := d.showbackVolumeUsage(ctx, backend, h.DirectoryID)
+	d.recordShowbackVolume(req.GetVolumeId(), h.Namespace, capacity, usedBytes)
 	return &csi.ControllerExpandVolumeResponse{CapacityBytes: capacity, NodeExpansionRequired: false}, nil
 }
 
@@ -706,6 +840,10 @@ func volumeContextForHandle(h volumeHandle) map[string]string {
 	}
 	if h.MountPath != "" {
 		context["mountPath"] = h.MountPath
+	}
+	if h.Namespace != "" {
+		context["csi.storage.k8s.io/pvc/namespace"] = h.Namespace
+		context["csi.storage.k8s.io/pvc/namespaceUID"] = h.NamespaceUID
 	}
 	return context
 }

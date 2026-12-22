@@ -217,6 +217,10 @@ func validateMountedVolumeIdentity(h volumeHandle, record mountRecord) error {
 }
 
 func validateExistingMount(h volumeHandle, record mountRecord, readOnly bool, requestedFlags []string) error {
+	return validateExistingMountWithIdentity(h, record, readOnly, requestedFlags, nil)
+}
+
+func validateExistingMountWithIdentity(h volumeHandle, record mountRecord, readOnly bool, requestedFlags []string, plan *MountIdentityPlan) error {
 	if err := validateMountedVolumeIdentity(h, record); err != nil {
 		return err
 	}
@@ -251,6 +255,11 @@ func validateExistingMount(h volumeHandle, record mountRecord, readOnly bool, re
 		if h.SMBEncrypted && !state.flags["seal"] {
 			return fmt.Errorf("existing SMB mount is missing required encryption")
 		}
+		if plan != nil {
+			if err := validateRecordedMountOptions(record, plan.SMBMountOptions); err != nil {
+				return fmt.Errorf("existing mount does not match the namespace identity: %w", err)
+			}
+		}
 		return validateRequestedMountOptions(record, requestedFlags, readOnly)
 	}
 
@@ -261,7 +270,11 @@ func validateExistingMount(h volumeHandle, record mountRecord, readOnly bool, re
 	if !requireValue(version, "vers", "nfsvers") {
 		return fmt.Errorf("existing NFS mount has an incompatible protocol version")
 	}
-	if !requireValue("sys", "sec", "security") {
+	securityFlavor := "sys"
+	if plan != nil {
+		securityFlavor = plan.NFSSecFlavor
+	}
+	if !requireValue(securityFlavor, "sec", "security") {
 		return fmt.Errorf("existing NFS mount has an incompatible security flavor")
 	}
 	if !state.flags["hard"] || state.flags["soft"] || state.flags["softerr"] {
@@ -278,6 +291,13 @@ func validateRequestedMountOptions(record mountRecord, requested []string, readO
 	if err != nil {
 		return err
 	}
+	return validateRecordedMountOptions(record, effective)
+}
+
+// validateRecordedMountOptions checks trusted, driver-generated base options
+// as well as sanitized caller options. Base options such as vers=3.1.1 are
+// intentionally not passed through the caller allowlist a second time.
+func validateRecordedMountOptions(record mountRecord, effective []string) error {
 	state := newRecordedMountOptions(record.Options)
 	for _, option := range effective {
 		key, err := mountOptionKey(option)

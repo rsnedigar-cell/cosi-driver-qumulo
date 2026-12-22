@@ -436,6 +436,8 @@ func (s *FloatingIPSelector) SelectAt(now time.Time, volumeID string, nodeID ...
 		return "", ErrNoHealthyFloatingIP
 	}
 	if s.selectionFile != "" {
+		// Only durable selections represent published/existing mounts. A
+		// tentative in-memory rendezvous result must remain free to fail over.
 		s.selections[key] = bestIP
 		if err := s.persistSelectionsLocked(); err != nil {
 			delete(s.selections, key)

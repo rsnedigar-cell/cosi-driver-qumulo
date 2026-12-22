@@ -732,6 +732,8 @@ type volumeHandle struct {
 	SMBEncrypted    bool   `json:"smbEncrypted,omitempty"`
 	ArrayID         string `json:"arrayID,omitempty"`
 	TenantID        string `json:"tenantID,omitempty"`
+	Namespace       string `json:"namespace,omitempty"`
+	NamespaceUID    string `json:"namespaceUID,omitempty"`
 	BoundDirectory  bool   `json:"-"`
 }
 
@@ -951,6 +953,26 @@ func parseVolumeHandlePayload(payloadPart string, cfg Config) (volumeHandle, err
 	return parseVolumeHandleJSON(jsonPayload, cfg)
 }
 
+func configuredFloatingIP(cfg Config, server string) bool {
+	canonical, err := canonicalFloatingIP(strings.Trim(server, "[]"))
+	if err != nil {
+		return false
+	}
+	for _, configured := range cfg.FloatingIPs {
+		if candidate, err := canonicalFloatingIP(configured); err == nil && candidate == canonical {
+			return true
+		}
+	}
+	return false
+}
+
+func dataServerMatchesConfig(cfg Config, server string) bool {
+	if cfg.DataServer == "" || strings.EqualFold(endpointHost(server), endpointHost(cfg.DataServer)) {
+		return true
+	}
+	return configuredFloatingIP(cfg, server)
+}
+
 func parseVolumeHandleJSON(payload []byte, cfg Config) (volumeHandle, error) {
 	var wire struct {
 		volumeHandle
@@ -975,7 +997,7 @@ func parseVolumeHandleJSON(payload []byte, cfg Config) (volumeHandle, error) {
 	if cfg.Endpoint != "" && !sameEndpoint(h.Endpoint, cfg.Endpoint) {
 		return volumeHandle{}, fmt.Errorf("volume endpoint does not match this driver instance")
 	}
-	if cfg.DataServer != "" && !strings.EqualFold(endpointHost(h.Server), endpointHost(cfg.DataServer)) {
+	if !dataServerMatchesConfig(cfg, h.Server) {
 		return volumeHandle{}, fmt.Errorf("volume data server does not match this driver instance")
 	}
 	if cfg.Endpoint != "" {
@@ -1043,6 +1065,17 @@ func (h volumeHandle) validate() error {
 		}
 	} else if strings.Trim(h.ResourceName, "/") != h.ResourceName || strings.Contains(h.ResourceName, "\\") {
 		return fmt.Errorf("SMB share name is unsafe")
+	}
+	if (h.Namespace == "") != (h.NamespaceUID == "") {
+		return fmt.Errorf("volume namespace and namespace UID must be present together")
+	}
+	if h.Namespace != "" {
+		if err := validateNamespaceName(h.Namespace); err != nil {
+			return fmt.Errorf("volume namespace identity is invalid: %w", err)
+		}
+		if err := validateNamespaceUID(h.NamespaceUID); err != nil {
+			return fmt.Errorf("volume namespace UID is invalid: %w", err)
+		}
 	}
 	if (h.ArrayID == "") != (h.TenantID == "") {
 		return fmt.Errorf("volume array and tenant identity must be present together")
@@ -1117,7 +1150,9 @@ func volumeHandleFromVolumeContext(context map[string]string, cfg Config) (volum
 	if expectedServer == "" {
 		expectedServer = endpointHost(cfg.Endpoint)
 	}
-	if !strings.EqualFold(endpointHost(server), endpointHost(expectedServer)) {
+	expectedCfg := cfg
+	expectedCfg.DataServer = expectedServer
+	if !dataServerMatchesConfig(expectedCfg, server) {
 		return volumeHandle{}, fmt.Errorf("volume context data server does not match this driver instance")
 	}
 	h := volumeHandle{
