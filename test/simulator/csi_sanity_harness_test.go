@@ -2,6 +2,7 @@ package simulator
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -66,6 +67,9 @@ func startCSIHarness(t *testing.T, profileVersion string) *csiHarness {
 		HandleKey:             append([]byte(nil), harnessHandleKey...),
 		SnapshotsEnabled:      true,
 		RestoreTimeout:        time.Minute,
+		// The shipped binary enables GetCapacity by default; without this the
+		// harness never exercises the probe that csi-sanity calls.
+		CapacityProbeEnabled: true,
 	}
 	driver := csidriver.New(cfg, nil)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -198,11 +202,82 @@ func TestCSISanityIdentityAndCapabilities(t *testing.T) {
 		csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
 		csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
 		csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS,
+		csi.ControllerServiceCapability_RPC_GET_CAPACITY,
 	} {
 		if !hasControllerCapability(controllerCaps, want) {
 			t.Fatalf("ControllerGetCapabilities missing %s: %+v", want, controllerCaps)
 		}
 	}
+}
+
+func TestCSISanityGetCapacity(t *testing.T) {
+	// The simulator reports 100 TiB total and 80 TiB free; the driver holds
+	// back 5% of the total.
+	const physicalAvailable = int64(75) << 40
+
+	for _, version := range []string{"7.9.2.2", "7.10.0", "7.11.0"} {
+		t.Run("no optional values "+version, func(t *testing.T) {
+			h := startCSIHarness(t, version)
+			resp, err := h.controller.GetCapacity(context.Background(), &csi.GetCapacityRequest{})
+			if err != nil {
+				t.Fatalf("GetCapacity: %v", err)
+			}
+			if resp.GetAvailableCapacity() != physicalAvailable || resp.GetMaximumVolumeSize().GetValue() != physicalAvailable {
+				t.Fatalf("GetCapacity = %+v, want available/max %d", resp, physicalAvailable)
+			}
+		})
+	}
+
+	t.Run("storage class selectors", func(t *testing.T) {
+		h := startCSIHarness(t, "7.11.0")
+		ctx := context.Background()
+		request := func(basePath string) *csi.GetCapacityRequest {
+			params := defaultVolumeParams()
+			params["basePath"] = basePath
+			return &csi.GetCapacityRequest{Parameters: params, VolumeCapabilities: []*csi.VolumeCapability{testMountCapability()}}
+		}
+
+		// A base directory that does not exist yet reports physical capacity.
+		resp, err := h.controller.GetCapacity(ctx, request("/not-created"))
+		if err != nil || resp.GetAvailableCapacity() != physicalAvailable {
+			t.Fatalf("GetCapacity without a base = %+v, %v; want %d", resp, err, physicalAvailable)
+		}
+
+		// A quota on the base directory caps capacity at its headroom.
+		baseID := h.sim.SeedFile("/limited/nfs", qumulo.FileTypeDirectory, nil)
+		h.sim.SeedFile("/limited/nfs/data", qumulo.FileTypeFile, make([]byte, 4096))
+		if err := newTestClient(t, h.sim).CreateQuota(ctx, baseID, 1<<30); err != nil {
+			t.Fatal(err)
+		}
+		const headroom = int64(1<<30 - 4096)
+		resp, err = h.controller.GetCapacity(ctx, request("/limited"))
+		if err != nil || resp.GetAvailableCapacity() != headroom || resp.GetMaximumVolumeSize().GetValue() != headroom {
+			t.Fatalf("GetCapacity under a base quota = %+v, %v; want %d", resp, err, headroom)
+		}
+
+		invalid := request("/limited")
+		invalid.Parameters["protocol"] = "iscsi"
+		if _, err := h.controller.GetCapacity(ctx, invalid); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("invalid parameters code=%s err=%v, want InvalidArgument", status.Code(err), err)
+		}
+	})
+
+	t.Run("array failure is reported and not cached", func(t *testing.T) {
+		h := startCSIHarness(t, "7.11.0")
+		ctx := context.Background()
+		h.sim.AddFault(FaultRule{
+			Name: "stats-forbidden", OperationName: "file_system.get",
+			FaultPoint: FaultBeforeCommit, StatusCode: http.StatusForbidden,
+		})
+		if _, err := h.controller.GetCapacity(ctx, &csi.GetCapacityRequest{}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("GetCapacity during a fault code=%s err=%v, want Unavailable", status.Code(err), err)
+		}
+		assertFaultApplied(t, h.sim)
+		resp, err := h.controller.GetCapacity(ctx, &csi.GetCapacityRequest{})
+		if err != nil || resp.GetAvailableCapacity() != physicalAvailable {
+			t.Fatalf("GetCapacity after recovery = %+v, %v; want %d", resp, err, physicalAvailable)
+		}
+	})
 }
 
 func TestCSISanityCreateVolume(t *testing.T) {
@@ -333,6 +408,13 @@ func TestCSISanityDeleteVolumeAndValidateCapabilities(t *testing.T) {
 		VolumeId: "not-a-volume-id", VolumeCapabilities: []*csi.VolumeCapability{testMountCapability()},
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("malformed volume id code=%s err=%v", status.Code(err), err)
+	}
+	// Omitting the required capabilities is an RPC error; asking about
+	// unsupported ones is answered with a Message and no Confirmed.
+	if _, err := h.controller.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{
+		VolumeId: vol.GetVolumeId(), VolumeContext: vol.GetVolumeContext(),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("missing volume capabilities code=%s err=%v, want InvalidArgument", status.Code(err), err)
 	}
 	unsupported, err := h.controller.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{
 		VolumeId: vol.GetVolumeId(),

@@ -728,6 +728,12 @@ func (d *Driver) ValidateVolumeCapabilities(ctx context.Context, req *csi.Valida
 	if strings.TrimSpace(req.GetVolumeId()) == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
 	}
+	// volume_capabilities is a REQUIRED request field, so omitting it is a
+	// malformed request. Capabilities that are present but unsupported are a
+	// valid question answered below with Confirmed unset and a Message.
+	if len(req.GetVolumeCapabilities()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "volume capabilities are required")
+	}
 	h, err := decodeVolumeHandle(req.GetVolumeId(), d.cfg)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())

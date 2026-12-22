@@ -34,6 +34,7 @@ func TestRecordedCoreVersionProfiles(t *testing.T) {
 	}
 	required := []string{
 		FixtureVersion,
+		FixtureFileSystem,
 		FixtureS3Settings,
 		FixtureBuckets,
 		FixtureBucketPolicy,

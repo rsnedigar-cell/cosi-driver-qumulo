@@ -91,6 +91,53 @@ func TestSimulatorVersionAuthAndProfiles(t *testing.T) {
 	}
 }
 
+func TestSimulatorFileSystemStatistics(t *testing.T) {
+	for _, version := range []string{"7.9.2.2", "7.10.0", "7.11.0"} {
+		t.Run(version, func(t *testing.T) {
+			sim := NewPlainArraySimulator(MustRecordedProfile(version))
+			t.Cleanup(sim.Close)
+			ctx := context.Background()
+
+			resp, body, err := simHTTP(ctx, sim, http.MethodGet, "/v1/file-system", nil, nil)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET file-system = %+v, %v", resp, err)
+			}
+			// Core encodes sizes as decimal strings and the block size as a
+			// number; strict decoding rejects invented fields.
+			var stats struct {
+				BlockSize    int64  `json:"block_size_bytes"`
+				TotalSize    string `json:"total_size_bytes"`
+				FreeSize     string `json:"free_size_bytes"`
+				SnapshotSize string `json:"snapshot_size_bytes"`
+			}
+			decoder := json.NewDecoder(bytes.NewReader(body))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&stats); err != nil {
+				t.Fatalf("decode %s: %v", body, err)
+			}
+			if stats.BlockSize != 4096 || stats.TotalSize != "109951162777600" || stats.FreeSize != "87960930222080" || stats.SnapshotSize == "" {
+				t.Fatalf("file-system statistics = %+v", stats)
+			}
+
+			for _, tc := range []struct {
+				method, path string
+				want         int
+			}{
+				{http.MethodGet, "/v1/file-system/", http.StatusNotFound},
+				{http.MethodPost, "/v1/file-system", http.StatusMethodNotAllowed},
+			} {
+				resp, _, err := simHTTP(ctx, sim, tc.method, tc.path, nil, nil)
+				if err != nil || resp.StatusCode != tc.want {
+					t.Fatalf("%s %s = %+v, %v; want status %d", tc.method, tc.path, resp, err, tc.want)
+				}
+			}
+		})
+	}
+	if got := OperationName(http.MethodGet, "/v1/file-system"); got != "file_system.get" {
+		t.Fatalf("OperationName = %q", got)
+	}
+}
+
 func TestSimulatorETagModesAndAccessKeyQueryLock(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

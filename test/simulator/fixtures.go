@@ -29,6 +29,7 @@ const (
 // Recorded fixture path keys. Templates use {name} and {ref} placeholders.
 const (
 	FixtureVersion          = "/v1/version"
+	FixtureFileSystem       = "/v1/file-system"
 	FixtureS3Settings       = "/v1/s3/settings"
 	FixtureBuckets          = "/v1/s3/buckets/"
 	FixtureBucketPolicy     = "/v1/s3/buckets/{name}/policy"
@@ -207,8 +208,11 @@ func recordedFixtures(version string) map[string]json.RawMessage {
 	if version == "7.11.0" {
 		treeJob = `{"id":"file-100","status":"RUNNING","last_error_message":null,"aborted":false}`
 	}
+	// The file-system fixture's field names, string encoding and lack of a used
+	// size follow Qumulo's published REST reference: 100 TiB total, 80 TiB free.
 	fixtures := map[string]json.RawMessage{
 		FixtureVersion:          []byte(fmt.Sprintf(`{"revision_id":%q}`, "Qumulo Core "+version)),
+		FixtureFileSystem:       []byte(`{"block_size_bytes":4096,"total_size_bytes":"109951162777600","free_size_bytes":"87960930222080","snapshot_size_bytes":"1099511627776"}`),
 		FixtureS3Settings:       []byte(`{"enabled":true,"base_path":"/","https":true,"port":9000}`),
 		FixtureBuckets:          []byte(`{"buckets":[{"name":"recorded-bucket","creation_time":"2026-08-17T00:00:00Z","path":"/recorded-bucket","anonymous_access_enabled":false,"versioning":"Unversioned","lock_config":{"enabled":false}}]}`),
 		FixtureBucketPolicy:     []byte(`{"Version":"2012-10-17","Id":"recorded-policy","Statement":[{"Sid":"cosi-cosi-0123456789abcdef0123456789abcdef","Effect":"Allow","Principal":{"Qumulo":["auth_id:500"]},"Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::recorded-bucket/*"]}]}`),

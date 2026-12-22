@@ -387,6 +387,7 @@ func (s *ArraySimulator) Token() string {
 func (s *ArraySimulator) registerRoutes() {
 	s.mux.HandleFunc("/v1/session/login", s.handleLogin)
 	s.mux.HandleFunc("/v1/version", s.handleVersion)
+	s.mux.HandleFunc("/v1/file-system", s.handleFileSystem)
 	s.mux.HandleFunc("/v1/s3/settings", s.handleS3Settings)
 	s.mux.HandleFunc("/v1/s3/buckets/", s.handleBuckets)
 	s.mux.HandleFunc("/v1/s3/buckets", s.handleBuckets)
@@ -781,6 +782,8 @@ func OperationName(method, rawPath string) string {
 		return "session.login"
 	case p == "/v1/version":
 		return "version.get"
+	case p == "/v1/file-system":
+		return "file_system.get"
 	case p == "/v1/s3/settings":
 		return "s3.settings.get"
 	case p == "/v1/groups" || p == "/v1/groups/":
@@ -1446,6 +1449,21 @@ func (s *ArraySimulator) handleVersion(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, qumulo.VersionInfo{RevisionID: s.profile.RevisionID})
+}
+
+// handleFileSystem serves Core's filesystem statistics. Only the documented
+// path is routed; a trailing slash is a different, unregistered path.
+func (s *ArraySimulator) handleFileSystem(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	raw, ok := s.profile.Fixture(FixtureFileSystem)
+	if !ok {
+		writeErr(w, http.StatusNotFound, qumulo.ErrClassRESTNotFound, "file system statistics are not recorded for this profile")
+		return
+	}
+	writeJSON(w, http.StatusOK, raw)
 }
 
 func (s *ArraySimulator) handleS3Settings(w http.ResponseWriter, _ *http.Request) {

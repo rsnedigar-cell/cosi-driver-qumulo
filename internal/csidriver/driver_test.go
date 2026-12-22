@@ -795,6 +795,33 @@ func TestValidateVolumeCapabilitiesChecksIdentityAndContext(t *testing.T) {
 	}
 
 	request.VolumeContext = volumeContextForHandle(h)
+	supported := request.VolumeCapabilities
+
+	// Omitting the required capabilities is an invalid request, whether the
+	// field is unset or empty, and must not reach the backend.
+	backend.validateErr = errors.New("backend must not be consulted")
+	for name, caps := range map[string][]*csi.VolumeCapability{"nil": nil, "empty": {}} {
+		request.VolumeCapabilities = caps
+		resp, err = d.ValidateVolumeCapabilities(context.Background(), request)
+		if status.Code(err) != codes.InvalidArgument || resp != nil {
+			t.Fatalf("%s capabilities: resp=%#v code=%s err=%v, want InvalidArgument", name, resp, status.Code(err), err)
+		}
+	}
+
+	// Supplied but unsupported capabilities are a successful RPC that leaves
+	// Confirmed unset and explains why.
+	unsupported := mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)
+	unsupported.AccessType = &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}}
+	request.VolumeCapabilities = []*csi.VolumeCapability{unsupported}
+	resp, err = d.ValidateVolumeCapabilities(context.Background(), request)
+	if err != nil {
+		t.Fatalf("unsupported capabilities returned an RPC error: %v", err)
+	}
+	if resp.GetConfirmed() != nil || resp.GetMessage() == "" {
+		t.Fatalf("unsupported capabilities were confirmed or unexplained: %#v", resp)
+	}
+
+	request.VolumeCapabilities = supported
 	backend.validateErr = fmt.Errorf("%w: export was deleted", errVolumeNotFound)
 	if _, err := d.ValidateVolumeCapabilities(context.Background(), request); status.Code(err) != codes.NotFound {
 		t.Fatalf("missing volume code=%s err=%v", status.Code(err), err)

@@ -140,26 +140,53 @@ func TestProductionCapacityProbeMissingQuotaAndFailures(t *testing.T) {
 	}
 }
 
-func TestQumuloBackendClusterCapacityDecodesCoreAliases(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/file-system/" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"capacity":"1000","free":800,"used":"200"}`))
-	}))
-	defer server.Close()
-	conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: server.URL, Credentials: qumulo.Credentials{Token: "test"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	capacity, err := (&qumuloBackend{conn: conn}).ClusterCapacity(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if capacity.TotalBytes != 1000 || capacity.FreeBytes != 800 || capacity.UsedBytes != 200 || !capacity.UsedBytesSet {
-		t.Fatalf("decoded capacity = %+v", capacity)
+func TestQumuloBackendClusterCapacityDecodesCoreResponse(t *testing.T) {
+	want := ClusterCapacity{TotalBytes: 1000, FreeBytes: 800, UsedBytes: 200, UsedBytesSet: true}
+	for _, tc := range []struct {
+		name    string
+		body    string
+		want    ClusterCapacity
+		wantErr bool
+	}{
+		{
+			name: "documented Core fields",
+			body: `{"block_size_bytes":4096,"total_size_bytes":"1000","free_size_bytes":"800","snapshot_size_bytes":"50","portal_cache_size_bytes":"0"}`,
+			want: want,
+		},
+		{
+			name: "documented fields win over aliases",
+			body: `{"total":"7","free":"7","total_size_bytes":"1000","free_size_bytes":"800"}`,
+			want: want,
+		},
+		{name: "short aliases", body: `{"capacity":"1000","free":800,"used":"200"}`, want: want},
+		{name: "missing total", body: `{"free_size_bytes":"800"}`, wantErr: true},
+		{name: "missing free", body: `{"total_size_bytes":"1000"}`, wantErr: true},
+		{name: "malformed total", body: `{"total_size_bytes":"lots","free_size_bytes":"800"}`, wantErr: true},
+		{name: "negative free", body: `{"total_size_bytes":"1000","free_size_bytes":"-1"}`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// The documented endpoint has no trailing slash.
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/file-system" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			conn, err := qumulo.NewConnection(qumulo.DialConfig{Endpoint: server.URL, Credentials: qumulo.Credentials{Token: "test"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			capacity, err := (&qumuloBackend{conn: conn}).ClusterCapacity(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ClusterCapacity err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if capacity != tc.want {
+				t.Fatalf("decoded capacity = %+v, want %+v", capacity, tc.want)
+			}
+		})
 	}
 }
 

@@ -13,6 +13,10 @@ import (
 	"github.com/rsnedigar-cell/cosi-driver-qumulo/internal/qumulo"
 )
 
+// fileSystemStatsPath is Core's documented filesystem-statistics endpoint. It
+// has no trailing slash, unlike Core's collection endpoints.
+const fileSystemStatsPath = "/v1/file-system"
+
 type physicalClusterCapacityBackend interface {
 	ClusterCapacity(context.Context) (ClusterCapacity, error)
 }
@@ -131,21 +135,22 @@ func isCapacityNotFound(err error) bool {
 }
 
 // ClusterCapacity implements the production Core filesystem-capacity read.
-// Core releases have used both descriptive and short field names, so the
-// decoder accepts the documented numeric/string forms of each alias.
+// Core documents total_size_bytes and free_size_bytes as decimal strings and
+// reports no used size, so usage is derived. The shorter aliases are accepted
+// only as a fallback and never override the documented fields.
 func (b *qumuloBackend) ClusterCapacity(ctx context.Context) (ClusterCapacity, error) {
 	if b == nil || b.conn == nil {
 		return ClusterCapacity{}, errors.New("Qumulo connection is unavailable")
 	}
 	var fields map[string]json.RawMessage
-	if _, err := b.conn.DoJSON(ctx, http.MethodGet, "/v1/file-system/", nil, nil, nil, &fields); err != nil {
+	if _, err := b.conn.DoJSON(ctx, http.MethodGet, fileSystemStatsPath, nil, nil, nil, &fields); err != nil {
 		return ClusterCapacity{}, err
 	}
-	total, found, err := capacityJSONField(fields, "total_bytes", "total", "capacity_bytes", "capacity")
+	total, found, err := capacityJSONField(fields, "total_size_bytes", "total_bytes", "total", "capacity_bytes", "capacity")
 	if err != nil || !found {
 		return ClusterCapacity{}, errors.New("Qumulo filesystem capacity total is unavailable")
 	}
-	free, found, err := capacityJSONField(fields, "free_bytes", "free", "available_bytes", "available")
+	free, found, err := capacityJSONField(fields, "free_size_bytes", "free_bytes", "free", "available_bytes", "available")
 	if err != nil || !found {
 		return ClusterCapacity{}, errors.New("Qumulo filesystem free capacity is unavailable")
 	}
